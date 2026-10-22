@@ -4,7 +4,7 @@
 实现位置：`daemon/server.mjs`（`GET /ping`、`POST /auth`、CORS 白名单）、`daemon/index.mjs`（端口解析、need-auth 文案）、`daemon/tray.ps1`（端口自读）、`ntr-toolbox-alpha.user.js`（Daemon 连接模块 + 自动同步）。
 定位：浏览器端把站点凭据（站点会话键里的 token）与 GPT 工作区翻译器喂给 daemon 的唯一通道；带可观测性与自愈（token 刷新后自动重推）。
 
-> 翻译器来源：2026-10-20 起只读新 GPT 工作区的 `workspace-gpt-pipeline`（`readWorkspaceGptWorkers()`）；旧 `workspace-gpt.workers` 已随上游删除旧工作区退役，不再上行（需要保留请用「合并旧工作区翻译器」模块迁移）。证据见 `docs/upstream-sync.md` ①。
+> 翻译器来源：2026-10-20 起只读新 GPT 工作区的 `workspace-gpt-pipeline`（`readWorkspaceGptWorkers()`）；旧 `workspace-gpt.workers` 已随上游删除旧工作区退役，不再上行（需要保留请用「合并旧工作区翻译器」模块迁移）。上行条目透传站点的 `{id, model, endpoint, key, concurrency, profile}` 六字段（profile 即站点 `GptPipelineWorker.profile`），站点配好的接口格式/思考参数因此能带进 daemon。证据见 `docs/upstream-sync.md` ①。
 
 > 会话键：站点 2026-10 起改用 `@novelia/web-kit` 存会话，键名 `web-kit:session:v1`（值 `{token, adminMode}`，**无旧键迁移**）。我们按 `web-kit:session:v1` → `auth-v2` → `auth`（`auth.profile.token`）的顺序取 token，三处链路（`initToken()` / `daemonReadToken()` / 健康检查）共用同一个 `readSiteToken()`，读不到时的提示列出全部三个键名。证据与处置见 `docs/upstream-sync.md` ①。
 
@@ -12,9 +12,12 @@
 
 - `GET /ping`：免凭据；返回 `{ok:true, name:'ntr-daemon', port, version}`；CORS 走同一白名单——油猴角标与外部脚本探测用；
 - `POST /auth`：body `{token, workers, origin, auto}`（`workers` 来自 `workspace-gpt-pipeline`）→
-  - `config.token/workers/origin` 落库；workers 热更新翻译池（`setWorkers`），助手池「跟随模式」下同步镜像、显式配置过则不覆盖；
+  - `config.token/workers/origin` 落库；workers 整表覆盖（站点清单为准），**按 id 沿用 daemon 独有字段**：`workerOff[id]`、以及旧条目里的 `concurrency`/`profile`（新 id 缺省未停用、`profile={id:'',values:{}}`；同 profile id 的 `values` 按 key 合并，站点空 values 不抹掉本地思考设置）；随后两个调度器（翻译 / Agent）都 `setWorkers` 全部启用端点热更新，并重算 `llm.workerId` / `agent.llm.workerId` / `workspace.workerId`（失效选择回落到第一个启用端点）——见 spec-15 §5；
   - `config.lastSync = {at, origin, ua(浏览器名+版本主干), workersCount, tokenSet, mode: 'auto'|'manual'}`——**只记元数据，不记 token**；
+  - token 仅在比 daemon 当前 token 更晚过期时才接受（避免旧浏览器 token 覆盖自动续期的新 token，spec-18 §6）；
   - 响应 `{ok:true, workers:n}`。
+
+> v0.8.0-alpha.3 起没有「助手池跟随/显式」这套概念：只有一个端点池，翻译/Agent/工作区由三个 `workerId` 选择（spec-15）。`/auth` 全量覆盖不会打掉选择与停用状态，因为这些都按 id 独立存储；旧 `workerRoles` 已被忽略。
 
 ## 2. 白名单（CORS）
 
@@ -52,11 +55,15 @@
 
 证据见 `docs/upstream-sync.md` ⑧；测试：daemon-test 的 401 分类用例（带/不带 `WWW-Authenticate`）、lg-align-test 的「权限类 401 不当成凭据失效」。
 
+### 5.2 daemon 侧自动续期（spec-18）
+
+浏览器推送只能覆盖页面开着的时段。v0.8.0-alpha.3 起 daemon 还能用站点账号自行续期：设置页填用户名/密码 → daemon 调 `auth.novelia.cc` 登录，AES-GCM 保存密码与 HttpOnly refresh-token，access 剩余 <20 分钟或站点 401 时单飞刷新，刷新失败回退密码重登。`SiteClient` 的 `onUnauthorized` 只对带 Bearer 挑战的 401 生效（见 §5.1），每次请求最多重发一次。详见 spec-18。
+
 ## 6. 边界与刻意差异
 
-- **不做 cookie 通道**：站点 API 只认 Bearer（真机验证）；续期用 refresh cookie 是 HttpOnly，页面读不到——推 cookie 无收益且多存敏感数据；
+- **不做浏览器 cookie 通道**：站点 API 只认 Bearer；refresh cookie 是 HttpOnly，页面读不到。续期由 daemon 自己用账号登录取得 refresh cookie（spec-18），页面不推送也不接触 refresh token；
 - lastSync 只存元数据；多浏览器推送按 lastSync 的 origin/UA/mode 分辨（auto/manual）；
-- 无长连接/无服务端推送：全部为浏览器侧主动 HTTP（ping/auth + 控制面轮询）。
+- 无长连接/无服务端推送：全部为浏览器侧主动 HTTP（ping/auth + 控制面轮询 + 抓取桥长轮询）。
 
 ## 7. 验证对照
 

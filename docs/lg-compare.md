@@ -115,7 +115,7 @@ GF文庫 => GF文库
 ### 4. 解析与重试
 
 - **LG**：响应按行解析 JSONLINE，`id` 经 `Number()` 归一对账（`response-decoder.ts`）；缺失/解析失败条目**条目级重试**（`TRANSLATION_RETRY_LIMIT=3`），多次失败把 work unit **按 token 比例缩段重拆**（`(16/t)^0.25`），单条 3 次后 ERROR。网络层：key 冷却阶梯 15/30/60s、429 降并发并按 Retry-After、自动并发 4（下限 1 上限 16、429 减半）、单请求总时限 `request_timeout`（默认 180s）。
-- **daemon**：`#(\d+)[:：]` 编号行解析；空行保留原文；缺失编号抛「行数不匹配」→ 段级重试（≤3 次）；「输出不是中文」（`detectChinese` 阈值）也重试；**显式行数检查连续 3 次失败且行数>1 → 二分拆分**（单行失败回退原文）。网络层：调度器双池（翻译 vs 助手/术语）、并发门/冷却/RPM、`SiteClient` 传输层重试、`retryAfterMs` 等待。
+- **daemon**：`#(\d+)[:：]` 编号行解析；空行保留原文；缺失编号抛「行数不匹配」→ 段级重试（≤3 次）；「输出不是中文」（`detectChinese` 阈值）也重试；**显式行数检查连续 3 次失败且行数>1 → 二分拆分**（单行失败回退原文）。网络层：单池按用途过滤（翻译 / Agent / 两者）的两个调度器实例、并发门/冷却/RPM、`SiteClient` 传输层重试、`retryAfterMs` 等待。
 - 差异实质：LG 粒度到**条目**（只重试坏行，缩段找回），daemon 粒度到**段**（一坏全段重来，二分兜底）。daemon 的二分与站点语义一致是有意为之（行为镜像优先）。
 
 ### 5. 预过滤与空行
@@ -125,7 +125,7 @@ GF文庫 => GF文库
 
 ### 6. 并发与输出
 
-- 并发：LG 自动并发 4（1..16 自适应，429 减半，模型可显式 `concurrency_limit`/`rpm_limit`）；daemon 双池调度器（翻译池独立于助手/术语池），并发/RPM/逾时运行时可调（`jobRuntime`）。
+- 并发：LG 自动并发 4（1..16 自适应，429 减半，模型可显式 `concurrency_limit`/`rpm_limit`）；daemon 单池按用途过滤、两个调度器实例并发额度独立，并发/RPM/逾时运行时可调（`jobRuntime`）。
 - 输出：LG CLI 写 `<outputDir>/<rel_path>` + `<outputDir>/bilingual/<rel_path>`（GUI 导出才带 `_译文`/`_译文_双语对照` 后缀目录）；daemon 译文直接提交站点，本地导出走 `export-src`（一行一段 + 对齐清单）与 `import-lg`（三层校验回切）。
 
 ## 四、可借鉴点（记录 + 采纳状态）

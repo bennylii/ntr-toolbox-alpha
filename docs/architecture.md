@@ -1,6 +1,6 @@
 # 架构总览 —— ntr-toolbox-alpha（油猴 + 本地 daemon）
 
-> 本文是**设计架构总览**：组件、数据流、关键决策与契约速查。模块级行为规格在 `docs/cleanroom/spec-01..13`，
+> 本文是**设计架构总览**：组件、数据流、关键决策与契约速查。模块级行为规格在 `docs/cleanroom/spec-01..18`，
 > daemon 逐命令/逐页面的操作说明在 `daemon/README.md`，版本记录在 `CHANGELOG.md`。
 > 三份文档的分工：本文讲「为什么这样设计 + 怎么拼起来」，spec 讲「行为契约」，daemon/README 讲「怎么用」。
 
@@ -12,6 +12,8 @@
 │   ├─ 油猴 ntr-toolbox-alpha                                                 │
 │   │    ├─ 术语管线 UI（提取/队列/回滚/导入）──── 走站点 API（Bearer）          │
 │   │    ├─ Daemon 连接模块 ──── 自动同步凭据（/ping 探测 + /auth 推送，指纹去重）│
+│   │    ├─ 工作区同步 ──────── 快照上行 + 操作/完成状态应用（/workspace/ops/*）   │
+│   │    ├─ Addon 抓取桥 ────── 长轮询 /browser/next，搬运源站请求与响应           │
 │   │    └─ 面板角标 ────────── daemon 在线/离线                                 │
 │   └─ 站点 GPT/Sakura 工作区（gpt-pipeline / sakura-pipeline；旧 /workspace/gpt 已重定向）│
 └──────────────┬──────────────────────────────────────────┬───────────────────┘
@@ -26,15 +28,17 @@
                                                            │  │   ├─ check（质检 v2）          │
                                                            │  │   └─ lg-import（LG 结果导入）   │
                                                            │  ├─ Agent（工具循环 + 工作区）      │
-                                                           │  ├─ LlmScheduler（双模型池）       │
-                                                           │  ├─ SQLite（19 张表）             │
+                                                           │  ├─ LlmScheduler ×2（启用池）      │
+                                                           │  ├─ 爬虫（外部 GPL 包，动态加载）   │
+                                                           │  ├─ 账号续期（auth.novelia.cc）    │
+                                                           │  ├─ SQLite（21 张表）             │
                                                            │  └─ Windows 托盘（tray.ps1）      │
                                                            └──────────────┬───────────────────┘
                                                                           ▼
-                                                            LLM 端点（OpenAI 兼容；默认单线程逆向 Gemini）
+                                                  LLM 端点（completions / responses / anthropic messages）
 ```
 
-分工：**浏览器端**负责「拿站点数据 + 写站点术语表 + 把凭据喂给 daemon」；**daemon** 负责「调 LLM 干活 + 按站点契约回写 + 提供控制台/Agent」。两者对同一本书互斥（单队列 + 书锁），避免双写。daemon 的出网（站点 API 与 LLM 端点）可经「网络代理」走本机代理——默认关闭、控制台保存即生效（§4.10）。站点工作区的**翻译器与任务队列**都只存在浏览器 localStorage（GPT 翻译器在 `workspace-gpt-pipeline`、共享任务队列在 `workspace-gpt`，Sakura 在 `workspace-sakura`；站点自身没有任何导出/备份功能），脚本的「工作区备份」模块负责它们的导出/导入（契约见 `cleanroom/spec-02-helper-layer.md` §5.1/§5.2；旧 GPT 仓只备份队列，遗留翻译器用「合并旧工作区翻译器」迁移），daemon 侧看不到也管不到这两份数据。
+分工：**浏览器端**负责「拿站点数据 + 写站点术语表 + 把凭据喂给 daemon + 执行页面侧同步/抓取」；**daemon** 负责「调 LLM 干活 + 按站点契约回写 + 提供控制台/Agent」。两者对同一本书互斥（单队列 + 书锁），避免双写。daemon 的出网（站点 API 与 LLM 端点）可经「网络代理」走本机代理——默认关闭、控制台保存即生效（§4.10）。站点工作区的**翻译器与任务队列**都只存在浏览器 localStorage（GPT 翻译器在 `workspace-gpt-pipeline`、共享任务队列在 `workspace-gpt`，Sakura 在 `workspace-sakura`；站点自身没有任何导出/备份功能），脚本的「工作区备份」模块负责它们的导出/导入（契约见 `cleanroom/spec-02-helper-layer.md` §5.1/§5.2；旧 GPT 仓只备份队列，遗留翻译器用「合并旧工作区翻译器」迁移）；daemon 侧的端点池由油猴 `/auth` 推送（只读透传 `{id, model, endpoint, key, concurrency, profile}`）与设置页共同维护，**停用 + 翻译/Agent 各选一个端点 + 工作区覆盖**是 daemon 独有维度（§4.2）。工作区同步是**双向**的：油猴上行 `workspace-gpt` 的 jobs/records 快照，daemon 把队列操作与完成状态经 `workspace_ops` 下发，由页面幂等应用后回推（§4.3.1、spec-17）。
 
 ## 2. 进程与目录
 
@@ -44,19 +48,20 @@
 - **mock**：`mock-llm/server.mjs` 一个进程同时模拟 LLM 上游与站点 API（8788 主车道 / 8790 daemon 车道）。
 - **KeywordGacha 原项目**：`keywordgacha/`（junction → `C:\cache\keywordgacha`，用户 fork 独立 git 仓库，已 gitignore 不入库）——术语管线提示词与轮次收敛的出处，含「分析结果 → auto-novel 术语表」导出。
 
-## 3. 数据模型（SQLite，19 张表）
+## 3. 数据模型（SQLite，21 张表）
 
 | 归属 | 表 | 说明 |
 |---|---|---|
 | 项目 | `books` | 项目 = 登记的书（key/kind/origin/title/state） |
 | 翻译 | `progress` `segcache` `chaptermeta` | 章/段级进度、段缓存（含处理链版本键）、章级重试计数 |
+| 串行工作区 | `workspace_jobs` `workspace_ops` | 移植旧 GPT 工作区的持久队列（任务串/档位/区间/状态/进度/日志/站点快照字段/`sortOrder`）；下行操作队列（retry/retry-all/move/reorder/delete/clear-done/clear-queue/clear-records/complete/progress，claim/ack/租约） |
 | 术语 | `ledger` `chunks` `snapshots` | 术语管线账本、分块缓存、写回前快照（回滚用） |
 | 规则/提示词 | `rules` `prompts` | 文本处理链规则、提示词四槽（bookKey='' 为全局） |
 | 质检 | `warnings` | 七码警告逐条落库（check 任务全量替换该书） |
 | Agent | `agent_sessions` `agent_messages` `agent_decisions` | 会话/时间线/审批与追问（绑书 = 项目绑定） |
 | 运维 | `runs` `usage` `metrics` `locks` `config` | run 记录、用量、RSS 采样、书锁、全局配置（唯一的「全局层」） |
 
-设计要点：**一切工作数据按 bookKey 分账**，`config` 是唯一全局层（凭据/双池/serve/提示词全局槽/lastSync）。这使「项目一级化」不需要任何数据迁移。
+设计要点：**一切工作数据按 bookKey 分账**，`config` 是唯一全局层（凭据/端点池/调度器/serve/提示词全局槽/lastSync）。这使「项目一级化」不需要任何数据迁移。
 
 ## 4. 关键子系统
 
@@ -68,26 +73,43 @@
 4. `PUT .../glossary` 全量替换（写前快照 + 写后回读校验）；
 5. `GET .../file?mode=jp-zh&filename=…`（`filename` 必填，缺了 404；另有 `mode=jp`（站点「下载原文」整本导出）与 `mode=zh`（整本译文，回扫/验收用），daemon 用它们做站点格式自动对齐与导入后比对）。
 
-鉴权 = `Authorization: Bearer <站点会话 token>`。会话键：站点 2026-10 起改用 `@novelia/web-kit` 存会话（键名 `web-kit:session:v1`，值 `{token, adminMode}`，**无旧键迁移**），我们按 `web-kit:session:v1` → `auth-v2` → `auth`（`auth.profile.token`）的顺序取（油猴侧 `readSiteToken()`，三处链路共用；见 spec-11）；站点 API **不使用 Cookie**（refresh cookie 是 HttpOnly 且属站点域，daemon 无法也无需持有）。
+鉴权 = `Authorization: Bearer <站点会话 token>`。会话键：站点 2026-10 起改用 `@novelia/web-kit` 存会话（键名 `web-kit:session:v1`，值 `{token, adminMode}`，**无旧键迁移**），我们按 `web-kit:session:v1` → `auth-v2` → `auth`（`auth.profile.token`）的顺序取（油猴侧 `readSiteToken()`，三处链路共用；见 spec-11）；站点 API **不使用 Cookie**。daemon 自己持有的是 **auth 服务**的 HttpOnly `refresh-token`（登录时由 auth.novelia.cc 下发，加密存本地），只用于换取新 access token，不参与站点 API 请求（spec-18）。
 
 2026-10-20 上游 `fd90b2d4` 复核：`server/src` 只有 3 个文件变化，**上面 1–5 条契约全部未变**。变化的是 `PUT /api/novel/{provider}/{id}/translation`（元数据写入，toc key 改为 `chapterId ?: titleJp`，本项目不调用）、`GET /api/novel/{provider}/{id}` 的同名章节 toc 合并值（结构不变）、Pixiv `createAt` 开始有值；Go Banner API 另一组变化与本项目无关。明细见 `docs/upstream-sync.md`「2026-10-20 后端 API 差异明细」。
 
 401 有两义：带 `WWW-Authenticate: Bearer error="invalid_token"` → 真凭据失效（`code='unauthorized'`，触发 need-auth 自愈链路）；无该头 → 封禁/权限不足（`code='forbidden'`，不触发 need-auth、不中止不重试）。术语表 PUT 的「内容没变 → 400」（web `修改为空` / 文库 `术语表没有改变`）按**幂等成功**处理。证据与处置见 `docs/upstream-sync.md` ⑦⑧。
 
+凭据过期还有一条**主动续期**路径：daemon 用站点账号登录 auth 服务，access 剩余 <20 分钟或站点 401 时单飞刷新（refresh 失败回退密码重登），`SiteClient` 的 `onUnauthorized` 在带 Bearer 挑战时最多重发一次（spec-18）。浏览器推送的 token 只有比当前 token 更晚过期才被接受，避免覆盖刚刷新的 token。
+
 传输层重试：站点在墙内只经代理可达、链路抖动（`ECONNRESET` / `fetch failed` / 超时）频繁，`SiteClient` 对**网络层失败**默认重试 3 次（退避 300ms×n，`onRetry` 回调让 CLI 打出「站点请求失败，重试 n/3」；次数在控制台「站点与凭据」可调 0–8，存 `config.site.retries`）；**HTTP 状态错误（401/400/404/5xx 响应）不重试**，语义不变——章节提交与术语表 PUT 都是内容幂等的整章/整表写，重试安全。实测整本导入的校验通过率由此从 115/167 章升到 165–167/167（同一代理链路）。
 
-### 4.2 LlmScheduler 与双模型池
+### 4.2 LlmScheduler 与端点池（翻译/Agent 各选一个端点）
 
-所有 LLM 调用（翻译分段、术语提取/核实、Agent）都过一个调度器抽象，进程内有**两个实例**：
+所有 LLM 调用（翻译分段、术语提取/核实、Agent）都过一个调度器抽象，进程内有**两个实例**，但只有一个端点池（规格 `docs/cleanroom/spec-15-worker-pool-roles.md`）：
 
-- **翻译池**（`config.workers` + `config.llm`）：翻译管线专用；站点「Daemon 连接」推送与设置页都可写（最后写入者赢）；
-- **助手/术语池**（`config.agent.workers` + `config.agent.llm`）：Agent 与术语管线用（工具调用模型），**独立并发门/冷却/RPM**，与翻译互不抢在途额度；未显式配置时镜像翻译池，显式后油猴推送不再覆盖。
+- **一个池**：`config.workers = [{id, model, endpoint, key, concurrency, profile}]`——唯一定义源，站点「Daemon 连接」推送与设置页都写这里（最后写入者赢）；`config.workerOff[id]` 控制停用（不进入下拉与调度池）。
+- **三处选择**：`config.llm.workerId`（翻译）、`config.agent.llm.workerId`（Agent/术语）、`config.workspace.workerId`（工作区覆盖，空 = 跟随翻译）。**必须选一个**：空/失效 → 第一个启用端点；不做全池轮转。`config.workerRoles` 是遗留键，不读不写。
+- **两个实例、同一份启用池**：翻译调度器（`config.llm`）与 Agent 调度器（`config.agent.llm`）各有**独立的并发门/冷却/RPM**，与彼此互不抢在途额度；每次调用由管线显式传 `workerId` 点名。工作区覆盖只在 `runBook` 的 `options.workerId` 上生效，不需要临时改全局池。旧的「助手池显式/跟随」与 `config.agent.workers` 已废弃（启动时一次性迁移，`config.poolMigrated` 守卫）。
 
-池内语义：全局并发门 `maxInFlight`（默认 1 = 单线程逆向 Gemini）、key 轮转 + 阶梯冷却（15s/30s/60s，业务错误不重试）、Retry-After 遵循、RPM、提示词预算（strict 可选）、用量记账。
+池内语义：全局并发门 `maxInFlight`（默认 1 = 单线程逆向 Gemini）、冷却阶梯（15s/30s/60s，业务错误不重试）、Retry-After 遵循、RPM、提示词预算（strict 可选）、用量记账。选中端点冷却时**等它恢复**，不会自动切到其它端点。
+
+**请求形态**全部由 `daemon/llm-protocol.mjs` 承担（三协议：`openai-completions` / `openai-responses` / `anthropic-messages`）——URL、认证头、请求体、tools 三形状、响应解析都在这一处；`scheduler.mjs` 不再经 `engine.createRequester`，`GlossaryEngine` 只服务油猴浏览器侧。`profile`（6 档，与站点 GPT-pipeline 同构）决定思考参数注入；`concurrency` **只记录不生效**（实际并发由全局门决定）。
 
 ### 4.3 翻译管线
 
-`runBook` 生命周期：取 toc（按 glossaryUuid 判 expire/normal/all）→ 逐章 chapter-task → 行分段（1500 字/30 行）→ 段缓存命中检查 → LLM（`#编号` 协议 + 行数校验重试）→ 合并 → 处理链（资源投影/保留段/替换表/标点）→ 上传（§4.1-3 契约）→ 进度落库 → **丢弃本章文本**（内存纪律：浏览器工作区的泄漏修复）。断点续跑靠 progress + segcache。
+`runBook` 生命周期：取 toc（按 glossaryUuid 判 expire/normal/all）→ 逐章 chapter-task → 行分段（普通翻译 1500 字/30 行；`segmentMode:'sakura'` 时工作区默认 1500 字/20 行、最后一段截断，见 §4.3.1）→ 段缓存命中检查 → LLM（`#编号` 协议 + 行数校验重试）→ 合并 → 处理链（资源投影/保留段/替换表/标点）→ 上传（§4.1-3 契约）→ 进度落库 → **丢弃本章文本**（内存纪律：浏览器工作区的泄漏修复）。断点续跑靠 progress + segcache。整本沿用 `runBook` 开始时解析出的端点：工作区 `options.workerId` → `config.llm.workerId` → 第一个启用端点。
+
+#### 4.3.1 串行 GPT 工作区（移植旧 `/workspace/gpt`）
+
+上游 `fd90b2d4` 删除旧串行工作区后，daemon 在控制台「GPT 工作区」页移植其任务语义（规格 `docs/cleanroom/spec-14-serial-workspace.md`）：`workspace-task.mjs` 解析旧任务串（web/wenku/local；`level normal|expire|all|sync`；web 先剔缺 chapterId 再按区间切片，文库忽略区间），`workspace-runner.mjs` 用 `workspace_jobs` 表维护持久队列并串行执行；`translate-pipeline.mjs` 的 `segmentMode:'sakura'` 提供 **1500 字 / 20 行**按行分段（最后一段按剩余行截断）、空行/`<图片>` 过滤回填、每章重置的「原文 user + 译文 assistant」成对上下文（`prevSegLength` 默认 3000，按两边的字符数整段截断），通道仍是 GPT `#n:` 协议。工作区页运行控制顶部可选**工作区端点**（`config.workspace.workerId`，空 = 跟随翻译设置）。日志是结构化对象（scope/章/段/等级），runner 保留最近 500 条。
+
+同步是**双向**的（`spec-17`）：油猴把 `workspace-gpt` 的 `jobs[]` 与 `uncompletedJobs[]`（records）随快照上行（任务/进度/完成记录变化才推，`pendingWorkspace` 可强推）；daemon 的 retry/retry-all（含 ignored、含置顶）/↑↓/置顶置底/拖拽重排(reorder)/删除/清空已完成/清空队列/清空完成记录/job 完成或暂停经 `workspace_ops` 下发，页面按站点 store 语义幂等应用、ack 后立即强推。站点删除的任务留 `ignored` 墓碑（seen jobs ∪ records ∪ 待写回操作是保护区）；local 任务只镜像不可执行。任务名/项目名在 UI 里链到 n.novelia.cc（local 无链接）——链接 origin 由 `pickSiteOrigin(configOrigin, snapshotOrigin)` 决定：**先取 `config.origin`**，拒绝 loopback/私网主机，否则回退 `https://n.novelia.cc`（避免把用户指向本地 mock 快照）。
+
+**队列 UI 的可用性约束**（实机验收后定的规矩）：live 队列可能几百行，所以控制台每 1.5s 轮询**先算签名**（任务/state/sortOrder/progress/error + 当前页 + 筛选），没变就不重建表格；列表分页（100 行/页），拖拽排序提交的是**不受分页影响的完整顺序**，运行中的任务不参与重排。端点的编辑/启停/测试/统计**只在设置页**（工作区页只做「选择」）。
+
+#### 4.3.2 浏览器爬虫（`useBrowserCrawler`）
+
+站点解析器来自外部 `auto-novel/packages/crawler`（GPL-3.0，不入库）：`crawler-service.mjs` 按 `AUTO_NOVEL_CRAWLER` → 配置路径 → 本机默认路径动态 `import()`，`ky` 从该包自己的 node_modules 解析；加载不到时逐章回退站点服务端同步（`chapter-task?sync=true`）。六个源站（syosetu/kakuyomu/novelup/hameln/alphapolis/pixiv）；传输可选 `direct`（Node 经代理）或 `browser`（页面 addon 通道：daemon 把请求放进 `BrowserBridge`，油猴长轮询 `/browser/next` 调 `Addon.fetch/tabFetch` 并回传 base64，白名单仅六源站 + pximg、仅 GET/HEAD/POST）。抓到的元数据/章节由 `crawler-writeback.mjs` 按站点契约写回：非 `sync` 档目录**仅允许追加**（缩短/改动已有条目跳过），章节非 force 时 `POST`、已存在视为跳过；force 先 `PUT`、404 再 `POST`。规格 `docs/cleanroom/spec-16`。
 
 ### 4.4 术语管线
 
@@ -125,7 +147,9 @@ SCAN（分块缓存）→ EXTRACT（爬楼式轮次收敛）→ VERIFY（证据�
 
 ### 4.9 控制台（`/ui`，Windows 经典灰 + 扁平直角）
 
-「项目」为一级容器：侧栏「当前项目」切换器全站跟随（通用 = 全局视角）；项目页卡片（进度/最近 run/队列/提案 + 导出/导入 LG 按钮）；任务/规则/提示词/助手/状态默认作用于当前项目；规则页另含「内置保护预设」选择器。提示词与技能是**全局资源**（LG 式）。设置页八个区块（连接 / 双模型池×2 / 调度×2 / 助手参数 / 站点与凭据——origin、从站点同步、token、站点请求重试 0–8 / 网络代理）。
+「项目」为一级容器：侧栏「当前项目」切换器全站跟随（通用 = 全局视角）；项目页卡片（进度/最近 run/队列/提案 + 导出/导入 LG 按钮）；任务/规则/提示词/助手/状态默认作用于当前项目；规则页另含「内置保护预设」选择器。提示词与技能是**全局资源**（LG 式）。设置页八个区块（连接 / **端点池（唯一的端点管理入口：编辑、启停、测试、统计、角色徽标）** / 翻译设置（端点 + 调度限流）/ Agent 设置（端点 + 调度限流）/ 助手参数 / 站点与凭据——**账号自动续期（用户名/密码/刷新，该分组的第一个子块，带状态徽标）**、origin、从站点同步、token、站点请求重试 0–8、浏览器爬虫（模块路径/传输/重载）/ 网络代理）。工作区页只保留**端点选择**与「端点池（设置）→」跳转，不再渲染只读端点卡。
+
+页头显示 daemon 版本，`/ui` 响应带 `Cache-Control: no-store`——重启后不会看到旧页面。
 
 外观：**Windows 经典（PB/VB 年代）** —— **灰打底**（工作区/侧栏/分组框/表格皆 `#c0c0c0`，字段白底，对话区是白底"文档窗口"浮在灰工作区上）、1px `#808080` 描边、**零圆角**；**经典蓝只做点缀**（窗口标题栏与侧栏页眉 VB6/Office97 蓝渐变 `#0a246a → #a6caf0`、悬停/选中藏青 `#000080` 白字、表格行浅蓝 `#d6e2f5`、主按钮与焦点）、经典提示条配色（`#ffffe1`）、16px 方块滚动条（窄屏 10px）；图标用系统自带 **Segoe MDL2 Assets** 单色字形（JS `String.fromCodePoint(0xE8BD)` 生成，不写 `\u`/CSS `content` 转义）。经典体系只有浅色，**无深色主题**。滚动条两侧对称预留（`scrollbar-gutter: stable both-edges`）——聊天区与各页内容列因此与滚动条无关，不会出现"右侧多半个滚动条宽"的错位。
 
@@ -136,8 +160,10 @@ SCAN（分块缓存）→ EXTRACT（爬楼式轮次收敛）→ VERIFY（证据�
 - `GET /ping`（免凭据，带版本）供探测；`POST /auth` 收 `{token, workers, origin, auto}`，只回元数据不回 token；
 - **自动同步**：油猴侧 5s glance tick 顺带做「指纹（token+workers+origin）变化才推」，页面加载即推、token 刷新 ≤5s 自愈，无变化零请求；`lastSync.mode = auto|manual` 可观测；
 - **控制台请求同步**：设置页「从站点同步」→ `POST /auth/request` 置位（5 分钟过期）→ 油猴从 `/ping.pendingAuth` 看到标志后绕过指纹去重强推一次 → `/auth` 清位；控制台轮询 `lastSync.at` 变化回报结果（token 只存在站点页面 localStorage，daemon 无法自取）；
+- **账号自动续期**：设置页填用户名/密码 → daemon 调 `auth.novelia.cc` 登录，AES-256-GCM（密钥 `daemon/.auth-key`，已 gitignore）保存密码与 HttpOnly refresh-token；access 剩余 <20 分钟或站点 401 时单飞刷新，refresh 失效回退密码重登；`/auth/status` 只回脱敏摘要（spec-18）；
+- **抓取桥**：页面开着且装了 addon 时，油猴长轮询 `/browser/next` 执行源站请求并回传；`/ping.browserBridgeActive` 只表示 90 秒内有心跳（spec-16）；
 - CORS：内置 `n.novelia.cc` + localhost（不可移除）+ `config.serve.origins` 附加条目；仅监听 127.0.0.1；LNA/PNA 头已应答（真实用户首次需浏览器授权一次；headless 车道需禁用 LocalNetworkAccessChecks）。（规格 `docs/cleanroom/spec-11`）
-- **出网代理**：`config.proxy = { enabled, url, noProxy, curlFallback }`；站点 API 与双池的 LLM 调用统一经 `daemon/proxy.mjs` 注入的 fetch（http 目标走代理绝对形式，https 目标走 CONNECT 隧道，支持 `user:pass@` 凭据）；**每次请求现读配置 → 控制台保存即生效**；直连列表默认 `127.0.0.1,localhost,::1`（mock/测试零影响），代理关闭时全部直连（与旧版一致）；不支持 SOCKS5；`POST /proxy/test` 对同一目标做「直连 vs 代理」双探测并报告 `curlFallback`/`curlAvailable`。工作区沙箱在 fork 时注入 `HTTP_PROXY/HTTPS_PROXY/NO_PROXY/NODE_USE_ENV_PROXY`，脚本出网与 daemon 同路。
+- **出网代理**：`config.proxy = { enabled, url, noProxy, curlFallback }`；站点 API 与两个调度器的 LLM 调用统一经 `daemon/proxy.mjs` 注入的 fetch（http 目标走代理绝对形式，https 目标走 CONNECT 隧道，支持 `user:pass@` 凭据）；**每次请求现读配置 → 控制台保存即生效**；直连列表默认 `127.0.0.1,localhost,::1`（mock/测试零影响），代理关闭时全部直连（与旧版一致）；不支持 SOCKS5；`POST /proxy/test` 对同一目标做「直连 vs 代理」双探测并报告 `curlFallback`/`curlAvailable`。工作区沙箱在 fork 时注入 `HTTP_PROXY/HTTPS_PROXY/NO_PROXY/NODE_USE_ENV_PROXY`，脚本出网与 daemon 同路。
 - **curl 传输兜底**：个别站点对 Node/undici 指纹稳定 `ECONNRESET`（实测 `n.novelia.cc` 经 Clash 6789：undici 8/8 失败、同代理 curl ~85% 成功）。`daemon/curl-fetch.mjs` 用**异步 spawn**（同步 spawn 会阻塞事件循环）把同一请求交给 curl（`-L`/`--retry`/`--max-time`/同代理判定/signal kill），`isTransportError` 只对传输层失败触发（HTTP 状态错误与调用方 abort 不触发），默认开、可关，回落时打日志。
 
 ### 4.11 托盘
@@ -149,10 +175,15 @@ SCAN（分块缓存）→ EXTRACT（爬楼式轮次收敛）→ VERIFY（证据�
 | 方法/路径 | 用途 |
 |---|---|
 | `GET /ping` `/status` `/settings` `/rules` `/prompts` `/books` `/progress` `/runs` `/proposals` `/snapshots` `/warnings` `/agent/*` | 只读面（探测/状态/配置回读/列表） |
-| `POST /auth` | 凭据 + 翻译器推送（油猴自动/手动共用，带 auto 标记）；收到即清「同步请求」标志 |
+| `POST /auth` | 凭据 + 端点推送（油猴自动/手动共用，带 auto 标记；端点/model/key/接口格式以站点为准，停用状态按 id 保留）；收到即清「同步请求」标志，并重算三处端点选择；token 只在更晚过期时接受（spec-18） |
 | `POST /auth/request` | 控制台请求站点页面立刻推一次凭据（油猴经 `/ping.pendingAuth` 响应） |
+| `GET /auth/status`、`POST /auth/login\|refresh\|clear\|config` | 账号自动续期：脱敏状态、登录（保存加密凭据）、立即刷新、清除凭据、**只切换自动续期开关**（勾选即存，不必重登）（spec-18） |
+| `GET /crawler/status`、`POST /crawler/config\|reload` | 浏览器爬虫：加载状态/六源站/有效传输/Addon 连接；保存路径与传输并热重载（spec-16） |
+| `POST /browser/hello\|result`、`GET /browser/next` | 页面 Addon 抓取桥：心跳、长轮询取请求（204 空闲）、回填响应（spec-16） |
+| `GET /workspace`、`POST /workspace/snapshot\|request\|config\|control\|test-worker` | 串行工作区：状态/队列（含只读 `pool`、`selection` 与 `auth` 摘要）、站点快照（jobs + records，自动入队）、请求油猴强推（`/ping.pendingWorkspace`）、分段配置 + `workerId` 覆盖、start/pause/retry/retry-all(top)/↑↓/reorder/delete/clear-done/clear-queue/clear-records 等、单端点测试（停用的也能测） |
+| `POST /workspace/ops/claim\|ack\|retry` | 工作区下行操作：领取（60s 租约）、回报应用结果、失败重试（spec-17） |
 | `POST /run` | 派发 `translate / glossary / check / lg-import / lg-readback`（单队列，lg-import/lg-readback 路径白名单） |
-| `POST /settings` | llm / agent（含 workers、llm 子对象）/ origin / serve（port、origins）/ textPreserve.preset / proxy（enabled、url、noProxy） |
+| `POST /settings` | llm / agent（含 llm 子对象）/ **workerOff** / origin / serve（port、origins）/ textPreserve.preset / proxy（enabled、url、noProxy）；workers 整池保存，`llm.workerId` 与 `agent.llm.workerId` 一并写入，末尾统一校正失效选择（`workerRoles` 已忽略） |
 | `POST /proxy/test` | 出网代理探测：同一目标「直连 / 代理」各一次，返回状态与耗时（判断是否被墙）+ `curlFallback`/`curlAvailable` |
 | `POST /books` `/rules` `/prompts` `/snapshots/restore` `/proposals/close|apply` `/lg/export|upload|verify` | 各域写操作 |
 | `POST /agent/session/rename` `/agent/session/delete` | 会话重命名 / 删除（删除连带消息与决定；跑轮次中 409） |
@@ -166,18 +197,25 @@ SCAN（分块缓存）→ EXTRACT（爬楼式轮次收敛）→ VERIFY（证据�
 |---|---|
 | daemon 零 npm 依赖（node:sqlite / Intl.Segmenter / 内置 fetch） | 个人工具可移植性优先；Node ≥ 24 内置能力足够 |
 | 单队列 FIFO + 书锁 | 站点多写者会互相覆盖 glossaryUuid/章节；串行是唯一安全模型 |
-| 双模型池 | 逆向 Gemini 单线程且不支持工具；助手/术语需要 tools——独立池让两侧并发互不阻塞 |
+| 单池 + 三处端点选择（而非翻译池/助手池两套） | 站点 GPT-pipeline 就是「一个池、每 worker 带协议/思考参数」；两套池会让「同一端点只想给 Agent 用」变成复制粘贴。单池 + `llm.workerId` / `agent.llm.workerId` / `workspace.workerId` 表达力等价，且 `/auth` 全量覆盖不会打乱选择（按 id 独立存储）。「必须选一个」让成本与行为可预测；停用与选择失效统一回落到第一个启用端点。逆向 Gemini 单线程的约束由调度器的全局并发门承担，与池的划分无关 |
+| 三协议只在 daemon 实现（`llm-protocol.mjs`），引擎只服务浏览器 | 浏览器直连 Anthropic 类端点会被 CORS 拦，而 daemon 所有出网都经 `proxy.mjs` 收口；把协议放在边界层后，内部消息保持 OpenAI 中立形状，`agent-tools/session/loop` 与 `estimateTokens` 零改动，油猴侧（只发 completions）与 `engine-test` 也不受影响 |
 | 项目 = 书，不建新实体 | 数据层天然按 bookKey 分账；「项目化」是组织层，不动 schema |
 | 质检 = 确定性启发式 + 落库，无 LLM | 与 LG 对齐且可重复；证据（片段/行号）直接可定位 |
 | warnings 全量替换而非增量 | 源译文随时变，增量难保一致；全量 + 事务简单可靠 |
 | 工作区 CodeAct 用文件（JSONL）跨调用 | 与 LG 契约一致；脚本无状态、可审计（changes 文件即提交意图） |
+| 爬虫解析器动态加载外部 GPL 包，不复制源码 | auto-novel 的 crawler 是现成、持续维护的六源站解析器；复制进 MIT 仓库既有许可污染又失去上游修复。运行时按用户路径加载、`ky` 从该包解析，加载不到就回退站点服务端同步，daemon 保持零依赖 |
+| 工作区操作走 DB 队列 + 页面幂等应用 | daemon 不能直接写浏览器 localStorage；`workspace_ops` 提供持久、可审计、可重试的下行通道，claim/60s 租约解决多标签页并发，幂等让 ack 丢失可安全重放（spec-17） |
+| 账号密码换 refresh-token，而不是伪造长寿命 access | 站点 access 只有 2 小时；refresh 是 auth 服务的 HttpOnly cookie（100 天），页面 JS 拿不到。daemon 自己登录并加密保存，属于正常续期路径，不采用 legado 的 100 天长 token 绕过 |
+| 端点管理只有设置页一个入口 | 同一件事（端点）两套 UI 会让用户不知道该在哪改：工作区页原本的只读折叠卡与设置页端点池重复。合并后端点的编辑/启停/测试/统计都在设置页，工作区页只做「选择」 |
+| 队列渲染签名跳过 + 分页，而不是加大轮询间隔 | live 队列近 500 行时整表重建会吞掉点击（用户反馈「上下移动没做」的真正原因）。签名跳过让没变化的轮询零重建，分页让 DOM 规模恒定；拖拽提交完整顺序，所以分页不影响排序语义 |
+| 链接 origin 先取 `config.origin` 且拒绝私网主机 | 快照 origin 可能残留 mock 站（`127.0.0.1:8790`），直接用会把用户点进本地假站；私网/回环一律拒绝并回退真实站点 |
 | 沙箱网络开放 | 与 LG 一致；fs 由 `--permission` 收紧，子进程/worker 被默认拒绝 |
 | 自动同步挂 5s glance tick | 零新增定时器；指纹短路保证无变化零请求；5s 才能让控制台「从站点同步」按钮几秒内生效（探测是免凭据的本机回环请求，代价可忽略） |
 | 出网代理自研转发（而非 Node `NODE_USE_ENV_PROXY`） | 内置开关只在进程启动前解析代理环境变量、首值终身缓存，做不到「保存即生效」；自研转发挂在既有 fetchImpl 收口（site-client + scheduler 两条请求路径），配置每请求现读，且无 Node 版本门槛 |
 | 站点请求带传输层重试（默认 3 次退避） | 站点只经代理可达、链路抖动频繁（整本导入实测约 1/3 请求首发出错）；只重试网络层失败、HTTP 状态错误照旧直抛，且章/术语表写都是内容幂等的，重试不改语义。次数在控制台「站点与凭据」可调 0–8（默认 3：整本 167 章逐章抓取每轮约 2 章失败，8 次基本清零） |
-| cookie 通道不做 | 站点 API 只认 Bearer；真正续期的 refresh cookie 是 HttpOnly，页面读不到 |
+| cookie 通道不做（浏览器推送） | 站点 API 只认 Bearer；refresh cookie 是 HttpOnly，页面读不到。续期由 daemon 用账号自行登录取得 refresh cookie（spec-18），不经浏览器转发 |
 | 滚动条两侧对称预留（`scrollbar-gutter: stable both-edges`） | 聊天区滚动条占在窗口内部，会把居中的 928px 消息列挤偏半个滚动条宽（8px），而输入框/审批面板在窗口外不跟着动 → 一长对话就错位；两侧预留后内容盒宽度恒定，布局与滚动条有无无关（各页内容列同理保持居中） |
-| UI_HTML 内嵌脚本禁反斜杠转义 | 模板字面量会吃掉 `\n` → 整页静默失效；守卫测试在 daemon-test |
+| UI_HTML 内嵌脚本禁反斜杠转义 | 模板字面量会吃掉 `\n` → 整页静默失效；连正则里的 `\/` 也会被吃掉（`/^https?:\/\//i` 变成除号链），所以内嵌脚本里别写正则字面量转义——用 `startsWith` 判断，或把带转义的代码放模块作用域再 `${…}` 内联。守卫测试在 daemon-test |
 
 ## 7. 测试矩阵
 
@@ -185,10 +223,10 @@ SCAN（分块缓存）→ EXTRACT（爬楼式轮次收敛）→ VERIFY（证据�
 |---|---|---|
 | 用户脚本引擎 | `tools/engine-test.mjs` | mock 8788 |
 | 油猴页面流 | `tools/.e2e-*.js`（inject）+ `tools/.run-suite.mjs` | mock 8788/8790 + CDP 车道 |
-| daemon 纯函数 | quality / translate / processors / prompt / glossary-io / lg-align / agent / agent-skills `-test.mjs` | 无 |
+| daemon 纯函数 | quality / translate / **protocol** / **pool** / workspace / **crawler** / **auth** / processors / prompt / glossary-io / lg-align / agent / agent-skills `-test.mjs` | 无 |
 | daemon 代理 | `daemon/proxy-test.mjs`（本地回环测试代理 + 自签证书 fixture；含 curl 兜底：回落成功 / 开关关闭 / noRetry 不触发 / curl 走代理） | 无 |
-| daemon 冒烟 | `daemon/daemon-test.mjs`（151 例：管线/调度/质检/Agent/会话操作/工作区/LG 导入（含站点 mode=jp 自动对齐）/站点请求重试/连接/术语表 400 幂等/401 分类/托盘端口） | mock 8790 |
-| 浏览器 e2e | `.e2e-agent-ui.js`（助手页）、`.e2e-agent-session-ops.js`（会话操作）、`.e2e-lg-gui.js`（导入 GUI：mock 车道一把 51 项；真机分阶段 `__LG_GUI_TEST` + `cdp setfiles` 真实文件）、`.e2e-daemon-sync.js`（连接/自动同步，含只推 pipeline）、`.e2e-workspace-backup.js`（工作区备份 + pipeline 双仓/jobOnly）、`.e2e-workspace-migrate.js`（旧仓翻译器迁移） | mock 8790 + stub 7343 + CDP 车道 |
+| daemon 冒烟 | `daemon/daemon-test.mjs`（182 例：管线/调度/三协议/端点选择与停用/质检/Agent/会话操作/串行工作区（records/ops/↑↓/reorder/clear-queue/clear-records/retry-all top）/浏览器爬虫/auth 续期（含 401 刷新重发与 `/auth/config`）/Addon 桥空响应/LG 导入（含站点 mode=jp 自动对齐）/站点请求重试/连接/术语表 400 幂等/401 分类/托盘端口） | mock 8790 |
+| 浏览器 e2e | `.e2e-agent-ui.js`（助手页）、`.e2e-agent-session-ops.js`（会话操作）、`.e2e-lg-gui.js`（导入 GUI：mock 车道一把 51 项；真机分阶段 `__LG_GUI_TEST` + `cdp setfiles` 真实文件）、`.e2e-daemon-sync.js`（连接/自动同步、工作区 records/ops/reorder/clear/Addon 桥，52 项）、`.e2e-workspace-gui.js`（GPT 工作区控制台烟测：分页/签名跳过/链接/↑↓/拖拽/筛选/清空/日志/写回计数/设置页端点统计与测试/账号块，45 项）、`.e2e-pool-gui.js`（设置页端点池：批量添加/profile 联动/默认端点/翻译与 Agent 下拉/保存/掩码）、`.e2e-workspace-backup.js`（工作区备份 + pipeline 双仓/jobOnly）、`.e2e-workspace-migrate.js`（旧仓翻译器迁移） | mock 8790 + stub 7343 + CDP 车道 |
 | 真机 | TM 重装（sha256 整文件比对）→ 实站全流程 | 测试 profile + LNA 旗标 |
 
 ## 8. 版本与发布

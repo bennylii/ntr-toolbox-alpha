@@ -43,6 +43,7 @@ node daemon/index.mjs forget    <bookKey>
 - **同步来源**：`POST /auth` 记录 `lastSync { at, origin, UA 摘要, workersCount, mode: auto|manual }`（只记元数据不记 token）→ `/status` 与设置页「连接」区可见（自动/手动）——多浏览器推送时一眼分辨是谁在生效；**油猴「Daemon 连接」开启「自动同步」（默认开）后**：页面加载即自动推送，站内 token 刷新后 ≤5s 自动重推（指纹去重，无变化零请求），不再需要手动点；daemon 报 401（need-auth）时页面开着即可自愈；
 - **从站点同步（控制台按钮）**：设置页「站点与凭据」的「从站点同步」→ `POST /auth/request` 置一条同步请求（5 分钟过期）→ 油猴在 ≤5s 的 daemon 探测里从 `/ping.pendingAuth` 看到标志，**绕过指纹去重**立即推一次凭据 → daemon 收到 `/auth` 清位；按钮会在 35s 内等推送到达并回报结果（前提：站点页面开着且已登录——token 只在站点页面 localStorage 里；**日常浏览器里的用户脚本也要更新到含此功能的版本并刷新页面**，测试 profile 里装的不算）；
 - **跨域白名单**：内置默认 `n.novelia.cc` + `127.0.0.1/localhost`（不可移除）；设置页「连接」区可加附加条目（hostname 或 origin，即时生效）。
+- **账号自动续期**：站点 access token 只有 2 小时，浏览器不在时 daemon 会过期。设置页「站点与凭据 → 账号自动续期」（该分组的**第一个子块**，带状态徽标）填用户名/密码并「保存并登录」：daemon 调 `auth.novelia.cc` 拿 access + HttpOnly refresh-token（AES-256-GCM 加密存 `config.auth`，密钥 `daemon/.auth-key`，已 gitignore），之后每 15 分钟检查、剩余 <20 分钟或站点 401 时自动刷新，refresh 失效则用保存的密码重登；「自动续期」勾选/取消**立即生效**（`POST /auth/config`，不必重新登录）；`GET /auth/status` 只返回脱敏摘要，日志/界面不出现密码或 refresh token。换机或删了 `.auth-key` 需要重新输入密码（spec-18）。
 
 ## 控制台（设置 GUI）
 
@@ -56,12 +57,13 @@ node daemon/index.mjs forget    <bookKey>
   - **导出 LG 源文**：逐章取原文写成纯文本 + 对齐清单（落 `daemon/exports/`，路径显示在卡片里；交给 LinguaGacha 建项目翻译，保持行数）；
   - **导入 LG 译文**：选 LG 导出的结果 txt（清单默认用本会话导出时那份，可另选覆盖）→「校验」逐章核对（行数/空行模式/源 sha1；卡片里直接看到 ✓/✗ 报告与「疑似未翻」行数）→「提交通过章」（可限 N 章）入队 `lg-import`，进度看任务页；上传的副本存 `daemon/uploads/`（可手动清）。与 CLI 的 `export-src`/`import-lg` 是同一套函数，行为完全一致；**站点简介页「下载原文」经 LG 翻译的整本 txt 也能直接选**（自动识别 `mode=jp` 导出格式并抓站点原文对齐，报告里会标注「↻ 已识别站点导出格式」）；
 - **任务**：派发 `translate / glossary / check`（档位、限章数、提案开关），书下拉默认当前项目；
+- **GPT 工作区**：移植旧串行 GPT 工作区的持久队列——自动导入站点 `workspace-gpt` 任务与完成记录（手动开跑）、当前任务/章段进度、结构化日志（最近 500 条，可按任务查看）、**队列每页 100 行**（签名没变就不重建，几百行也不卡）、**拖拽手柄 + ↑/↓/置顶/置底**排序、筛选下拉、清空队列/清空完成记录、重试/删除、站点镜像与手动同步；任务名/项目名可点开 n.novelia.cc 链接；运行控制顶部有**工作区端点**下拉（默认跟随翻译设置）+「端点池（设置）→」跳转 +「账号续期」状态链接，另有站点写回计数（待同步/进行中/失败 + 重试）与爬虫/Addon 状态；见下方「串行 GPT 工作区」；
 - **规则**：pre/post 替换、保留段——列表 = 全局 + 当前项目条目（标注来源）；新增默认作用当前项目，「作用域」可切全局；
 - **提示词**：**全局模板**（所有项目共用，LG 式）四槽编辑；按书覆盖仅 API/CLI 保留（高级用法，UI 不暴露）；
 - **助手**：新会话自动挂当前项目；侧栏会话按项目分组（「通用」组收无书会话）；绑书会话的系统提示注入【当前项目】，工具的 book 参数缺省即此书；对话区支持 markdown 渲染（代码块带语言标签与复制按钮）、每条消息的时间/token、工具调用折叠卡（状态点 + 参数/结果分区）、审批面板结构化预览、生成中光标与步数、智能跟随滚动 +「回到底部」、空态建议提示；窄窗口下侧栏自动收成图标条；
 - **会话操作**：消息悬停可「复制」「编辑」（用户消息 → 内联编辑器「保存并重发/取消」）与「重新生成」（仅末条助手消息，丢弃该轮回答后以原文重跑，用户消息保留）；顶栏与侧栏会话行可「重命名 / 删除」（删除连带该会话的消息与审批记录；跑轮次中会被拒绝）。语义：编辑/重新生成都按截断点重跑（删除 seq ≥ 截断点的消息），若历史摘要跨过截断点则整段清掉（摘要由模型生成，无法重算）；
-- **设置**：全局设置（作用于所有项目）——八个区块：**连接**（端口 / 跨域白名单附加条目 / 上次同步来源）／**翻译模型池**（端点增删改，key 只写不回显、留空 = 按 id 保持原值）／**助手/术语模型池**（独立端点与并发限流；清空 = 跟随翻译池）／**翻译池调度与限流**／**助手池调度与限流**／**助手参数**（审批模式、maxSteps、工具结果截断、上下文预算）／**站点与凭据**（origin + 「从站点同步」按钮 + token 直填 + **站点请求重试次数** 0–8）／**网络代理**（出网代理开关 / 地址 / 直连列表 / 直连-代理对比测试）。站点「Daemon 连接」推送仍会整表覆盖**翻译池**（最后写入者赢），但**不再覆盖**显式配置过的助手池；
-- **状态**：当前项目概要 + llm 双池统计（并发峰值/冷却/重试）、用量、RSS 采样；
+- **设置**：全局设置（作用于所有项目）——八个区块：**连接**（端口 / 跨域白名单附加条目 / 上次同步来源）／**端点池**（**端点管理的唯一入口**：一个池，只负责保存端点配置；批量添加 = models × keys 笛卡尔积；每卡可设接口格式（6 档 profile）、默认档额外有「思考参数格式」（自动识别/OpenAI/DeepSeek/GLM/Qwen/OpenRouter/Together/豆包/Gemini/不发）与「思考强度」，并发数（**只记录不生效**）、端点、模型、key；key 只写不回显、留空 = 按 id 保持原值；每卡另有**角色徽标**（翻译 + Agent / 翻译端点 / Agent 端点 / 工作区端点 / 未使用）、**统计**（协议 + 翻译/Agent 请求与失败数）与**测试**按钮（结果直接显示在卡内，停用端点也能测））／**翻译设置**（选择翻译端点 + 调度限流）／**Agent 设置**（选择 Agent 端点 + 调度限流）／**助手参数**（审批模式、maxSteps、工具结果截断、上下文预算）／**站点与凭据**（**账号自动续期**——该分组的**第一个子块**，用户名/密码/自动续期（勾选即存，不必重登）/保存并登录/立即刷新/清除，带状态徽标；origin + 「从站点同步」按钮 + token 直填 + **站点请求重试次数** 0–8 + **浏览器爬虫**（模块路径/传输 auto·direct·browser/保存/重新加载/状态））／**网络代理**（出网代理开关 / 地址 / 直连列表 / 直连-代理对比测试）。站点「Daemon 连接」推送仍会整表覆盖池的 `{endpoint, model, key, concurrency, profile}`（最后写入者赢），但**停用状态与三处端点选择**按 id 保留（daemon 独有，站点没有这些概念）；**默认档的思考参数**也按 id/key 合并保留（站点空 values 不会抹掉本地设置）；
+- **状态**：当前项目概要 + llm 两调度器统计（并发峰值/冷却/重试/最近协议）、用量、RSS 采样；
 - **技能**：全局资源（`skills/` 目录，LG 式 SKILL.md 包），不随项目变化。
 
 安全：跨域仅放行 `n.novelia.cc` 与 `127.0.0.1/localhost`（其它 Origin 的写请求与预检直接 403）；服务只监听 127.0.0.1。
@@ -85,7 +87,7 @@ node daemon/index.mjs forget    <bookKey>
 
 ## 网络代理（出网）
 
-站点 `n.novelia.cc` 在墙内需要代理才能访问；daemon 的出网（站点 API、翻译池、助手/术语池）与控制台设置页「**网络代理**」区块共用一份配置：
+站点 `n.novelia.cc` 在墙内需要代理才能访问；daemon 的出网（站点 API、两个 LLM 调度器）与控制台设置页「**网络代理**」区块共用一份配置：
 
 - **配置形状**：`config.proxy = { enabled, url, noProxy }`——`url` 只支持 `http://` / `https://`（可带 `user:pass@` 凭据），**不支持 SOCKS5**；`noProxy` 是逗号分隔的直连列表（默认 `127.0.0.1,localhost,::1`，也可写域名，命中本域与其子域）；
 - **保存即生效**：不重启 daemon（每次请求现读配置；这也是没有用 Node 内置 `NODE_USE_ENV_PROXY` 的原因——内置开关只在进程启动前解析环境变量且首值终身缓存）；
@@ -98,13 +100,15 @@ node daemon/index.mjs forget    <bookKey>
 
 ## 调度与限流（默认单线程，适配 Gemini 逆向 / 单槽上游）
 
-所有 LLM 调用都经 `daemon/scheduler.mjs`（规格 `docs/cleanroom/spec-06-llm-scheduler.md`），分**两个独立池**：
+所有 LLM 调用都经 `daemon/scheduler.mjs`（规格 `docs/cleanroom/spec-06-llm-scheduler.md`；端点池/选择/三协议见 `spec-15-worker-pool-roles.md`）：
 
-- **翻译池**（`config.workers` + `config.llm`）：翻译管线专用；油猴「Daemon 连接」推送与设置页编辑都写这里；
-- **助手/术语池**（`config.agent.workers` + `config.agent.llm`）：助手 Agent 与术语管线用（工具调用模型），**独立的并发门/冷却/RPM，与翻译互不抢在途额度**；未显式配置时镜像翻译池，显式配置后油猴推送不再覆盖（设置页「清空」回到跟随模式）；
+- **一个端点池**（`config.workers` + `config.workerOff`）：油猴「Daemon 连接」推送与设置页编辑都写这里；端点池只负责配置，不再有「用途/角色」字段（旧 `config.workerRoles` 保留但忽略）；
+- **三处选择**：翻译设置 `config.llm.workerId`、Agent 设置 `config.agent.llm.workerId`、工作区覆盖 `config.workspace.workerId`（空 = 跟随翻译）。**必须选一个**：空/失效时回落到第一个启用端点，不做全池轮转；术语提取/审核跟随 Agent 端点；
+- **两个调度器实例，同一份启用池**：翻译调度器（`config.llm`）与 Agent 调度器（`config.agent.llm`）各有**独立的并发门/冷却/RPM，互不抢在途额度**；每次调用由管线显式点名 `workerId`（同一 id 两套冷却状态各自记账）。停用（`workerOff`）的端点不进入下拉与调度池，但工作区「测试」仍可单独打它；
+- **三协议**（`daemon/llm-protocol.mjs`，请求形态唯一实现）：每行的「接口格式」决定 URL / 认证头 / 请求体 / 响应解析——`openai-completions`（默认）、`openai-responses`（`/responses`，`input[]` + 扁平 tools + `store:false`）、`anthropic-messages`（`/v1/messages` + `x-api-key` + 顶层 system + `tool_use`/`tool_result`）；openrouter.ai 走 anthropic 形态时自动切 Bearer。profile 的「思考/思考强度」按上游语义注入顶层参数（`deepseek` → `thinking`+`reasoning_effort`，`openai-responses` → `reasoning.effort`，`anthropic` → `thinking`+`output_config.effort`）。**引擎（`GlossaryEngine`）只服务油猴浏览器侧**，daemon 不再经 `engine.createRequester`；
 
 - **全局并发门**：`--max-in-flight N`（默认 1）——同刻最多 N 个在途请求、FIFO 排队；劈半重试、提取、核实同样受管；
-- **接口池**：多 worker（同端点多 key）轮转；单 key 连续失败按 15s/30s/60s 阶梯冷却，成功清零；全部冷却时等待最早解冻者；
+- **接口池**：多端点（同端点多 key）在调度器底层仍可轮转；daemon 的正式调用按三处选择点名，选中端点冷却时等待它恢复（15s/30s/60s 阶梯，成功清零），不会自动切到其它端点；
 - **上游限流**：遵循 Retry-After / `retryAfterMs`（下限 1s、上限 300s）；传输层最多 `--transport-retries N`（默认 3）次，等待发生在并发额度之外；凭据类错误不重试；
 - **RPM 节流**：`--rpm N`（默认 0 = 不限）；
 - **上下文守卫**：`--max-prompt-chars N`（默认 12000，≈16K token 内）超限只告警；`--strict-prompt` 时直接失败、不发请求；
@@ -115,7 +119,7 @@ node daemon/index.mjs forget    <bookKey>
 
 `node daemon/index.mjs agent`（缺 `--message` 进交互模式；`/stop` 中止当前轮、`/exit` 退出）。
 
-- **模型要求**：OpenAI 兼容 Chat Completions 且支持 `tools/tool_calls`；走独立的**助手/术语池**（`config.agent.workers`，设置页直接配置），与翻译池（逆向 Gemini 单线程）互不抢并发；请求同样经调度器（并发门/冷却/限速/RPM 与用量记账）。
+- **模型要求**：设置页「Agent 设置」选中的端点必须支持工具调用（三种接口格式都可：completions 的 `tool_calls` / responses 的 `function_call` / anthropic 的 `tool_use`）；Agent 调度器（`config.agent.llm`）与翻译调度器**并发额度独立**，但两者共享同一个启用池——把翻译换到别的端点即可让 Agent 用自己的模型；请求同样经调度器（并发门/冷却/限速/RPM 与用量记账）。
 - **循环**：系统提示 + 历史 → 模型 → 顺序派发工具 → 回填 `role:'tool'` 结果 → 直到无工具调用；单轮步数上限 24（可配）、支持中止与失败续聊。
 - **会话**：`agent_sessions/agent_messages/agent_decisions` 落 SQLite；时间线全量保留，超阈值时把旧段摘要化（`summaryUpTo` 之后才进模型）。`--session <id>` 续用上次会话。
 - **项目绑定**：会话可绑书（控制台新会话挂「当前项目」；`POST /agent/session {bookKey}`、CLI `agent --book` 同效）；绑书会话每轮注入【当前项目】上下文——工具的 book 参数缺省即此书，操作其它书需用户明说；侧栏会话按项目分组，「通用」组收无书会话。
@@ -236,9 +240,35 @@ node daemon/index.mjs import-lg --book <key> --txt <LG结果.txt> --manifest <�
   `Access-Control-Allow-Private-Network: true`；浏览器侧首次可能仍需在地址栏允许本站的本地网络权限；
 - 站点被墙（墙内直连不上 n.novelia.cc）时：先在控制台设置页「网络代理」填本机代理（如 `http://127.0.0.1:6789`）并点「测试」确认代理侧通、再跑翻译。
 
+## 串行 GPT 工作区（移植旧 `/workspace/gpt`）
+
+上游 `fd90b2d4` 删掉了旧的串行 GPT 工作区，daemon 在控制台「GPT 工作区」页移植了它的任务语义，并补上旧 Sakura 式的分段与前文上下文。规格：`docs/cleanroom/spec-14-serial-workspace.md`（双向同步另见 `spec-17`）。
+
+- **队列来源（上行）**：油猴每 5s 探测 daemon 时顺带读站点 `workspace-gpt` 原始 JSON（只读，不调用会做迁移写回的 `_getData`），把 `jobs` 与 `uncompletedJobs`（records）一起推；任务/进度/完成记录有变化才 `POST /workspace/snapshot`，控制台「手动同步工作区」走 `/workspace/request` + `/ping.pendingWorkspace` 强制推一次。
+- **操作与完成状态（下行）**：daemon 的重试/重试未完成（failed **与 ignored**，可置顶）/↑↓/置顶置底/**拖拽重排**/删除/清空已完成/**清空队列**/**清空完成记录**/任务完成或暂停写进 `workspace_ops`，页面 claim 后按站点 store 语义应用到 `workspace-gpt`，ack 并立即回推。60 秒租约 + 幂等应用，ack 丢失可安全重放；控制台显示待同步/进行中/失败并可「重试失败写回」。**双向写回以最后写入为准，不要同时跑站点 worker 与 daemon。**
+- **自动入队、手动开跑**：快照里的未完成 web/文库任务自动进 daemon 队列（`autoImport` 默认开），但不会自己开跑；点「开始」前必须勾选「已停止站点 GPT-pipeline worker」。`local` / `personal*` 只镜像显示，标「不可执行」。
+- **任务串语义**：`web/{p}/{id}?startIndex&endIndex&level`、`wenku/{id}/{vol}/{...}`；`normal/expire/all` 原样，`sync` 表示源文强制同步（有爬虫时生效，见下节），文库忽略区间；完成后按站点快照 `finishAt` 或 `progress.finished>=total` 对账，站上已完成的任务不会在 daemon 里重跑；站点点「重试」使 `createAt` 变新时 daemon 行自动复活为 `pending`。
+- **Sakura 式分段/上下文**：`segLength` 默认 **1500**、`segMaxLines` 默认 **20**（按行原文长度累加，下一行超字数或满 20 行即切段，**最后一段按剩余行截断**，超长行独占一段），空行与 `<图片>` 开头的行先过滤、提交前原位回填；每个前序分段以「原文 `user` + 译文 `assistant`」成对插入当前请求之前，`prevSegLength` 默认 **3000**（按原文+译文两边的字符数、从最新分段往旧整段截断，0 = 关闭），**每章重置**；通道仍是 `translatorId='gpt'` 的 `#n:` 协议，不做 Sakura 翻译器/模型探测。普通「任务」页 `/run` 仍是 1500 字/30 行，与工作区互不影响（workspace 强制关闭「参考上文/下文」）。
+- **串行与续跑**：一次只跑一个 job/章/段（`concurrency=1`）；暂停/重启后 job 回 `pending`，已译章靠 `progress`、段靠 `segcache` 续跑，上下文由已完成的段按序重放。站点删除的任务留 `ignored` 墓碑，只有 `createAt` 变化才复活；`seen jobs ∪ seen records ∪ 待写回操作` 是墓碑保护区；快照带 `truncated` 或 `readable=false` 时不做墓碑/导入，避免误删。
+- **日志与链接**：`translate-pipeline` 通过 `onLog` 上报 `{at,level,scope,msg,chapter,chapterIndex,chapterTotal,segments}`（scope：run/plan/chapter/segment/cache/retry/crawler/upload），runner 保留最近 **500** 条；当前任务卡显示最近 120 条（自动滚底），队列行「日志」可看该任务完整日志。任务名/项目名在 web/wenku 时有 n.novelia.cc 链接（新标签），local 无链接。链接 origin 由 `pickSiteOrigin(configOrigin, snapshotOrigin)` 决定：**先取 `config.origin`**（油猴推来的真实站点），其次快照 origin，且**拒绝 loopback/私网/`.local`/`.internal` 主机**，否则回退 `https://n.novelia.cc`——所以库里残留的 mock 快照不会把链接指到 `127.0.0.1`。
+- **队列可读性（几百行也不卡）**：轮询先算队列签名（任务/state/sortOrder/progress/error + 当前页 + 筛选），**没变就不重建表格**；列表**每页 100 行**（页码存模块变量，轮询不丢），表体固定高度可横向滚动，操作列吸右。每行有 `≡` **拖拽手柄**（原生 HTML5 DnD）与 ↑/↓/置顶/置底；拖拽提交的是**不受分页影响的完整顺序**（`POST /workspace/control {action:'reorder'}`），运行中的任务不参与重排。工具栏另有筛选（待处理+失败/全部/待处理/失败/已完成/不可执行）、清空队列、清空完成记录。进度条按旧工作区语义算 `(finished+error)/total`（total=0 显示 100%）。
+- **工作区端点**：运行控制顶部下拉默认「跟随翻译设置」；选具体端点只覆盖本工作区队列（存 `config.workspace.workerId`，改动即生效于下一个任务），普通「任务」页翻译仍用翻译设置。旁边是「**端点池（设置）→**」跳转按钮——**端点的编辑/启停/测试/统计统一在设置页**，工作区页不再有只读端点卡。运行控制另有「账号续期：未配置/已配置 →」链接，跳到设置页「站点与凭据 → 账号自动续期」。
+- **与旧 auto-novel GPT 工作区的对齐**：P0 已对齐——拖拽排序、任务名链接、队列/记录分表 + 筛选、批量清理、进度条含 error、重试覆盖 failed+ignored 且可置顶、`sync` 档无爬虫时回退服务端抓源、GPT 过滤 `<图片>` 行。明确不做：local/personal 任务执行、多 worker 并发、旧 Sakura 退化/逐行翻译。逐条清单见 spec-14 §7。
+- **控制面**：`GET /workspace`（含只读 `pool`、`selection`、`auth`、`ops`、`crawler`）、`POST /workspace/snapshot|request|config|control|test-worker`、`POST /workspace/ops/claim|ack|retry`；`/workspace/config` 接受 `segLength/segMaxLines/prevSegLength/workerId`（workerId 空 = 跟随，非空必须是启用端点）；`/workspace/control` 动作含 `start/pause/retry/retry-all(top)/delete/clear-done/clear-queue/clear-records/reorder/move-*/reimport`；`/ping` 增 `pendingWorkspace` 与 `pendingWorkspaceOps`。测试：`node daemon/workspace-test.mjs`，`tools/.e2e-workspace-gui.js`，`.e2e-daemon-sync.js`。
+
+## 浏览器爬虫（任务串带 `useBrowserCrawler=true`）
+
+站点解析器**不重写**：daemon 动态加载本机 auto-novel 的 GPL crawler 包（不复制源码、不进依赖），六个源站 syosetu/kakuyomu/novelup/hameln/alphapolis/pixiv。规格 `docs/cleanroom/spec-16-browser-crawler.md`。
+
+- **加载**：设置页「站点与凭据 → 浏览器爬虫 → 模块路径」，或环境变量 `AUTO_NOVEL_CRAWLER`；留空自动探测 `%USERPROFILE%/auto-novel/packages/crawler/dist/index.js`（及仓库同级路径）。`ky` 从该包自己的 node_modules 解析。加载不到时任务仍执行，逐章回退站点服务端同步（`chapter-task?sync=true`）。
+- **传输**：`auto`（默认）在页面 Addon 通道在线时走浏览器，否则 direct；`direct` 全部走 Node（经「网络代理」）；`browser` 强制走 Addon。hameln/alphapolis 走 `tabFetch`（hameln 先写 `over18=off`，alphapolis 等 Cloudflare），其余用 `Addon.fetch`。
+- **Addon 通道**：daemon 把请求放进内存队列，油猴在站点页面长轮询 `GET /browser/next?wait=20000`，调 `unsafeWindow.Addon` 执行后 `POST /browser/result`（body base64）。白名单仅六个源站 + `i.pximg.net`，仅 GET/HEAD/POST，单请求 90 秒、请求体 ≤10MB；**需要开着 n.novelia.cc 且已安装 auto-novel addon**，否则自动 direct/服务端回退。`/ping.browserBridgeActive` 只表示 90 秒内有心跳。
+- **写回规则**：元数据按站点契约 POST/PUT；非 `sync` 档目录**只允许追加**（目录变短、已有条目标题/ID/顺序变化、无新增都跳过），`sync` 档全量覆盖；章节非 force 时 POST，400「章节已存在」视为跳过；force 先 PUT，404 再 POST。失败只记日志并回退服务端同步，不阻断后续章节。
+- **控制面**：`GET /crawler/status`（loaded/providers/transport/effectiveTransport/addonConnected/lastError）、`POST /crawler/config|reload`；工作区运行控制显示「解析器已加载/未加载 · Addon 连接 · 回退方式」。
+
 ## 与浏览器工作区的关系
 
-- **不要同时用浏览器工作区与 daemon 跑同一本书**：daemon 有锁，但浏览器侧不感知；
+- **不要同时用浏览器工作区与 daemon 跑同一本书**：daemon 有锁，但浏览器侧不感知；移植工作区也遵循这条——启动前先停站点 GPT-pipeline worker（UI 强制勾选确认）；
 - 上传契约与站点完全相同：带当前 `glossaryId`、段落数严格一致；术语表更新会让章节变成
   expire，下一次 `translate --level expire` 自动补翻；
 - 失败语义：单章失败记入统计并继续（可在 `status` 的 runs 里看到）；401 → 整轮终止并提示重新同步凭据。
@@ -253,7 +283,12 @@ node daemon/index.mjs import-lg --book <key> --txt <LG结果.txt> --manifest <�
 
 ```
 PORT=8790 node mock-llm/server.mjs     # mock（翻译用例：POST translate-v2 + 翻译提示词分支）
-node daemon/translate-test.mjs          # 纯函数单测（分段/提示词/解析/重试/二分）
+node daemon/translate-test.mjs          # 纯函数单测（分段/Sakura 上下文/提示词/解析/重试/二分）
+node daemon/protocol-test.mjs           # 三协议纯函数单测（端点归一/请求头/请求体/tools 三形状/响应解析/profile 参数；无需 mock）
+node daemon/pool-test.mjs               # 端点池单测（归一/停用过滤/选择解析/迁移三情形//auth 合并/保存合并；无需 mock）
+node daemon/workspace-test.mjs          # 串行工作区（任务串/区间档位/快照 records/墓碑/ops/runner；临时 DB，无需 mock）
+node daemon/crawler-test.mjs            # 浏览器爬虫（假 crawler 模块/加载/传输/目录规则/章节写回/回退；无需 mock）
+node daemon/auth-test.mjs               # 账号续期（加密往返/JWT/cookie/登录刷新/回退/token 优先级；无需 mock）
 node daemon/quality-test.mjs            # 质检纯函数单测（七码 + 批量报告；无需 mock）
 node daemon/processors-test.mjs         # 处理链单测（占位符/保留段/替换表/标点；无需 mock）
 node daemon/prompt-test.mjs             # 提示词模板单测（默认逐字一致/回退/槽位；无需 mock）
@@ -262,7 +297,7 @@ node daemon/lg-align-test.mjs           # LG 译文对齐单测（导出行映�
 node daemon/proxy-test.mjs              # 出网代理单测（配置/直连匹配/绝对形式+CONNECT 回环集成；无需 mock）
 node daemon/agent-test.mjs              # Agent 单测（参数解析/裁剪/会话/压缩/决策/循环/截断重跑；无需 mock）
 node daemon/agent-skills-test.mjs       # 技能目录单测（frontmatter/发现/读取/逃逸；无需 mock）
-MOCK_ORIGIN=http://127.0.0.1:8790 node daemon/daemon-test.mjs   # 冒烟：全管线/跳过/续跑/控制面/调度器/质检/处理链/模板/互通/助手/设置页双池/LG导入
+MOCK_ORIGIN=http://127.0.0.1:8790 node daemon/daemon-test.mjs   # 冒烟：全管线/跳过/续跑/控制面/调度器/三协议/端点选择与停用/质检/处理链/模板/互通/助手/设置页/LG导入/工作区双向（reorder/clear/retry-top）/爬虫/auth（182 例）
 powershell -File daemon/tray.ps1 -TestSpawn -Port 7377          # 托盘冒烟：拉起(临时db)→等就绪→杀掉；-SmokeGui N 只验 GUI 初始化
 # 助手页 e2e（浏览器车道）：mock 在 8790，daemon 在 7355（--db daemon/.tmp-agent-ui.db），见 tools/.e2e-agent-ui.js 头部跑法
 # 助手页会话操作 e2e：mock 在 8790，daemon 在 7358（--db daemon/.tmp-agent-ops.db），见 tools/.e2e-agent-session-ops.js 头部
@@ -270,6 +305,8 @@ powershell -File daemon/tray.ps1 -TestSpawn -Port 7377          # 托盘冒烟�
 #   一把跑完（契约格式 + 站点 mode=jp 格式自动对齐 + 回读校验三段）：CDP_PORT=9335 node tools/cdp.mjs open http://127.0.0.1:7356/ui && node tools/cdp.mjs evalf tools/.e2e-lg-gui.js
 #   真机分阶段（长流程）：window.__LG_GUI_TEST={bookKey,txtPath,expect,limit} + phase=export/open/setfiles/verify-start/verify/apply/await/readback-open/readback，
 #   文件用 CDP 原生塞盘上的真实 txt：node tools/cdp.mjs setfiles "#books-table .proj-card .proj-detail input[type=file]" "<LG译文.txt>"
-# Daemon 连接 e2e：mock 8790 + tools/.run-daemon-stub.mjs（7343：/ping /auth /last /request-auth /reset），见 tools/.e2e-daemon-sync.js 头部
+# Daemon 连接 e2e：mock 8790 + tools/.run-daemon-stub.mjs（7343：/ping /auth /last /request-auth /request-workspace /reset /seed-ops /browser/*），见 tools/.e2e-daemon-sync.js 头部（52 项，含 records/ops/reorder·clear/retry-top/Addon 桥）
+# GPT 工作区 GUI 烟测：daemon 7371（--db daemon/.ws-gui-test.db 空库），CDP 开 /ui 后 node tools/cdp.mjs evalf tools/.e2e-workspace-gui.js（45 项，含分页/链接/↑↓/拖拽/筛选/清空/日志/写回计数/设置页端点卡与账号块）
+# 设置页端点池 GUI 烟测：daemon 7371（同上），CDP 开 /ui#settings 后 evalf tools/.e2e-pool-gui.js（批量添加/profile 联动/默认端点/翻译与 Agent 下拉/保存/掩码）
 # 控制台「从站点同步」按钮 e2e：daemon 7359（--db daemon/.tmp-token-sync.db），见 tools/.e2e-token-sync.js 头部
 ```

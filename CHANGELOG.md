@@ -6,6 +6,91 @@ All notable changes 按版本记录；版本号跟随油猴脚本 `@version`。
 
 自 v0.8.0-alpha.2 之后的增量（均已合入 main，未打 tag）：
 
+### daemon：工作区队列可用性 + 端点池合并到设置 + 账号续期入口（spec-14/15/17/18 修订）
+
+用户实机验收后的五点反馈：① 拆 commit；② 队列条目上下移动与「点名称进站点页面」看着像没做；③ 继续与旧 auto-novel GPT 工作区对比；④ 工作区那套只读端点与设置页端点池合并成一套；⑤ 账号密码框找不到。
+
+- **队列渲染不再整表重建**：live 队列有近 500 行，原 `renderWsQueue` 每 1.5s 重建整表（约 3500 个按钮），点击被重绘吞掉、移动一两位也看不出来。现在先算队列签名（任务/state/sortOrder/progress/error + 当前页 + 筛选），**没变就不重建**；队列改**每页 100 行**分页，页码存模块变量、轮询不丢；表体固定高度 460px 可横向滚动，操作列 `position: sticky; right: 0`。
+- **排序与拖拽**：每行加 `≡` 拖拽手柄（原生 HTML5 DnD，拖到目标行按指针 Y 决定插前/插后），保留 ↑/↓/置顶/置底；运行中的行禁用拖拽与移动。新增 `POST /workspace/control {action:'reorder', tasks:[…]}` → `store.setWorkspaceJobOrder()`（事务内全序写 `sortOrder`）→ 写回 `workspace_ops` 的 `reorder`，油猴侧按 `payload.tasks` 重排 `workspace-gpt.jobs`（未列出的任务保持原相对顺序排在后面）。
+- **链接不再指向本地 mock**：`#siteOrigin()` 改为纯函数 `pickSiteOrigin(configOrigin, snapshotOrigin)`——**先取 `config.origin`**，其次快照 origin，且**拒绝 loopback/私网/`.local`/`.internal` 主机**（`isLocalOrPrivateHost`），否则回退 `https://n.novelia.cc`。此前 live 库残留的 mock 快照 origin（`http://127.0.0.1:8790`）会把用户看到的链接全指到本地 mock。描述为空时用任务串做链接文本。
+- **端点池合并成一套**：删掉工作区页的 `#ws-pool-fold` 只读折叠卡与 `renderWsPool`（`renderWsPool` 一并删除）；端点的**编辑/启停/测试/统计统一在设置页**。设置页端点卡新增**角色徽标**（翻译 + Agent / 翻译端点 / Agent 端点 / 工作区端点）、**统计行**（协议 + 翻译/Agent 请求与失败数，取 `GET /settings` 新下发的 `workers` stats）与**测试按钮**（`POST /workspace/test-worker`，结果显示在卡片内，停用端点也能测）。工作区页只留「工作区端点」下拉 + 一个「端点池（设置）→」跳转按钮。
+- **账号密码框提到最上面**：设置页「站点与凭据」分组的**第一个子块**就是「账号自动续期」（原来排第 6 位、要往下滚才看得到），带状态徽标（已配置/未配置/错误）；**「自动续期」勾选即存**（新增 `POST /auth/config {autoRefresh}` 与 `AuthSession.setAutoRefresh()`），不再必须点「保存并登录」；GPT 工作区页运行控制加「账号续期：未配置/已配置 →」链接（`GET /workspace` 响应新增 `auth` 摘要），点一下跳到设置页该块。
+- **旧 auto-novel GPT 工作区 P0 对齐**：队列/完成记录分开 + 筛选下拉（待处理+失败/全部/待处理/失败/已完成/不可执行）；新增「清空队列（不含运行中）」与「清空完成记录」（`clear-queue`/`clear-records` op，带 task 列表，页面端只删这些任务）；进度条语义改为 `(finished + error) / total`（`total=0` 显示 100%）；`retry-all` 同时重置 **failed 与 ignored**，并支持 `top` 置顶（Ctrl/Cmd 点「重试未完成」= 置顶）；`level=sync` 在**没有爬虫钩子时回退站点服务端 `chapter-task?sync=true`** 抓源（此前静默退化成 `expire` 不抓源）；GPT 模式过滤 `<图片>` 开头行（`isTranslatableParagraph`），提交前原位回填，段数与顺序不变。对齐清单与**明确不做**的部分写进 spec-14 §7。
+- **控制面**：`/workspace/control` 增 `reorder`/`clear-queue`/`clear-records`、`retry`/`retry-all` 增 `top`；新增 `POST /auth/config`；`GET /settings` 的 `workers` 带 per-worker 统计；`GET /workspace` 增 `auth`；`GET /status` 增 `version`；`/ui` 响应加 `Cache-Control: no-store`（重启后不再看到旧页面），页头显示 daemon 版本。
+- **测试**：`workspace-test` 27→**32/0**（reorder 顺序/未列出任务保持相对顺序、clearQueue/clearRecords、retryAll 含 ignored 与 top、`pickSiteOrigin` 拒绝 loopback/私网、`syncSource` 透传）；`translate-test` 33→**35/0**（GPT `<图片>` 过滤、管线 `syncSource` → `chapter-task?sync=true`）；`auth-test` 10→**11/0**（`setAutoRefresh` 即时落库）；`daemon-test` 177→**182/0**（reorder/clear-queue/clear-records 控制面、retry-all 含 ignored 与 top、`/workspace` auth 摘要、`/auth/config`、`/settings` 端点统计、`/ui` 无缓存 + 新标记）；`tools/.e2e-workspace-gui.js` 41→**45/45**（分页/签名跳过/↑↓ 改顺序/合成拖拽/筛选/链接指向 n.novelia.cc/清空/设置页端点卡统计与测试/账号块与工作区入口）；`tools/.e2e-daemon-sync.js` 47→**52/52**（reorder/clear-queue/clear-records/retry-all(top) 在 `workspace-gpt` 上的应用与 ack）。
+- **文档**：spec-14 增 §7「与旧 auto-novel GPT 工作区的对齐清单」与 §9 测试；spec-15 端点管理收敛到设置页；spec-16 记 `syncSource` 服务端回退；spec-17 增 reorder/clear-queue/clear-records/retry-all(top) 四类 op；spec-18 记账号入口与 `/auth/config`；`docs/upstream-sync.md` 修正 `prevSegLength` 默认 1000→**3000**。
+
+### daemon：工作区五项改造 + 分段 + 爬虫 + 自动续期（spec-16/17/18）
+
+- **端点区移到队列上方并折叠**：工作区页的只读端点卡片从页面底部移到队列之前，改成静态 `<details id="ws-pool-fold">`（默认收起；1.5s 轮询只替换内容，不破坏展开状态），摘要显示总数/启用/停用/翻译/Agent 选择。**（本节此条已被上一节的「端点池合并成一套」取代——只读折叠卡已删除。）**
+- **浏览器爬虫（spec-16）**：`useBrowserCrawler=true` 的 web 任务可执行。解析器**动态加载**外部 `auto-novel/packages/crawler`（GPL-3.0，六源站；不复制源码、不加依赖，`ky` 从该包解析），传输 `auto/direct/browser`；Addon 通道由 daemon `BrowserBridge` + 油猴长轮询 `/browser/next` 组成（六源站 + pximg、GET/HEAD/POST、90s/10MB），hameln/alphapolis 走 `tabFetch`。抓到的元数据/章节由 `crawler-writeback.mjs` 写回站点：非 sync 目录仅允许追加，章节非 force POST、已存在跳过，force PUT→404 POST；失败按章回退 `chapter-task?sync=true`。加载不到时任务仍执行。
+- **任务/项目名可点开站点**：`state()` 为 web/wenku 生成 `url`（origin 取快照，缺省 `https://n.novelia.cc`），UI 渲染新标签链接；local 无链接。**（origin 的取法已被上一节修正为「先 `config.origin`、拒绝 loopback/私网」。）**
+- **双向同步（spec-17）**：新增 `workspace_ops`（第 21 表）。daemon 的 retry/retry-all/↑↓/置顶置底/删除/清空已完成/完成/进度写回，油猴 `POST /workspace/ops/claim` 领取（60s 租约）→ 幂等应用到 `workspace-gpt` → ack → 立即强推快照；`/workspace/ops/retry` 重试失败项。快照新增 `records`（`uncompletedJobs`），导入顺序 records→jobs，job 优先；站点重新入队/排序/墓碑保护区（seen jobs ∪ records ∪ 待写回 task）齐备。控制台显示待同步/进行中/失败并可重试。
+- **细粒度日志**：`translate-pipeline` 通过 `onLog` 上报 `{at,level,scope,msg,chapter,chapterIndex,chapterTotal,segments}`（run/plan/chapter/segment/cache/retry/crawler/upload），runner/store 保留 500 条；当前任务卡显示最近 120 条并自动滚底，队列行「日志」看完整日志；旧字符串日志兼容。
+- **工作区分段改为 1500 字 / 20 行**：`segmentLinesByLength` 新增 `maxLines`，工作区默认 `segLength=1500`、`segMaxLines=20`、`prevSegLength=3000`，最后一段按剩余行截断；普通翻译仍是 1500 字/30 行。旧默认 500/1000 自动迁移，用户手改值不动。
+- **账号自动续期（spec-18）**：设置页「站点与凭据」新增用户名/密码/自动续期/保存并登录/立即刷新/清除。daemon 调 `auth.novelia.cc` 登录，AES-256-GCM 保存密码与 HttpOnly refresh-token（密钥 `daemon/.auth-key`，已 gitignore），每 15 分钟检查、剩余 <20 分钟或站点 401 时单飞刷新，refresh 失效回退密码重登；`SiteClient` 401 最多重发一次。`/auth/status`、`/settings`、日志不出现 secret；页面推送 token 只有更晚过期才接受。
+- **控制面**：`/auth/status|login|refresh|clear`、`/crawler/status|config|reload`、`/browser/hello|next|result`、`/workspace/ops/claim|ack|retry`；`/ping` 增 `pendingWorkspaceOps`、`browserBridgeActive`、`crawler`；`/workspace/config` 接受 `segMaxLines`。
+- **测试**：新增 `crawler-test` **12/0**、`auth-test` **10/0**；`workspace-test` **27/0**、`translate-test` **33/0**、`daemon-test` **177/0**（含 401 刷新后重发一次/刷新失败保留原 401、Addon 桥 204/304 空响应）、`.e2e-workspace-gui.js` **41/41**、`.e2e-daemon-sync.js` **47/47**。回归全绿：quality 38/0、lg-align 49/0、pool 34/0、proxy 32/0、protocol 78/0、processors 11/0、prompt 10/0、agent 23/0、agent-skills 13/0、glossary-io 7/0、engine 98/0。
+- **文档**：新增 spec-16/17/18；更新 spec-14（折叠/链接/↑↓/日志/records/ops/1500×20）、spec-11（自动续期）、`docs/architecture.md`（21 表、爬虫/续期/双向流）、`daemon/README.md`、`AGENTS.md`。
+
+### daemon：端点池 + 翻译/Agent 各选一个端点 + 工作区运行端点（spec-15 修订）
+
+端点池不再用每行的「用途」下拉分配流向；改为**翻译设置、Agent 设置各选一个端点**，GPT 工作区可单独覆盖。三协议、单池与一次性迁移沿用上一节实现：
+
+- **数据模型**：`config.workers` + `config.workerOff` 仍是唯一定义源；新增 `config.llm.workerId`（翻译）、`config.agent.llm.workerId`（Agent/术语）、`config.workspace.workerId`（工作区覆盖，空 = 跟随翻译）。**必须选一个**：空/失效一律回落到第一个启用端点，不做全池轮转；`config.workerRoles` 保留在 DB 但不再读、不再写、不参与过滤。
+- **选择解析**：`worker-pool.mjs` 新增 `poolEnabled` / `resolveWorkerId` / `resolveSelections` / `poolSummary`，删除 role 常量与 `normalizeRole`/`roleMatches`/`roleSummary`/`poolForRole`。启动、`/settings`、`/workspace`、CLI status 共用同一套解析；每次设置/同步写入后 `sanitizeSelections()` 把失效选择落库校正。
+- **调度与管线**：两个调度器实例都装载全部启用端点，翻译管线按「工作区覆盖 → 翻译设置 → 第一个启用」解析一次并在每段传 `workerId`；术语管线与 Agent 会话跟随 Agent 端点（`createAgentLlm({getWorkerId})` 每次调用现读）。自定义/测试调度器池不含所选 id 时回退到该调度器第一个 worker。`workspace-runner` 持久化 `workerId`，只有非空覆盖才传给 `runBook`。
+- **控制面**：`GET /settings` 增 `selection`；`/auth` 合并端点后保留停用并按 id 校正选择；`GET /workspace` 增 `selection` 且 `pool` 不再含 role；`POST /workspace/config` 接受 `workerId`（非空必须是启用端点，否则 400）。新增整池保存时 `workerOff` 以本次提交为准，修掉「重新勾选启用后台仍停用」的旧 bug（UI 每行提交 true/false）。
+- **控制台 UI**：「翻译器池」更名**端点池**并删掉每行用途下拉；「翻译设置」「Agent 设置」各加端点下拉（池空时禁用）；GPT 工作区运行控制顶部加 `#ws-worker`（「跟随翻译设置」或指定端点，改动即存）；只读卡片徽标改为「翻译端点 / Agent 端点 / 翻译+Agent / 未使用 / 已停用」；状态页与摘要文案统一为「端点」。
+- **测试**：`pool-test` 重写为 **34/0**（选择解析矩阵/停用/空池/迁移无 roles/整表停用合并）；`daemon-test` 增至 **170/0**（默认选择、翻译与 Agent 选择经真实 mock 请求验证 key、停用回落、`/auth` 保留选择、工作区覆盖与 400、整池重新启用、`/ui` 断言）；`tools/.e2e-pool-gui.js` **24/24**、`tools/.e2e-workspace-gui.js` **27/27**。回归全绿：protocol 78/0、translate 31/0、quality 38/0。
+- **文档**：重写 spec-15（端点池与用途选择）、spec-14（工作区端点下拉与徽标）、spec-06（两实例装载全部启用端点、按 `workerId` 点名）、`docs/architecture.md`、`daemon/README.md`、`AGENTS.md`。
+
+### daemon：翻译器池统一化 + 三协议真实现 + 工作区只读卡片（spec-15 首批）
+
+对齐站点 GPT-pipeline 工作区的「一个池 + 每条带接口格式/思考参数」，把 daemon 原来的「翻译池 + 可选助手池」合并成单池，并把三种接口协议真正实现出来（规格 `docs/cleanroom/spec-15-worker-pool-roles.md`）：
+
+- **单池 + 用途分流**：`config.workers` 为唯一定义源，每行一个用途下拉——`翻译` / `Agent` / `两者`（缺省两者），另有启用/停用；`config.workerRoles` / `config.workerOff` 按 id 独立存储，`/auth` 全量覆盖（站点为准）不会打掉用途与停用。翻译与助手两个调度器实例共用这份池、按用途过滤，各自保留独立并发门/冷却/RPM（`both` 的 worker 两边都在，冷却各自记账）。
+- **一次性迁移**：`config.agent.workers` 废弃。启动时把旧双池合成单池——两边都有的 id → `both`、仅翻译 → `translate`、仅助手 → 追加进池并标 `agent`，跟随模式（旧助手池为空）→ 全部 `both`；迁移后清空旧字段并写 `config.poolMigrated`（幂等，删掉该键可重跑）。
+- **三协议**（`daemon/llm-protocol.mjs`，请求形态唯一实现）：`openai-completions`（默认）/ `openai-responses`（`/responses`、`input[]`、扁平 tools、`store:false`、`function_call`/`function_call_output`）/ `anthropic-messages`（`/v1/messages`、`x-api-key` + `anthropic-version`、顶层 system、`input_schema`、`tool_use`/`tool_result`、同角色合并、`max_tokens` 必填）。含 6 档 profile（`''`/deepseek/openai/gemini/openai-responses/anthropic）的思考参数注入、`__default__` 剥离、`preserveEndpoint`、openrouter.ai 的 Bearer 特例、端点归一化（OpenAI 仅空路径补 `/v1`；anthropic 先剥 `/messages` 再剥 `/v1`）。`scheduler.mjs` 删除 `_ensureRequester`/`_chatUrl`/`_callToolChat` 两套重复路径，统一走协议层；`GlossaryEngine` 现在只服务油猴浏览器侧（浏览器直连 Anthropic 类端点会被 CORS 拦，daemon 走本机代理）。
+- **设置页单池 UI**：删掉两个模型池 fieldset 与「清空助手池/跟随」概念，换成一个「翻译器池」区块——批量添加（models × keys 笛卡尔积）、每卡「接口格式」下拉联动思考/强度字段、并发数（**只记录不生效**，UI 注明）、端点/模型/key、用途下拉、启用勾选；worker 字段改用 `data-f` 取值（不再依赖位置下标）。key 仍只写不回显、留空按 id 保持原值。
+- **工作区页只读卡片**：GPT 工作区页新增翻译器卡（用途/接口格式/启停/请求数/失败数/最近使用），操作只有**启用/停用**与**测试**——无编辑、无删除（编辑统一去设置页）；新增 `POST /workspace/test-worker`（停用/池外也能测）。`GET /workspace` 增只读 `pool`。
+- **油猴侧**：修 `readWorkspaceGptSnapshot` 的 `workersCount` 恒 0（原读已退役的 `workspace-gpt`，改读 `workspace-gpt-pipeline`）；`readWorkspaceGptWorkers()` 透传站点的 `concurrency` 与 `profile`（站点配好的接口格式/思考参数可带进 daemon），仍只读不写站点。
+- **测试**：新增 `daemon/protocol-test.mjs` **53/0**、`daemon/pool-test.mjs` **27/0**、`tools/.e2e-pool-gui.js` **17/17**；`daemon-test` 增至 **165/0**（+14：三协议翻译与工具往返、用途分流、停用、`/auth` 按 id 保留、`test-worker`、`/ui` 单池与只读卡）；`.e2e-workspace-gui.js` 增至 **21/21**（只读卡片/启停/测试断言）。回归全绿：workspace 20/0、translate 31/0、quality 38/0、agent 23/0、agent-skills 13/0、proxy 32/0、lg-align 49/0、processors 11/0、prompt 10/0、glossary-io 7/0、`engine-test` 98/0。
+- **文档**：新增 spec-15；更新 spec-06（请求路径改由协议层承担）、spec-11（`/auth` 按 id 保留用途/停用、只读透传 profile）、spec-14（工作区只读卡片与 `test-worker`）、`daemon/README.md`、`docs/architecture.md`、`AGENTS.md`、`docs/upstream-sync.md`（⑩ 三协议行为规格出处）。
+
+### daemon：OpenAI 兼容多模型思考参数 + think 框兼容
+
+默认档（`profile.id=''`）从「纯 OpenAI 兼容、无参数」升级为多供应商思考兼容层：
+
+- **请求侧**：新增「思考参数格式」下拉（自动识别 / openai / deepseek / zai / qwen / qwen-chat-template / openrouter / together / doubao / gemini / none）与 8 档「思考强度」。自动识别按端点 host 优先（deepseek、z.ai/bigmodel、openrouter、together、moonshot、xiaomi）、模型名兜底（qwen3/glm/deepseek/doubao/kimi/gemini/grok）；强度按格式收敛（deepseek minimal→low、medium→high、xhigh→max；openrouter/doubao/gemini 的 xhigh/max→high 等）。线上形状覆盖 `reasoning_effort`、`thinking:{type}`、`enable_thinking`、`chat_template_kwargs`、`reasoning:{effort|enabled}`。qwen3 的 `/no_think` 改为与显式强度联动（开了思考就不再追加）；`gpt-5` 与 o 系列一样用 `max_completion_tokens`。
+- **响应侧**：`splitThink` 重写——识别 `<think>/<thinking>/<reasoning>/<analysis>`（可带属性、大小写不敏感）、`[THINK]/[THINKING]`、`<|thinking|>`，完整块可出现在正文任意位置，未闭合标签之后全部当思考；`parseResponse` 无条件剥离并与结构化 reasoning 合并。completions 的 reasoning 字段回落补到 `reasoning`/`reasoning_text`/`thinking`/`reasoning_details`，content 支持数组与 `choices[0].text`；responses 补 `content[].reasoning_text` 与顶层 `output_text`；anthropic 补 `redacted_thinking`。
+- **同步不丢设置**：`/auth` 对同一 profile id 的 `values` 按 key 合并（站点空 values 不覆盖本地思考设置，显式 `__default__` 仍可清空）；修 `mergeSavedWorkers` 在默认档 `profile.id=''` 时误用旧 profile 的 bug。
+- **测试**：`protocol-test` 53→**78/0**（10 种格式、识别矩阵、值收敛、qwen3 联动、think 多标签/未闭合、字段回落）；`pool-test` 27→**31/0**（同 id 合并、默认档保存）；`daemon-test` 165→**169/0**（真实 mock 发出各家参数、think 剥离、reasoning 回落）；`.e2e-pool-gui.js` 17→**19/19**（默认档思考字段渲染与落库）。
+
+### 上游同步：auto-novel `fd90b2d4 → 4f3f8e43`（2026-10-21，9 提交，web-kit 升级）
+
+本轮**无需改代码**：契约面零文件变化，唯一沾边的 `@novelia/web-kit` pin 变更已按源码逐行核对通过（逐条结论写进 `docs/upstream-sync.md`，基线更新为 `4f3f8e43`）。
+
+
+
+- **契约面零变化**：`web/src/{api,domain,router,stores,model}`、`server/src`、`packages/translator` 的 diff 为空——站点 5 条契约、认证三键回落链、工作区存储键、任务串、GPT `#编号` 协议、Sakura 分段/上下文全部未变；新移植的串行工作区（spec-14）不受影响。
+- **`@novelia/web-kit` pin 变更逐行核对通过**（上次全线 401 的同款风险点）：`auto-novel/auth#3da4894f → #68abcb37`，按 codeload tarball diff 两个 pin 的 `packages/web-kit/src`——`SESSION_STORAGE_KEY` 仍是 `web-kit:session:v1`、`StoredSession` 仍是 `{token, adminMode}`、`validate()` 的「过期即删」未变；差异只是内部重构（登录请求并入 session、用户快照改 computed 派生、跨标签页作废在途刷新、`createAuthAwareApiClientInner` 改名 `withAuth`）。`readSiteToken()` 无需改动。
+- 真机交叉验证：站点已部署 `4f3f8e43`（页面底部 `Commit 4f3f8e`），spec-14 §9.1 的只读真机测试就跑在这个版本上——localStorage 命中 `web-kit:session:v1`、token 调 translate-v2/chapter-task 均 200、工作区快照同步正常。
+- 与我们无关：论坛评论交互/样式/权限、Markdown 编辑器换共享组件、文库封面图扩展名校验、`computedAsync` 补参、样式 token 化、admin/forum-api 依赖升级。
+- 对齐基线更新为 `4f3f8e43`，逐条结论写进 `docs/upstream-sync.md`。
+
+### daemon：移植旧串行 GPT 工作区（Sakura 式分段 + 成对上下文 + 队列同步）
+
+上游删掉旧 `/workspace/gpt` 后，新 pipeline 工作区是并发模型，行为差异大。daemon 控制台新增「GPT 工作区」页，按旧串行语义重建队列（规格 `docs/cleanroom/spec-14-serial-workspace.md`）：
+
+- **任务模型**：解析旧任务串 `web/{p}/{id}` / `wenku/{id}/{vol}`（区间、`level normal|expire|all`；`sync` 降级 expire、文库忽略区间）；web 先剔除缺 `chapterId` 的项再切片，与旧 `WebTranslationTask` 一致。`local/personal*` 与浏览器爬虫任务只在站点镜像里显示「不可执行」。
+- **持久串行队列**：新表 `workspace_jobs`（20 表）保存任务/状态/进度/最近 20 条日志；`WorkspaceRunner` 一次只跑一个 job/章/段，暂停 abort 后回 `pending`，已译章靠 progress、段靠 segcache 续跑；支持置顶/置底/重试/清空已完成/删除（运行中拒绝）。
+- **Sakura 式分段/上下文**（`segmentMode:'sakura'`）：`segLength=500`（按行长累加、无 30 行上限、超长行独占一段），空行与 `<图片>` 行过滤后原位回填；每个前序分段以「原文 `user` + 译文 `assistant`」成对插入，`prevSegLength=1000`（按原文+译文两边字符数整段截断，0=关闭；**本节是初版数值，后被「工作区分段改为 1500 字 / 20 行」一节改成 3000**），**每章重置**；通道仍是 GPT `#n:` 协议。上下文非空才进段缓存键，关闭态与旧键逐字相同；缓存命中也重放前文，断点续跑上下文不丢。
+- **单向同步**：油猴每 5s `/ping` 时读 `workspace-gpt` 原始 JSON（不经会迁移写回的 `_getData`），任务/进度指纹变化才 `POST /workspace/snapshot`；控制台「手动同步工作区」经 `/workspace/request` + `/ping.pendingWorkspace` 强推一次。快照只带 task/description/createAt/finishAt/progress（≤500 条/1MB），**不含 token/key/endpoint**，daemon 从不回写站点。
+- **自动入队、手动开跑**：快照里的未完成 web/文库任务自动进队列（`autoImport` 默认开），但不会自动启动；开始前 UI 强制勾选「已停止站点 GPT-pipeline worker」。站点已完成的任务不导入；站点删除的留 `ignored` 墓碑，`createAt` 变化才复活；`readable=false`/`truncated=true` 时跳过导入与墓碑。
+- **控制面**：`GET /workspace`、`POST /workspace/snapshot|request|config|control`；`/ping` 增 `pendingWorkspace`；`/status` 增 workspace 摘要。
+- **测试**：新增 `daemon/workspace-test.mjs` **20/0**、`tools/.e2e-workspace-gui.js` **15/15**；`translate-test` 增至 **31/0**（+6 Sakura 分段/成对消息/缓存重建）、`daemon-test` 增至 **160/0**（+8 控制面/UI +1 真实 mock 线格式）、`.e2e-daemon-sync.js` 24+9 项全绿；`quality-test` 38/0、`engine-test` 98/0。文档：新增 spec-14，更新 `daemon/README.md`、`docs/architecture.md`、`AGENTS.md`、`docs/upstream-sync.md`。
+
 ### 上游同步：auto-novel `c11cdbfe → fd90b2d4`（2026-10-20，41 提交，旧 GPT 工作区退役）
 
 上游这一轮把**旧 GPT 工作区整个删掉了**：`/workspace/gpt` 重定向到 `/workspace/gpt-pipeline`、`/workspace` 默认重定向到 `/workspace/sakura-pipeline`，`GptWorkspace.vue`/`GptWorkerModal.vue`/`Interactive.vue` 删除。翻译器仓与任务仓的归属没变（GPT workers 在 `workspace-gpt-pipeline`、jobs 仍与 `workspace-gpt` 共用；Sakura pipeline 两仓都是 `workspace-sakura`），但旧 `workspace-gpt.workers` 从此没有任何页面维护，属于死数据。逐条核对见 `docs/upstream-sync.md`（基线已改为 `fd90b2d4`）。

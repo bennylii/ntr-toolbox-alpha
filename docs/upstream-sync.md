@@ -9,12 +9,12 @@
 | 项 | 值 |
 |---|---|
 | 上游仓库 | `https://github.com/auto-novel/auto-novel`（本地 clone `C:\Users\bennyli\auto-novel`，`upstream` 远端） |
-| 本次核对 commit | **`fd90b2d4`**（`chore(web): 升级共享组件库版本`） |
-| 抓取日期 | 2026-10-20（`git fetch upstream --prune`，走 6789 代理） |
-| 上一次核对 | `c11cdbfe`（2026-10-17） |
-| 增量 | 41 个提交；契约面（`web/src/{api,domain,router,stores,model,util}`、`server/src`、`packages/translator`）87 文件 |
-| 核对方式 | `git show upstream/main:<path>` 读内容，**不 merge、不改上游工作树** |
-| 本轮处置 | ①–⑧ 全部核对；① ② 已实施（旧工作区退役 + 迁移模块），③–⑦ 记录/护栏，⑧ 为未变清单 |
+| 本次核对 commit | **`4f3f8e43`**（`chore(web): 升级 web-kit`；站点已部署，页面底部 `Commit 4f3f8e`） |
+| 抓取日期 | 2026-10-21（`git fetch upstream --prune`，走 6789 代理） |
+| 上一次核对 | `fd90b2d4`（2026-10-20） |
+| 增量 | 9 个提交；**契约面（`web/src/{api,domain,router,stores,model}`、`server/src`、`packages/translator`）零文件变化**；非契约改动 20 个文件（评论/论坛 UI、Markdown 编辑器、文库封面图扩展名校验、样式 token） |
+| 核对方式 | `git show upstream/main:<path>` 读内容，**不 merge、不改上游工作树**；外部包 `@novelia/web-kit` 按 pin 的 codeload tarball 读源码 |
+| 本轮处置 | **无需改代码**；web-kit pin `3da4894f`→`68abcb37` 已按源码确认会话键/值形状未变（详见下节） |
 
 ## 权威文件清单（站点契约的源头）
 
@@ -24,7 +24,31 @@
 | 导出文本格式 | `server/src/main/kotlin/infra/web/repository/makeTxt.kt`、`infra/wenku/repository/WenkuNovelVolumeRepository.kt` |
 | 工作区/任务数据 | `web/src/model/Translator.ts`、`web/src/stores/{key,useWorkspaceStore,workspaceJob}.ts` |
 | 术语表 | `web/src/model/Glossary.ts`、`web/src/components/NovelGlossaryEditor.vue`、服务端 `Route*Novel.kt` 的 `glossary` 路由 |
-| 认证 | `web/src/webKit.ts` + 外部包 `@novelia/web-kit`（来自 `auto-novel/auth`，源码不在本仓库） |
+| 认证 | `web/src/webKit.ts` + 外部包 `@novelia/web-kit`（来自 `auto-novel/auth`，源码不在本仓库；按 `web/package.json` 的 pin 取 `https://codeload.github.com/auto-novel/auth/tar.gz/<sha>` 解包读 `packages/web-kit/src/auth/session.ts`） |
+
+## 2026-10-21 核对结论（增量 9 提交，**无需改动本项目**）
+
+> 站点已部署到 `4f3f8e43`；刚做完的只读真机验证（spec-14 §9.1）就跑在这个版本上。结论：契约面零变化，唯一沾边的 web-kit 升级经源码核对也不影响我们。
+
+### ① 【核对通过】契约面零变化
+
+- 证据：`git diff --stat fd90b2d4..upstream/main -- web/src/api web/src/stores web/src/domain web/src/model server/src packages/translator web/src/router.ts web/src/webKit.ts` **输出为空**。
+- 覆盖含义：站点 5 条契约（translate-v2 / chapter-task / 章节上传 / `/file` 导出 / 术语表 PUT）、认证三键回落链、工作区存储键（`workspace-gpt` / `workspace-gpt-pipeline` / `workspace-sakura`）、任务串 `TranslateTaskDescriptor`、GPT `#编号` 协议、Sakura 分段/上下文实现，全部未变。
+- 我们：新移植的串行工作区（spec-14）不受影响，**无需改代码**。
+
+### ② 【记录】`@novelia/web-kit` pin 变更（上次 401 的同款风险点，逐行核对通过）
+
+- 证据：`4f3f8e43 chore(web): 升级 web-kit` 把 pin 从 `auto-novel/auth#3da4894f` 换到 `#68abcb37`（`web/package.json` 与 `pnpm-lock.yaml`）。按 codeload tarball 逐文件 diff 两个 pin 的 `packages/web-kit/src`：
+  - `auth/session.ts`：`SESSION_STORAGE_KEY = 'web-kit:session:v1'` **未变**；`StoredSession = { token, adminMode }` **未变**；`validate()` 的「过期令牌按无效值处理、由存储层删除」也未变（这条我们早已按「站点会清掉失效会话」设计，见 §「遗留风险」）。
+  - 差异只有内部重构：`createAuthSession(options)` → `createAuthSession(requests)`（登录请求并入）、用户快照从 `shallowRef` 改为 `computed` 派生、新增 `watch(stored)` 使跨标签页变更作废在途刷新。
+  - `api/client.ts`：`createAuthAwareApiClientInner` → `withAuth`（改名），`Authorization: Bearer` 逻辑不变；`api/requests.ts` 相应少传一个参数；`auth/login.ts` 合并进 `session.ts`。
+- 我们：`SITE_SESSION_SOURCES` / `readSiteToken()`（`web-kit:session:v1` → `auth-v2` → `auth.profile.token`）**无需改动**。
+- 真机交叉验证：页面底部 `Commit 4f3f8e`，测试 profile 的 localStorage 命中 `web-kit:session:v1`，该 token 调 translate-v2 / chapter-task 均 200，工作区快照同步正常。
+
+### ③ 【记录】与本项目无关的改动
+
+- 论坛评论交互/样式/权限与封禁弹窗（`components/comment/**`、`commentPermissions.ts`、`useComment.ts`，新增两个 vitest）、Markdown 编辑器换成共享组件（`markdown.ts` 抽公共逻辑）、文库封面链接增加图片扩展名校验（`WenkuNovelEdit.vue` + `RegexUtil.isImageUrl`）、`WebNovel.vue` 的 `computedAsync` 补第二参数、样式 token 化、`apps/admin` 与 forum-api 依赖升级。
+- 我们不读写评论/封面包/后台管理接口，**无影响**。
 
 ## 2026-10-20 核对结论
 
@@ -171,8 +195,41 @@
 - `web/src/stores/key.ts` 移除 `Blacklist` / `ReadPosition`（黑名单与阅读位置改为服务端）——我们不读写这两个键。
 - API 层 `web/src/api/**` 只是文件搬家（`novel/` 子目录扁平化）+ 认证客户端换成 `webKit`，**URL 与超时（60s）均未变**。
 - `workspaceJob.ts` 新增 `summarizeQueueResults()`（排队结果提示文案，可借用到我们 GUI 的排队反馈）；`GptWorkspace/SakuraWorkspace` 的 `getNextJob` 增加 `finishAt === undefined` 过滤（已完成任务留在 jobs 里但被跳过）。
-- `packages/translator` 接入 pi-ai 多协议（新增 `responses` profile / anthropic / OpenRouter 请求头修复）。我们写 worker 时**不写 `profile`**，故无影响；若将来要写，注意 `profile.id` 取值集合已变（曾为 `openai|deepseek|gemini`）。
+- `packages/translator` 接入 pi-ai 多协议（新增 `responses` profile / anthropic / OpenRouter 请求头修复）。自 v0.8.0-alpha.3 起油猴 `readWorkspaceGptWorkers()` **只读透传** 站点的 `{concurrency, profile}`（不写站点），daemon 按 spec-15 实现三协议；`profile.id` 取值集合以上游为准（详见 ⑩）。
 - 新增 Go 后端骨架与横幅管理后台 —— 与我们无关。
+
+### ⑩ 【记录】三协议行为规格出处（daemon 实现依据）
+
+- 权威文件：`packages/translator/src/translator/profiles/openai/**`（6 档 profile：`''` 默认 / deepseek / openai / gemini / openai-responses / anthropic，含露出字段与默认端点）、`packages/translator/src/translator/pi-ai-api.ts`（协议 → URL/头/请求体）、`pi-ai-fetch.ts`（fetch 层与 OpenRouter 头修正）。
+- 我们：`daemon/llm-protocol.mjs` 按上述行为**独立实现**三协议（契约见 `docs/cleanroom/spec-15-worker-pool-roles.md` §3），只在 daemon 侧落地——浏览器直连 Anthropic 类端点会被 CORS 拦，daemon 出网统一经 `proxy.mjs`。油猴侧仍只发 openai-completions，`GlossaryEngine` 不再参与 daemon 请求。
+- 照做的语义（易错点，改协议层前先核对这些）：
+  - `profile.values` 里 `__default__`（`DEFAULT_FIELD_VALUE`）或空值 → **不发**该参数；`preserveEndpoint` 勾选时切 profile 不重置 endpoint。
+  - `defaultEndpoint` 只特判 **gemini**（`generativelanguage.googleapis.com/v1beta/openai`）与 **anthropic**（`api.deepseek.com/anthropic`），其余用 `https://api.deepseek.com`。
+  - openrouter.ai 特例：`protocol='anthropic-messages'` 且 host 精确等于 `openrouter.ai` → 改用 `Authorization: Bearer`，删 `x-api-key`/`anthropic-version`。
+  - 端点归一化：OpenAI 两协议**仅当路径为空才补 `/v1`**；anthropic 先剥 `/(v1/)?messages$` 再剥尾部 `/v1`，最终固定拼 `/v1/messages`（不带 SDK 的 `?beta=true`）。
+  - responses：`input[]`、扁平 tools、`store:false`、`max_output_tokens`（下限 16）、工具往返用 `function_call` / `function_call_output`（`call_id`）。
+  - anthropic：顶层 `system:[{type:'text'}]`、tools 用 `input_schema`、`tool_result` 走 **user** 角色（`tool_use_id`）、`max_tokens` 必填（缺省 16384）、连续同角色消息合并、开思考时不发 `temperature`。
+- 我方刻意差异：三协议都非流式（沿用 daemon 现状）；内部消息保持 OpenAI 中立形状，只在 `buildRequest` 边界转换。
+- **daemon 额外扩展（站点没有的）**：默认档（`profile.id=''`）新增 `thinking_format` / `reasoning_effort`，覆盖 openai / deepseek / zai / qwen / qwen-chat-template / openrouter / together / doubao / gemini / none 十种思考参数形状，并按端点 host + 模型名自动识别；站点 6 档 profile 的语义与上游逐字一致。`/auth` 对同 id 的 `profile.values` 按 key 合并，所以站点推送空 values 不会抹掉 daemon 本地思考设置（详见 spec-15 §3.4/§5）。
+- think 框解析在 daemon 侧扩展为多标签 + 任意位置 + 未闭合（§3.5）；上游 pi-ai 本身不解析正文标签，只认结构化 reasoning 字段。
+- 本轮上游契约面零变化，本节只是把「实现依据」钉住；上游再动 `packages/translator` 时按 ⑩ 清单逐条复核。
+
+## 旧 GPT/Sakura 工作区语义（daemon 移植依据）
+
+上游在 `8e724719` 删除旧 GPT 工作区前，旧串行语义的权威文件（用 `git show 8e724719^:<path>` 读取，当前工作树已不存在）：
+
+| 面 | 文件 | 我们移植的点 |
+|---|---|---|
+| 任务串/执行 | `web/src/domain/translator/TranslationTask/{WebTranslationTask,WenkuTranslationTask,LocalTranslationTask,createTranslationTask}.ts`、`utils.ts` | web 先 `.filter(chapterId !== undefined)` 再 `.slice(startIndex,endIndex)`；`normal` = 跳过已译、`expire` = 已译且版本不同才列入、`all`/`sync` = 全列；文库任务按卷、忽略区间；local/personal 属浏览器 IndexedDB |
+| 完成/队列 | `web/src/stores/workspaceJob.ts`、`GptWorkspace.vue` 的 `getNextJob` | `finishAt` 或 `progress.finished>=total` 视为完成；`uncompletedJobs` 是已完成/重试记录而非待办 |
+| 分段 | `web/src/domain/translate/Common.ts:createLengthSegmentor`、`TranslatorSakura.ts` | Sakura `segLength=500`、无 30 行上限（maxLine 默认 65536）、单个超长行独占一段；GPT 才是 1500 字/30 行。**我们按用户要求改成 1500 字 / 20 行**（见下「有意偏离」④） |
+| 过滤回填 | `Translator.ts`、`packages/translator/src/translator/sakura-translator.ts` | 空行与 `<图片>` 前缀行不进请求，译文按原下标回填 |
+| 上下文 | `packages/translator/src/pipeline/translation_pipeline.ts:87-131`、`sakura-translator.ts:169-186`、`sakura-prompt.ts:61-80` | `prevSegs` 仅在章内（`concurrencyLevel==='chapter'`）、只累积**译文**、从最新向旧按译文长度截断（`prevSegLength`，默认 500），旧实现作为一条 `assistant` 提交 |
+| 档位 `sync` | `WebTranslationTask.prepareExecution` | 先经浏览器爬虫同步源站再取 toc；daemon 有浏览器爬虫（spec-16）时同语义；**无爬虫时回退站点服务端 `chapter-task?sync=true` 抓源**，不再静默降级为 `expire` |
+
+本次移植的**有意偏离**（已与用户确认）：① 上下文提交为「原文 `user` + 译文 `assistant`」成对消息，而不是只提交译文；② `prevSegLength` 预算按原文+译文两边字符数计，默认 **3000**（1500 字原文 + 译文大致等长），否则默认预算装不进最近一段；③ 通道仍是 GPT `#n:` 协议，不做 Sakura 翻译器/模型探测/元数据翻译；④ 分段由 500 字改成 **1500 字 / 20 行**（用户要求「按旧 Sakura 工作区的方式」打包 20 行），普通翻译仍是 1500 字 / 30 行。规格与边界见 `docs/cleanroom/spec-14-serial-workspace.md`。
+
+> 2026-10-20 复核修正：原文写「默认 1000」有误——按两边字符数计，1000 装不下任何一段 1500 字的原文，实现与文档统一为 **3000**。
 
 ## 遗留风险（复核后仍保留的已知点）
 

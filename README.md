@@ -16,9 +16,9 @@
 - **导入术语表(KWG)** — KWG 默认 `output.json` 数组 / 扁平 JSON / `原文 => 译文` 文本 / 剪贴板 / 点选或拖入文件，统一进 diff 弹层（新增/冲突/相同/仅已有）。
 - **回滚术语表** — 每次写入前自动快照（每目标保留最近 20 版）→ 选版本 → diff 预览 → 回滚。
 - **站点自检** — 启动/路由切换时检查脚本依赖的「站点挂点」是否因改版变动，变动时面板角标告警。
-- **Daemon 连接** — 把站点凭据（站点会话键里的 token，`web-kit:session:v1` → `auth-v2` → `auth` 依次回落到第一个能读到的）与 GPT 工作区翻译器（只取 `workspace-gpt-pipeline`）推给本地 daemon：一键探测+同步；「自动同步」默认开（页面加载即推、token 刷新后 ≤5s 自动重推、指纹去重无变化零请求）；控制台「站点与凭据」里的「从站点同步」按钮可当场请求推送；连接状态行 + 行尾在线/离线角标。
+- **Daemon 连接** — 把站点凭据（站点会话键里的 token，`web-kit:session:v1` → `auth-v2` → `auth` 依次回落到第一个能读到的）与 GPT 工作区翻译器（只取 `workspace-gpt-pipeline`）推给本地 daemon：一键探测+同步；「自动同步」默认开（页面加载即推、token 刷新后 ≤5s 自动重推、指纹去重无变化零请求）；控制台「站点与凭据」里的「从站点同步」按钮可当场请求推送；连接状态行 + 行尾在线/离线角标。同一通道还负责工作区快照上行/队列操作下行，以及在页面装了 auto-novel addon 时提供源站抓取桥。
 - 翻译器小工具：添加/删除/启动翻译器、合并旧工作区翻译器（把旧 `workspace-gpt` 里遗留的翻译器一次性迁到新 `workspace-gpt-pipeline`）、工作区备份（导出/导入翻译器与任务队列）、填充术语表（可自动翻页至末页）。
-- 本地 daemon（GPT 翻译 worker + 控制台 + Agent + LG 互通）见 **`daemon/README.md`**；安装后油猴会自动把凭据同步过去。**双击仓库根 `daemon.cmd` 一键启动**（已在跑则只开控制台；`daemon.cmd restart` 换新代码）。站点被墙时在控制台设置页「**网络代理**」填本机代理（保存即生效，直连列表默认含回环），一并按「测试」做直连/代理对比探测。
+- 本地 daemon（GPT 翻译 worker + 串行 GPT 工作区双向同步 + 浏览器爬虫 + 控制台 + Agent + LG 互通 + 账号自动续期）见 **`daemon/README.md`**；安装后油猴会自动把凭据同步过去。**双击仓库根 `daemon.cmd` 一键启动**（已在跑则只开控制台；`daemon.cmd restart` 换新代码）。站点被墙时在控制台设置页「**网络代理**」填本机代理（保存即生效，直连列表默认含回环），一并按「测试」做直连/代理对比探测。
 
 ## 目录导航（新会话/新读者从哪开始）
 
@@ -28,7 +28,7 @@
 | 日常使用 daemon（命令/控制台/托盘/质检/LG 导入） | [`daemon/README.md`](daemon/README.md)；控制台 <http://127.0.0.1:7331/ui> |
 | 改油猴功能 | `ntr-toolbox-alpha.user.js`（唯一源文件）→ `tools/.gen-dev.mjs` → `tools/engine-test.mjs` |
 | 改 daemon 功能 | `daemon/`（模块地图见 [AGENTS.md](AGENTS.md)）→ `daemon/daemon-test.mjs` |
-| 行为规格（各模块契约） | `docs/cleanroom/spec-01..13` |
+| 行为规格（各模块契约） | `docs/cleanroom/spec-01..18` |
 | 版本记录 | [`CHANGELOG.md`](CHANGELOG.md) |
 | KeywordGacha 原项目（术语管线出处） | `keywordgacha/`（junction 挂载的独立 fork 仓库，不入本库） |
 | LinguaGacha 上游（调度/质检/提示词/LG 互通的借鉴出处） | `linguagacha/`（junction 挂载，pin `MANUAL_BUILD_v0.125.0`，不入本库） |
