@@ -39,6 +39,80 @@ export function segmentLines(lines, options = {}) {
   return ranges.map((r) => lines.slice(r.start, r.end));
 }
 
+// ---- 旧 Sakura 工作区分段（TranslatorSakura / createLengthSegmentor）----
+// 按每行原文长度累加，不含换行；加入下一行会超限时切段。
+// options.maxLines > 0 时再加行数上限（daemon 工作区默认 20 行）；缺省/0 = 旧行为（无行数上限）。
+// 单个超长行仍可独占一段；末段按剩余行结束，不补空行、不跨章借行。
+export function segmentLinesByLength(lines, maxChars = 500, options = {}) {
+  const limit = Math.max(1, Math.floor(Number(maxChars) || 500));
+  const maxLines = Math.max(0, Math.floor(Number(options && options.maxLines) || 0));
+  if (!Array.isArray(lines) || lines.length === 0) return [];
+  const out = [];
+  let current = [];
+  let chars = 0;
+  for (const line of lines) {
+    const text = String(line == null ? '' : line);
+    const overChars = current.length > 0 && chars + text.length > limit;
+    const overLines = maxLines > 0 && current.length >= maxLines;
+    if (current.length > 0 && (overChars || overLines)) {
+      out.push(current);
+      current = [];
+      chars = 0;
+    }
+    current.push(text);
+    chars += text.length;
+  }
+  if (current.length > 0) out.push(current);
+  return out;
+}
+
+// 旧 Sakura 的 emptyLineFilterWrapper：空行与 <图片> 开头的行不进分段/请求，翻译后原位回填。
+export function isSakuraTranslatableLine(line) {
+  return isTranslatableParagraph(line);
+}
+
+export function splitSakuraParagraphs(paragraphs) {
+  const filled = [];
+  const map = [];
+  for (const raw of paragraphs || []) {
+    const text = String(raw == null ? '' : raw);
+    if (!isSakuraTranslatableLine(text)) { map.push(-1); continue; }
+    map.push(filled.length);
+    filled.push(text);
+  }
+  return { filled, map };
+}
+
+export function mergeSakuraParagraphs(paragraphs, filledZh) {
+  const { map } = splitSakuraParagraphs(paragraphs);
+  const out = [];
+  let k = 0;
+  (paragraphs || []).forEach((raw, i) => {
+    if (map[i] < 0) { out.push(String(raw == null ? '' : raw)); return; }
+    out.push(filledZh[k]);
+    k += 1;
+  });
+  return out;
+}
+
+// 旧 Sakura 的 prevSegs 窗口：从最新分段向前按“原文+译文”总字符数整段截断。
+// maxChars=0 关闭；整段不切开（与 truncatePrevSegs 的整段语义一致）。
+export function truncateContextPairs(pairs, maxChars = 500) {
+  const limit = Math.max(0, Math.floor(Number(maxChars) || 0));
+  if (limit === 0 || !Array.isArray(pairs) || pairs.length === 0) return [];
+  const out = [];
+  let total = 0;
+  for (let i = pairs.length - 1; i >= 0; i -= 1) {
+    const pair = pairs[i];
+    if (!pair || !Array.isArray(pair.source) || !Array.isArray(pair.translation)) continue;
+    const len = pair.source.join('\n').length + pair.translation.join('\n').length;
+    if (total + len > limit) break;
+    total += len;
+    out.unshift(pair);
+  }
+  return out;
+}
+
 // ---- 相邻段上下文（参考上文/参考下文）----
 // 上文语义镜像 LinguaGacha v0.125.0 `src/backend/batch-translation/planning/translation-planner.ts:21,265-293`：
 // 从段首往前收集「以句末标点结尾」的连续行，遇到不以句末标点结尾的行即停（因此可能一行都不带）；
@@ -78,20 +152,25 @@ export function collectContextLines(lines, { start, end } = {}, { before = 0, af
 const contextLine = (line) => String(line == null ? '' : line).replace(/^(\s*)#/, '$1＃');
 
 // ---- 空段预过滤（④ 探针实测真站点 paragraphJp 含空段：空段不占编号/token，提交前原位回填）----
-// splitEmptyParagraphs：filled = 参与翻译的段（原序）；map[i] = 该段在 filled 中的下标（空段 -1）
+// 旧 Sakura 的 emptyLineFilterWrapper 对 GPT 也过滤 <图片> 开头行：图片占位行不送模型，原位保留
+export function isTranslatableParagraph(text) {
+  const s = String(text == null ? '' : text);
+  return s.trim() !== '' && !s.startsWith('<图片>');
+}
+// splitEmptyParagraphs：filled = 参与翻译的段（原序）；map[i] = 该段在 filled 中的下标（跳过行 -1）
 export function splitEmptyParagraphs(paragraphs) {
   const filled = [];
   const map = [];
   for (const raw of paragraphs || []) {
     const text = String(raw == null ? '' : raw);
-    if (text.trim() === '') { map.push(-1); continue; }
+    if (!isTranslatableParagraph(text)) { map.push(-1); continue; }
     map.push(filled.length);
     filled.push(text);
   }
   return { filled, map };
 }
 
-// mergeEmptyParagraphs：filledZh 按 filled 顺序回填；空段原样保留（段数/顺序 = 上传契约）
+// mergeEmptyParagraphs：filledZh 按 filled 顺序回填；跳过的行原样保留（段数/顺序 = 上传契约）
 export function mergeEmptyParagraphs(paragraphs, filledZh) {
   const { map } = splitEmptyParagraphs(paragraphs);
   const out = [];
@@ -116,6 +195,25 @@ export function buildTranslateMessages(lines, glossary, options = {}) {
   const parts = [];
   const thinking = String(opts.thinking || '').trim();
   if (thinking !== '') parts.push(`【思考指引】\n${thinking}\n`);
+  // Sakura 式关联上下文：每个前序分段是一对 user（原文）+ assistant（译文）。
+  // 只有 GPT 的当前分段仍走 #编号协议；contextPairs 为空时消息与旧实现逐字相同。
+  const contextPairs = Array.isArray(opts.contextPairs) ? opts.contextPairs : [];
+  const renderedPairs = [];
+  for (const pair of contextPairs) {
+    if (!pair || !Array.isArray(pair.source) || !Array.isArray(pair.translation)) continue;
+    if (pair.source.length === 0 || pair.translation.length === 0) continue;
+    renderedPairs.push({
+      source: pair.source.map(contextLine).join('\n'),
+      translation: pair.translation.map(contextLine).join('\n'),
+    });
+  }
+  if (renderedPairs.length > 0) {
+    for (const pair of renderedPairs) {
+      messages.push({ role: 'user', content: pair.source });
+      messages.push({ role: 'assistant', content: pair.translation });
+    }
+    parts.push('以上是前文原文与译文对照，只用于理解语境；请只翻译下面的原文。');
+  }
   const preceding = (Array.isArray(opts.preceding) ? opts.preceding : []).filter((line) => String(line == null ? '' : line).trim() !== '');
   const following = (Array.isArray(opts.following) ? opts.following : []).filter((line) => String(line == null ? '' : line).trim() !== '');
   if (preceding.length > 0) {
@@ -222,6 +320,7 @@ async function translateLines(lines, context) {
     thinking: context.thinking,
     preceding: context.preceding,
     following: context.following,
+    contextPairs: context.contextPairs,
   });
   const result = await context.call(messages);
   if (!result || !result.ok) {
@@ -242,6 +341,7 @@ async function translateLinesPartial(lines, context) {
     thinking: context.thinking,
     preceding: context.preceding,
     following: context.following,
+    contextPairs: context.contextPairs,
   });
   const result = await context.call(messages);
   if (!result || !result.ok) {

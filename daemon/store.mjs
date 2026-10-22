@@ -71,7 +71,74 @@ CREATE TABLE IF NOT EXISTS warnings (
   code TEXT, detail TEXT, evidenceJson TEXT, runId INTEGER, at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_warnings_book ON warnings(bookKey, code);
+CREATE TABLE IF NOT EXISTS workspace_jobs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task TEXT UNIQUE NOT NULL,
+  description TEXT DEFAULT '',
+  bookKey TEXT DEFAULT '',
+  kind TEXT DEFAULT '',
+  volumeId TEXT DEFAULT '',
+  level TEXT DEFAULT '',
+  startIndex INTEGER DEFAULT 0,
+  endIndex INTEGER DEFAULT 65535,
+  state TEXT DEFAULT 'pending',
+  progressJson TEXT DEFAULT '',
+  siteProgressJson TEXT DEFAULT '',
+  siteCreateAt INTEGER DEFAULT 0,
+  siteFinishAt INTEGER DEFAULT 0,
+  currentChapter TEXT DEFAULT '',
+  error TEXT DEFAULT '',
+  logJson TEXT DEFAULT '',
+  sortOrder INTEGER DEFAULT 0,
+  createdAt INTEGER,
+  updatedAt INTEGER,
+  startedAt INTEGER DEFAULT 0,
+  finishedAt INTEGER DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_workspace_jobs_state ON workspace_jobs(state, sortOrder, id);
+
+CREATE TABLE IF NOT EXISTS workspace_ops (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind TEXT NOT NULL,
+  task TEXT NOT NULL,
+  payloadJson TEXT DEFAULT '',
+  state TEXT NOT NULL DEFAULT 'pending',
+  claimId TEXT DEFAULT '',
+  claimedAt INTEGER DEFAULT 0,
+  error TEXT DEFAULT '',
+  createAt INTEGER NOT NULL,
+  appliedAt INTEGER DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_workspace_ops_state ON workspace_ops(state, id);
 `;
+
+const parseJson = (text, fallback) => {
+  if (text === undefined || text === null || text === '') return fallback;
+  try { return JSON.parse(text); } catch { return fallback; }
+};
+
+const workspaceJobRow = (row) => {
+  if (!row) return null;
+  const { progressJson, siteProgressJson, logJson, ...rest } = row;
+  return {
+    ...rest,
+    progress: parseJson(progressJson, null),
+    siteProgress: parseJson(siteProgressJson, null),
+    logs: parseJson(logJson, []),
+  };
+};
+
+const workspaceOpRow = (row) => {
+  if (!row) return null;
+  const { payloadJson, ...rest } = row;
+  return { ...rest, payload: parseJson(payloadJson, null) };
+};
+
+const WS_UPDATABLE = new Set([
+  'description', 'bookKey', 'kind', 'volumeId', 'level', 'startIndex', 'endIndex',
+  'state', 'siteCreateAt', 'siteFinishAt', 'currentChapter', 'error',
+  'sortOrder', 'startedAt', 'finishedAt',
+]);
 
 const LOCK_TTL_MS = 6 * 60 * 60 * 1000;   // 锁超过 6 小时视为残留（崩溃遗留），可被接管
 
@@ -114,6 +181,7 @@ export class Store {
       'DELETE FROM ledger WHERE bookKey = ?',
       'DELETE FROM chaptermeta WHERE bookKey = ?',
       'DELETE FROM locks WHERE bookKey = ?',
+      'DELETE FROM workspace_jobs WHERE bookKey = ?',
     ]) this.db.prepare(sql).run(key);
   }
 
@@ -313,6 +381,209 @@ export class Store {
   }
   listChapterMeta(bookKey) {
     return this.db.prepare('SELECT * FROM chaptermeta WHERE bookKey = ?').all(bookKey);
+  }
+
+  // ---- 串行工作区队列（旧 GPT/Sakura 工作区的 daemon 持久化） ----
+  addWorkspaceJob(job) {
+    const now = Date.now();
+    const r = this.db.prepare(`
+      INSERT OR IGNORE INTO workspace_jobs(
+        task, description, bookKey, kind, volumeId, level, startIndex, endIndex,
+        state, progressJson, siteProgressJson, siteCreateAt, siteFinishAt,
+        currentChapter, error, logJson, sortOrder, createdAt, updatedAt
+      ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      job.task, job.description || '', job.bookKey || '', job.kind || '', job.volumeId || '',
+      job.level || '', job.startIndex || 0, job.endIndex || 65535,
+      job.state || 'pending', job.progress ? JSON.stringify(job.progress) : '',
+      job.siteProgress ? JSON.stringify(job.siteProgress) : '',
+      job.siteCreateAt || 0, job.siteFinishAt || 0, job.currentChapter || '', job.error || '',
+      job.logs ? JSON.stringify(job.logs) : '', job.sortOrder || 0, job.createdAt || now, now,
+    );
+    return (Number(r.changes) || 0) > 0;
+  }
+  getWorkspaceJob(task) {
+    return workspaceJobRow(this.db.prepare('SELECT * FROM workspace_jobs WHERE task = ?').get(String(task)));
+  }
+  getWorkspaceJobById(id) {
+    return workspaceJobRow(this.db.prepare('SELECT * FROM workspace_jobs WHERE id = ?').get(Number(id) || 0));
+  }
+  listWorkspaceJobs() {
+    return this.db.prepare('SELECT * FROM workspace_jobs ORDER BY sortOrder ASC, id ASC').all().map(workspaceJobRow);
+  }
+  nextWorkspaceJob() {
+    return workspaceJobRow(this.db.prepare("SELECT * FROM workspace_jobs WHERE state = 'pending' ORDER BY sortOrder ASC, id ASC LIMIT 1").get());
+  }
+  updateWorkspaceJob(task, patch = {}) {
+    const sets = [];
+    const values = [];
+    for (const [key, value] of Object.entries(patch || {})) {
+      if (key === 'progress') { sets.push('progressJson = ?'); values.push(value ? JSON.stringify(value) : ''); continue; }
+      if (key === 'siteProgress') { sets.push('siteProgressJson = ?'); values.push(value ? JSON.stringify(value) : ''); continue; }
+      if (key === 'logs') { sets.push('logJson = ?'); values.push(value ? JSON.stringify(value.slice(-500)) : ''); continue; }
+      if (!WS_UPDATABLE.has(key)) continue;
+      sets.push(`${key} = ?`);
+      values.push(value);
+    }
+    if (sets.length === 0) return false;
+    sets.push('updatedAt = ?');
+    values.push(Date.now());
+    values.push(String(task));
+    const r = this.db.prepare(`UPDATE workspace_jobs SET ${sets.join(', ')} WHERE task = ?`).run(...values);
+    return (Number(r.changes) || 0) > 0;
+  }
+  deleteWorkspaceJob(task) {
+    return (Number(this.db.prepare('DELETE FROM workspace_jobs WHERE task = ?').run(String(task)).changes) || 0) > 0;
+  }
+  clearWorkspaceJobs(state) {
+    return (Number(this.db.prepare('DELETE FROM workspace_jobs WHERE state = ?').run(String(state)).changes) || 0);
+  }
+  clearWorkspaceJobsByStates(states) {
+    const list = (Array.isArray(states) ? states : [states]).map(String).filter(Boolean);
+    if (list.length === 0) return 0;
+    const marks = list.map(() => '?').join(', ');
+    return (Number(this.db.prepare(`DELETE FROM workspace_jobs WHERE state IN (${marks})`).run(...list).changes) || 0);
+  }
+  // 全序写入：tasks 按数组顺序排在前，未列出的任务保持原相对顺序排在后面
+  setWorkspaceJobOrder(tasks) {
+    const rows = this.db.prepare('SELECT task, sortOrder FROM workspace_jobs ORDER BY sortOrder ASC, id ASC').all();
+    if (rows.length === 0) return 0;
+    const byTask = new Map(rows.map((r) => [String(r.task), r]));
+    const order = [];
+    const seen = new Set();
+    for (const raw of Array.isArray(tasks) ? tasks : []) {
+      const key = String(raw == null ? '' : raw);
+      if (!key || seen.has(key) || !byTask.has(key)) continue;
+      seen.add(key);
+      order.push(key);
+    }
+    for (const r of rows) {
+      const key = String(r.task);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      order.push(key);
+    }
+    const upd = this.db.prepare('UPDATE workspace_jobs SET sortOrder = ?, updatedAt = ? WHERE task = ?');
+    const now = Date.now();
+    let changed = 0;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      order.forEach((task, i) => {
+        const row = byTask.get(task);
+        if ((Number(row.sortOrder) || 0) === i + 1) return;
+        upd.run(i + 1, now, task);
+        changed += 1;
+      });
+      this.db.exec('COMMIT');
+    } catch (e) {
+      try { this.db.exec('ROLLBACK'); } catch { }
+      throw e;
+    }
+    return changed;
+  }
+  recoverWorkspaceJobs() {
+    return (Number(this.db.prepare("UPDATE workspace_jobs SET state = 'pending', error = '', updatedAt = ? WHERE state = 'running'").run(Date.now()).changes) || 0);
+  }
+  workspaceJobStats() {
+    const counts = {};
+    for (const row of this.db.prepare('SELECT state, COUNT(*) AS n FROM workspace_jobs GROUP BY state').all()) counts[row.state] = row.n;
+    return counts;
+  }
+
+  // ---- 工作区写回操作（daemon → 站点 workspace-gpt） ----
+  addWorkspaceOp(kind, task, payload = null) {
+    const now = Date.now();
+    this.db.prepare(`
+      INSERT INTO workspace_ops(kind, task, payloadJson, state, createAt)
+      VALUES(?, ?, ?, 'pending', ?)
+    `).run(String(kind || ''), String(task || ''), payload ? JSON.stringify(payload) : '', now);
+    return Number(this.db.prepare('SELECT last_insert_rowid() AS id').get().id) || 0;
+  }
+  // 领用：pending 或租约过期的 inflight；同一个 claimId 可重复领取（网络重试安全）
+  claimWorkspaceOps(claimId, limit = 50, leaseMs = 60000) {
+    const n = Math.max(1, Math.min(200, Math.floor(Number(limit) || 50)));
+    const now = Date.now();
+    const staleBefore = now - Math.max(10000, Math.floor(Number(leaseMs) || 60000));
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const rows = this.db.prepare(`
+        SELECT * FROM workspace_ops
+        WHERE state = 'pending' OR (state = 'inflight' AND claimedAt < ?)
+        ORDER BY id ASC LIMIT ?
+      `).all(staleBefore, n);
+      const mark = this.db.prepare("UPDATE workspace_ops SET state = 'inflight', claimId = ?, claimedAt = ? WHERE id = ?");
+      for (const row of rows) mark.run(String(claimId || ''), now, row.id);
+      this.db.exec('COMMIT');
+      return rows.map((row) => workspaceOpRow({ ...row, state: 'inflight', claimId, claimedAt: now }));
+    } catch (e) {
+      try { this.db.exec('ROLLBACK'); } catch { }
+      throw e;
+    }
+  }
+  ackWorkspaceOps(claimId, results = []) {
+    const now = Date.now();
+    let applied = 0;
+    let failed = 0;
+    const upd = this.db.prepare(`
+      UPDATE workspace_ops SET state = ?, error = ?, appliedAt = ?
+      WHERE id = ? AND claimId = ? AND state = 'inflight'
+    `);
+    for (const item of Array.isArray(results) ? results : []) {
+      const id = Number(item && item.id);
+      if (!Number.isFinite(id)) continue;
+      const ok = item && item.ok === true;
+      const r = upd.run(ok ? 'applied' : 'failed', String((item && item.error) || '').slice(0, 500), now, id, String(claimId || ''));
+      if (Number(r.changes) > 0) { if (ok) applied += 1; else failed += 1; }
+    }
+    return { applied, failed };
+  }
+  workspaceOpsStatus() {
+    const out = { pending: 0, inflight: 0, failed: 0 };
+    for (const row of this.db.prepare('SELECT state, COUNT(*) AS n FROM workspace_ops GROUP BY state').all()) {
+      if (row.state in out) out[row.state] = Number(row.n) || 0;
+    }
+    return out;
+  }
+  workspaceOpTasks(states = ['pending', 'inflight']) {
+    const allowed = new Set((Array.isArray(states) ? states : [states]).map(String));
+    const out = new Set();
+    for (const row of this.db.prepare('SELECT task, state FROM workspace_ops').all()) {
+      if (allowed.has(String(row.state))) out.add(String(row.task));
+    }
+    return out;
+  }
+  lastWorkspaceOpError() {
+    const row = this.db.prepare("SELECT error FROM workspace_ops WHERE state = 'failed' AND error <> '' ORDER BY id DESC LIMIT 1").get();
+    return row ? String(row.error) : '';
+  }
+  retryFailedWorkspaceOps() {
+    return Number(this.db.prepare("UPDATE workspace_ops SET state = 'pending', claimId = '', claimedAt = 0, error = '' WHERE state = 'failed'").run().changes) || 0;
+  }
+  // 启动/收尾清理：过期租约回到 pending；7 天前的 applied/failed 删除
+  purgeWorkspaceOps({ maxAgeMs = 7 * 24 * 60 * 60 * 1000, leaseMs = 60000 } = {}) {
+    const now = Date.now();
+    const r1 = this.db.prepare("UPDATE workspace_ops SET state = 'pending', claimId = '', claimedAt = 0 WHERE state = 'inflight' AND claimedAt < ?")
+      .run(now - Math.max(10000, Number(leaseMs) || 60000));
+    const r2 = this.db.prepare("DELETE FROM workspace_ops WHERE state IN ('applied', 'failed') AND appliedAt > 0 AND appliedAt < ?")
+      .run(now - Math.max(60000, Number(maxAgeMs) || 0));
+    return { reset: Number(r1.changes) || 0, purged: Number(r2.changes) || 0 };
+  }
+  swapWorkspaceJobOrder(a, b) {
+    const left = this.getWorkspaceJob(a);
+    const right = this.getWorkspaceJob(b);
+    if (!left || !right) return false;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const upd = this.db.prepare('UPDATE workspace_jobs SET sortOrder = ?, updatedAt = ? WHERE task = ?');
+      const now = Date.now();
+      upd.run(Number(right.sortOrder) || 0, now, String(a));
+      upd.run(Number(left.sortOrder) || 0, now, String(b));
+      this.db.exec('COMMIT');
+      return true;
+    } catch (e) {
+      try { this.db.exec('ROLLBACK'); } catch { }
+      throw e;
+    }
   }
 
   // ---- 质检警告（check 任务全量替换；供 /warnings、agent 工具与工作区数据集消费） ----
