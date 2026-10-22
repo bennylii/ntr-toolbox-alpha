@@ -3,10 +3,13 @@
 // 传输层重试：站点常经代理访问（链路抖动 → ECONNRESET / fetch failed / 超时），失败按次数退避重试；
 // HTTP 状态错误（401/400/404/5xx 响应）不重试，直接抛给上层。
 export class SiteClient {
-  constructor({ origin, token, engine, fetchImpl, retries = 3, retryDelayMs = 300, onRetry = null }) {
+  constructor({ origin, token, engine, fetchImpl, retries = 3, retryDelayMs = 300, onRetry = null, onUnauthorized = null }) {
     this.engine = engine;   // parseParallelText 等纯函数（术语管线用）
     this.origin = String(origin || '').replace(/\/$/, '');
     this.token = token || '';
+    // 站点 401（token 过期）→ 调 daemon 的自动续期；返回新 token 时本请求单次重试
+    this.onUnauthorized = typeof onUnauthorized === 'function' ? onUnauthorized : null;
+    this.authRetrying = null;
     // 出网收口：默认全局 fetch；daemon 装配时注入代理转发（daemon/proxy.mjs）
     this.fetchImpl = typeof fetchImpl === 'function' ? fetchImpl : ((...args) => globalThis.fetch(...args));
     const n = Number(retries);
@@ -73,8 +76,29 @@ export class SiteClient {
     return SiteClient.#httpError(`401 无权限：账号被限制或权限不足${body ? `（${String(body).slice(0, 80)}）` : ''}——术语表写入需 member 且注册满 30 天`, 'forbidden');
   }
 
+  // 401 续期：同一 client 上并发请求共享一次刷新；刷新失败保留原错误
+  async #withAuthRetry(label, run) {
+    try {
+      return await run();
+    } catch (err) {
+      if (!err || err.code !== 'unauthorized' || !this.onUnauthorized) throw err;
+      if (!this.authRetrying) {
+        this.authRetrying = Promise.resolve()
+          .then(() => this.onUnauthorized(err))
+          .then((token) => {
+            if (token) this.setToken(token);
+            return token;
+          })
+          .finally(() => { this.authRetrying = null; });
+      }
+      const token = await this.authRetrying;
+      if (!token) throw err;
+      return run();
+    }
+  }
+
   async #json(pathname, options) {
-    return this.#withRetries(pathname, async () => {
+    return this.#withAuthRetry(pathname, () => this.#withRetries(pathname, async () => {
       const res = await this.fetchRaw(pathname, options);
       if (res.status === 401) throw await SiteClient.#unauthorizedError(res);
       if (!res.ok) {
@@ -82,16 +106,26 @@ export class SiteClient {
         throw SiteClient.#httpError(`HTTP ${res.status} ${pathname}${detail ? `：${String(detail).slice(0, 120)}` : ''}`);
       }
       return res.json();
-    });
+    }));
+  }
+
+  // 原样返回状态/文本（写回需要区分 400 已存在 / 404 不存在 / 2xx）
+  async request(pathname, { method = 'GET', body, timeoutMs = 60000 } = {}) {
+    return this.#withAuthRetry(pathname, () => this.#withRetries(pathname, async () => {
+      const res = await this.fetchRaw(pathname, { method, body, timeoutMs });
+      if (res.status === 401) throw await SiteClient.#unauthorizedError(res);
+      const text = await res.text().catch(() => '');
+      return { status: res.status, ok: res.ok, text, headers: res.headers };
+    }));
   }
 
   async getText(pathname) {
-    return this.#withRetries(pathname, async () => {
+    return this.#withAuthRetry(pathname, () => this.#withRetries(pathname, async () => {
       const res = await this.fetchRaw(pathname);
       if (res.status === 401) throw await SiteClient.#unauthorizedError(res);
       if (!res.ok) throw SiteClient.#httpError(`HTTP ${res.status} ${pathname}`);
       return res.text();
-    });
+    }));
   }
 
   async putGlossaryRaw(book, glossary) {
@@ -101,7 +135,7 @@ export class SiteClient {
     // 整表替换。注意上游对「内容没变」是主动返 400（web「修改为空」/文库「术语表没有改变」），
     // 那不是失败：内容一致本来就等价于写成功，且「服务端已写入但响应丢失」的重试也会走到这里。
     // 语义出处见 docs/upstream-sync.md ⑦
-    return this.#withRetries(pathname, async () => {
+    return this.#withAuthRetry(pathname, () => this.#withRetries(pathname, async () => {
       const res = await this.fetchRaw(pathname, { method: 'PUT', body: glossary });
       if (res.status === 401) throw await SiteClient.#unauthorizedError(res);
       if (res.status === 400) {
@@ -115,12 +149,34 @@ export class SiteClient {
         throw SiteClient.#httpError(`写入术语表失败 HTTP ${res.status}${detail ? `：${String(detail).slice(0, 120)}` : ''}`);
       }
       return true;
-    });
+    }));
   }
 
   // ---- 契约方法（翻译 worker 所需） ----
   async getNovel(providerId, novelId) { return this.#json(`/api/novel/${providerId}/${novelId}`); }
   async getWenku(novelId) { return this.#json(`/api/wenku/${novelId}`); }
+
+  // 浏览器爬虫写回用：不存在时返回 {exists:false}（404/5xx 都算，旧前端 useWebNovel 同样把 500 当“未收录”）
+  async getNovelResult(providerId, novelId) {
+    const pathname = `/api/novel/${encodeURIComponent(providerId)}/${encodeURIComponent(novelId)}`;
+    const res = await this.request(pathname);
+    if (res.status === 404 || res.status >= 500) return { exists: false, status: res.status, detail: String(res.text || '').slice(0, 200) };
+    if (!res.ok) throw SiteClient.#httpError(`HTTP ${res.status} ${pathname}${res.text ? `：${String(res.text).slice(0, 120)}` : ''}`);
+    try { return { exists: true, status: res.status, novel: JSON.parse(res.text) }; } catch { throw SiteClient.#httpError(`站点返回不是 JSON：${pathname}`); }
+  }
+  // 返回 {status, ok, text}；写回层按 400/404 语义自行分流
+  async createNovel(providerId, novelId, body) {
+    return this.request(`/api/novel/${encodeURIComponent(providerId)}/${encodeURIComponent(novelId)}`, { method: 'POST', body });
+  }
+  async updateNovel(providerId, novelId, body) {
+    return this.request(`/api/novel/${encodeURIComponent(providerId)}/${encodeURIComponent(novelId)}`, { method: 'PUT', body });
+  }
+  async createChapter(providerId, novelId, chapterId, body) {
+    return this.request(`/api/novel/${encodeURIComponent(providerId)}/${encodeURIComponent(novelId)}/chapter/${encodeURIComponent(chapterId)}`, { method: 'POST', body });
+  }
+  async updateChapter(providerId, novelId, chapterId, body) {
+    return this.request(`/api/novel/${encodeURIComponent(providerId)}/${encodeURIComponent(novelId)}/chapter/${encodeURIComponent(chapterId)}`, { method: 'PUT', body });
+  }
   async getGlossary(book) {
     const meta = book.kind === 'web'
       ? await this.getNovel(book.providerId, book.novelId)
@@ -248,9 +304,10 @@ export class SiteClient {
 
   // 章节任务（web 为 POST、文库为 GET，与站点前端一致）；web 路由的 sync 参数必填（缺了 404），
   // sync=true 仅站点「同步原文」档用，翻译链路一律 false
-  async getChapterTask(book, chapterId, translatorId, volumeId = '') {
+  async getChapterTask(book, chapterId, translatorId, volumeId = '', options = {}) {
+    const sync = options && options.sync === true;
     return book.kind === 'web'
-      ? this.#json(`/api/novel/${book.providerId}/${book.novelId}/translate-v2/${translatorId}/chapter-task/${chapterId}?sync=false`, { method: 'POST', body: {} })
+      ? this.#json(`/api/novel/${book.providerId}/${book.novelId}/translate-v2/${translatorId}/chapter-task/${chapterId}?sync=${sync ? 'true' : 'false'}`, { method: 'POST', body: {} })
       : this.#json(`/api/wenku/${book.novelId}/translate-v2/${translatorId}/${encodeURIComponent(volumeId)}/chapter-task/${chapterId}`);
   }
 

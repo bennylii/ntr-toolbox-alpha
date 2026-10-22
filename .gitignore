@@ -33,6 +33,9 @@ tools/.sakura-real-jp.txt
 daemon/.engine.mjs
 daemon/*.db
 daemon/*.db-*
+# 站点账号自动续期：本机 AES-256-GCM 密钥（丢失需重新输入密码）
+daemon/.auth-key
+daemon/.auth-key.*
 
 # A/B 度量工具的草稿产物
 tools/.ab-report.json
