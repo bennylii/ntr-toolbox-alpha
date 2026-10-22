@@ -5,6 +5,7 @@
 // （外部看门狗负责拉起进程，状态都在 SQLite 里）。
 import crypto from 'node:crypto';
 import { LlmScheduler } from './scheduler.mjs';
+import { resolveWorkerId } from './worker-pool.mjs';
 
 export class GlossaryPipeline {
   constructor({ store, engine, workers, scheduler, makeClient, log = console, options = {} }) {
@@ -38,6 +39,16 @@ export class GlossaryPipeline {
 
   async runBook(bookKey, { signal, options } = {}) {
     const opt = { ...this.options, ...(options || {}) };
+    // 术语管线走 Agent 调度器，端点也跟随 Agent 选择；以调度器实际池为准
+    const selectedWorkerId = resolveWorkerId(
+      this.store.getConfig('workers'),
+      this.store.getConfig('workerOff'),
+      ((this.store.getConfig('agent') || {}).llm || {}).workerId,
+    );
+    const schedulerWorkers = Array.isArray(this.scheduler.workers) ? this.scheduler.workers : [];
+    const workerId = selectedWorkerId && schedulerWorkers.some((w) => w.id === selectedWorkerId)
+      ? selectedWorkerId
+      : (schedulerWorkers[0] ? schedulerWorkers[0].id : '');
     const holder = `daemon:${process.pid}`;
     if (!this.store.acquireLock(bookKey, holder)) throw new Error('同书已有运行器在跑（锁被占用）；确认油猴队列没在跑同一本');
     const runId = this.store.startRun(bookKey, 'glossary');
@@ -70,7 +81,7 @@ export class GlossaryPipeline {
 
       const result = await this.engine.runJob({
         lines,
-        callLLM: (messages) => { requests += 1; return this.scheduler.call(messages, { signal }); },
+        callLLM: (messages) => { requests += 1; return this.scheduler.call(messages, { signal, workerId }); },
         options: {
           budgetChars: opt.budgetChars,
           maxRounds: opt.maxRounds,
@@ -105,7 +116,7 @@ export class GlossaryPipeline {
         verifyStats = await this.engine.verifyEntries({
           entries,
           lines,
-          call: (messages) => { requests += 1; return this.scheduler.call(messages, { signal }); },
+          call: (messages) => { requests += 1; return this.scheduler.call(messages, { signal, workerId }); },
           concurrency: opt.concurrency,
           shouldStop,
           onProgress: (p) => this.log.log(`[verify] ${p.done}/${p.total} 批（判定 ${p.marks} 条）`),
