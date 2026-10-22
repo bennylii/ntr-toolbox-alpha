@@ -31,7 +31,7 @@ try {
   // 1b) 端点池已并入设置页：工作区页只留跳转按钮
   check('工作区页不再有只读端点折叠块', !$('ws-pool-fold') && !$('ws-pool'), null);
   check('工作区页有「端点池（设置）→」入口与账号续期入口', !!$('ws-pool-manage') && !!$('ws-auth-link'), null);
-  check('队列工具条有筛选/清空/分页', !!$('ws-queue-filter') && !!$('ws-clear-queue') && !!$('ws-clear-records') && !!$('ws-queue-prev') && !!$('ws-queue-next'), null);
+  check('队列工具条有筛选/清空/条数信息（无分页）', !!$('ws-queue-filter') && !!$('ws-clear-queue') && !!$('ws-clear-records') && !!$('ws-queue-info'), null);
 
   // 2) 快照导入（web 未完成 + local 镜像 + 完成记录）→ 轮询渲染
   const snap = await postJson('/workspace/snapshot', {
@@ -51,6 +51,18 @@ try {
   check('点击 summary 展开站点快照', await waitFor(() => mirrorDetails.open === true, 1000), mirrorDetails && mirrorDetails.open);
   check('快照摘要显示最近推送时间', await waitFor(() => $('ws-mirror-age') && $('ws-mirror-age').textContent.includes('最近推送'), 4000), $('ws-mirror-age') && $('ws-mirror-age').textContent);
   check('队列轮询渲染出 web 任务', await waitFor(() => $('ws-queue').textContent.includes('GUI 烟测') && $('ws-queue').textContent.includes('pending'), 4000), $('ws-queue').textContent.slice(0, 120));
+  // 2b) 不分页：超过旧上限 100 行也一次性渲染；随后等轮询恢复真实队列
+  const bulk = [];
+  for (let i = 0; i < 120; i += 1) {
+    bulk.push({ task: 'web/mock/bulk-' + i + '?level=all&startIndex=0&endIndex=1', description: 'Bulk ' + i, state: 'pending', sortOrder: i, progress: { finished: 0, total: 1, error: 0 } });
+  }
+  renderWsQueue({ queue: bulk });
+  await sleep(300);
+  const bulkRows = document.querySelectorAll('#ws-queue tr[data-ws-task]').length;
+  check('超过 100 行也全部渲染（不分页）', bulkRows === 120, bulkRows);
+  check('队列信息只显示条数、没有页码', $('ws-queue-info').textContent.includes('共 120 条') && !$('ws-queue-info').textContent.includes('页'), $('ws-queue-info').textContent);
+  check('不再有上一页/下一页按钮', !$('ws-queue-prev') && !$('ws-queue-next'), null);
+  await sleep(1800);
   check('站点镜像显示 local「不可执行」', await waitFor(() => $('ws-mirror').textContent.includes('不可执行') && $('ws-mirror').textContent.includes('local/v1'), 4000), $('ws-mirror').textContent.slice(0, 160));
   check('站点镜像渲染完成记录表', await waitFor(() => $('ws-mirror').textContent.includes('uncompletedJobs') && $('ws-mirror').textContent.includes('GUI 记录'), 4000), $('ws-mirror').textContent.slice(0, 200));
   if (mirrorDetails) mirrorDetails.querySelector('summary').click();
@@ -143,7 +155,7 @@ try {
   $('ws-queue-filter').dispatchEvent(new Event('change'));
   await sleep(600);
   check('筛选「已完成」后队列不显示 pending 任务', !$('ws-queue').textContent.includes('GUI 烟测'), $('ws-queue').textContent.slice(0, 80));
-  check('分页信息显示条数', /\d+ 条/.test($('ws-queue-page').textContent), $('ws-queue-page').textContent);
+  check('队列信息显示条数、无页码', /\d+ 条/.test($('ws-queue-info').textContent) && !$('ws-queue-info').textContent.includes('页'), $('ws-queue-info').textContent);
   $('ws-queue-filter').value = 'all';
   $('ws-queue-filter').dispatchEvent(new Event('change'));
   await sleep(600);

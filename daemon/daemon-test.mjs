@@ -2346,8 +2346,9 @@ await t('/ui：GPT 工作区页与控制按钮存在；内嵌脚本可解析', a
   // 端点池已并入设置页：工作区页只留跳转按钮，不再有只读折叠卡
   assert.ok(!html.includes('id="ws-pool-fold"'), '工作区页不再有只读端点折叠');
   assert.ok(html.includes('id="ws-pool-manage"'), '工作区页保留跳设置页的入口');
-  // 队列工具条：筛选 / 清空 / 分页
-  assert.ok(html.includes('id="ws-queue-filter"') && html.includes('id="ws-queue-prev"') && html.includes('id="ws-queue-next"'), '队列筛选与分页');
+  // 队列工具条：筛选 / 清空 / 全量条数（不再分页）
+  assert.ok(html.includes('id="ws-queue-filter"') && html.includes('id="ws-queue-info"'), '队列筛选与条数');
+  assert.ok(!html.includes('id="ws-queue-prev"') && !html.includes('id="ws-queue-next"'), '不再有上一页/下一页');
   assert.ok(html.includes('id="ws-clear-queue"') && html.includes('id="ws-clear-records"'), '清空队列/完成记录');
   assert.ok(html.includes('id="ws-mirror-fold"') && html.includes('id="ws-mirror-details"'), '站点快照默认折叠容器');
   const mirrorDetailsTag = (html.match(/<details[^>]*id="ws-mirror-details"[^>]*>/) || [''])[0];

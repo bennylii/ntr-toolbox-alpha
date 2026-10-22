@@ -194,10 +194,10 @@ daemon 侧：`POST /workspace/snapshot` 归一化（jobs/records 各 ≤500 条 
 - **分段设置**：`segLength`（默认 1500）、`segMaxLines`（默认 20）、`prevSegLength`（默认 3000）、`prevSegCount`（默认 2，0–20，0 = 不限段数）、`nextSegCount`（默认 1，0–20，0 = 关闭后文）、`autoImport`，说明 20 行打包/最后一段截断/普通翻译仍是 1500×30。
 - **任务日志**：`#ws-job-log` 面板；队列行「日志」把该任务完整 500 条日志显示在这里，轮询保持选择；「关闭」回空态。
 - **daemon 队列**（`#ws-queue`）：
-  - **工具栏**（`.ws-queue-toolbar`）：筛选下拉（`#ws-queue-filter`：待处理+运行+失败（默认）/全部/待处理+运行/失败/已完成/不可执行）、页码信息（`#ws-queue-page`）、上一页/下一页、`清空队列`、`清空完成记录`；
-  - **分页**：默认每页 **100** 行（`WS_QUEUE_PAGE_SIZE`），页码存模块变量，轮询不丢；表体容器固定高度 460px、可横向滚动，操作列 `position: sticky; right: 0`；
-  - **签名跳过**：轮询先算队列签名（任务、state、sortOrder、progress、error + 当前页与筛选），**内容没变就不重建表格**——live 队列有近 500 行时不再每 1.5s 重建约 3500 个按钮，点击不会被重绘吞掉；
-  - **排序**：每行左侧拖拽手柄（`≡`，`draggable=true`）支持 HTML5 拖拽排序（`dragstart` 记 task、`dragover` 高亮目标行、`drop` 按指针 Y 判断插入前/后）；另有 **↑/↓/置顶/置底** 按钮（`title` 说明），运行中的行禁用拖拽与移动；跨页移动用置顶/置底；
+  - **工具栏**（`.ws-queue-toolbar`）：筛选下拉（`#ws-queue-filter`：待处理+运行+失败（默认）/全部/待处理+运行/失败/已完成/不可执行）、条数信息（`#ws-queue-info`，`共 N 条（全量 M）`）、`清空队列`、`清空完成记录`；不提供上一页/下一页；
+  - **全量渲染**：筛选后所有行一次性进表（不分页、不截断）；表体容器固定高度 460px、可横向滚动，操作列 `position: sticky; right: 0`；
+  - **签名跳过**：轮询先算队列签名（任务、state、sortOrder、progress、error + 筛选，覆盖全部筛选结果），**内容没变就不重建表格**——live 队列有近 500 行时不会每 1.5s 重建约 4000 个按钮，点击不会被重绘吞掉；
+  - **排序**：每行左侧拖拽手柄（`≡`，`draggable=true`）支持 HTML5 拖拽排序（`dragstart` 记 task、`dragover` 高亮目标行、`drop` 按指针 Y 判断插入前/后）；另有 **↑/↓/置顶/置底** 按钮（`title` 说明），运行中的行禁用拖拽与移动；
   - 行内容：顺序、状态（记录来源标「站点记录」）、任务串/档位/区间/卷、进度条、当前章、错误、**重试/日志/删除**；任务名与项目名是可点击的 n.novelia.cc 链接（新标签，local 无链接；描述为空时用任务串做链接文本）；
   - **进度条语义**（对齐旧工作区）：百分比 = `(finished + error) / total`，`total = 0` 时显示 100%。
 - **站点快照（默认折叠）**：`<fieldset id="ws-mirror-fold">` 内用 `<details id="ws-mirror-details">` 包住快照元数据与任务/记录表，默认收起；摘要显示「只读、可能与执行队列暂时不一致」与最近推送时间（`#ws-mirror-age`）。折叠只影响显示，轮询继续更新内部内容，不会重置展开状态。快照元数据含时间/origin/page/workers/记录数/截断/可读性/上次导入统计；每任务显示站点进度、完成时间、导入状态；local/爬虫任务标「不可执行」；下方另有站点完成记录（`uncompletedJobs`）表。
@@ -244,7 +244,7 @@ daemon 侧：`POST /workspace/snapshot` 归一化（jobs/records 各 ≤500 条 
 - **两条 lane 的边界**：两个 job 同时运行（各固定一个端点），同一 `bookKey` 由领取阶段排除；暂停只 abort 当前 lane，job 回 `pending`，已完成章/段保留。已在途的单次 LLM 请求可能仍会完成（管线忽略结果），已在途的单次站点上传无法撤回；上传前的 `shouldStop()` 保证不会开始新的不完整章上传。
 - **端点 2 需要并发上限 ≥2**：调度器全局门默认 1，两个 job 会退化成交替单请求；保存端点 2 时自动把 1 提到 2（用户事后手动改回 1 也能跑，只是变慢）。
 - **缓存键变更是一次性成本**：20 行/1500 字、后文进入 `|post:`、术语表进入 `|gl:` 都会让已缓存段首轮 miss 重译一次；不会重复上传已完成章节。
-- **队列里可能有几百行**：UI 已改成分页 + 签名跳过重建；拖拽排序只对**当前完整顺序**（跨页）生效——拖拽提交的是不受分页影响的完整 task 列表。运行中的任务不参与重排。
+- **队列里可能有几百行**：UI 按用户要求**不分页**，筛选后全量渲染 + 签名跳过重建；拖拽排序提交的是**当前完整顺序**（不受筛选影响），运行中的任务不参与重排。DOM 规模随队列增长，若将来出现上万行再考虑虚拟滚动。
 - **端点管理只有一处**：工作区页不再有只读端点卡片，端点的编辑/启停/测试/统计统一在设置页（spec-15 §6.1）；工作区页只保留端点**选择**。
 
 ## 9. 测试
@@ -252,7 +252,7 @@ daemon 侧：`POST /workspace/snapshot` 归一化（jobs/records 各 ≤500 条 
 - `daemon/workspace-test.mjs`（**36/0**）：任务串解析、web 区间/档位、文库忽略区间、完成判定、快照 jobs/records 归一化/上限、导入/记录/墓碑/复活/重排、暂停/恢复、重试/↑↓/排序/删除、写回操作 claim/ack/失败重试、链接、配置钳制与旧默认迁移、手动同步 TTL，reorder 顺序/未列出的任务保持原相对顺序、clearQueue/clearRecords、retryAll 覆盖 ignored 与 top、`pickSiteOrigin` 拒绝 loopback/私网、`syncSource` 透传，**+ 两个端点各跑一个 job（两条 lane 同时 running、端点 1 跟随/端点 2 固定、不再向管线传 `secondaryWorkerId`）、单 lane 内串行、暂停只停当前 lane（另一条继续完成）、同 bookKey 不并发、端点 2 未配置时 `start(1)` 拒绝、`claimWorkspaceJob` 条件领取、`recover` 清 pending need-auth + 死进程锁 + 保留当前进程锁、`prevSegCount`(2)/`nextSegCount`(1)/`secondaryWorkerId` 默认与钳制**。
 - `daemon/translate-test.mjs`（**40/0**）：1500 字/20 行/文末截断/超长行、GPT 1500×30 不变、空行与 `<图片>` 过滤回填、成对消息顺序、`prevSegLength` 整段截断、空上下文逐字兼容、管线 sakura 模式（每章重置 + 缓存命中重建上下文）、GPT 模式 `<图片>` 行过滤、管线 `syncSource` → `chapter-task?sync=true`，**+ `truncateContextPairs` maxCount 单段预算语义、`activeGlossaryPairs`、前文 2 段/后文 1 段与缓存键随上下文变化、单 job 单 lane（三章依次执行、峰值 1、固定端点 1，传 `secondaryWorkerId` 也不开第二条 lane）、术语表进缓存键（命中词变化才重译）**。
 - `daemon/daemon-test.mjs`（**185/0**）：`/workspace` 快照/请求/配置（含 `segMaxLines`、`workerId` 覆盖、端点 2 校验与 `maxInFlight 1→2` + `llmAdjusted`、把端点 1 改成端点 2 被 400）/控制面（含 ↑↓、reorder、clear-queue、clear-records、retry-all 含 ignored 与 top、非法 lane 400、端点 2 未配置时 `start lane 1` 409）、records 镜像/导入、写回 claim/ack/retry、`/auth/*`、`/auth/config`、`/crawler/*`、`/browser/*`、站点完成不自动开跑、`/settings` 端点统计、`/ui` 脚本与新标记（两张端点卡/各自启停/无 `ws-confirm`、`ws-mirror-fold/details` 默认收起、无 `ws-pool-fold`）、调度器用量按端点分账、非空术语表端到端请求（`stats.lastTranslate.glossaryLines`）。
-- 浏览器：`tools/.e2e-daemon-sync.js`（52/52；手动 + 自动指纹 + `pendingWorkspace` 强推 + records 快照 + ops 应用/ack/回推 + reorder/clear-queue/clear-records/retry-all(top) + Addon fetch/tab 桥）；`tools/.e2e-workspace-gui.js`（**59/59**；两张端点卡与各自启停、端点 2 未配置禁用/配置后可用并可独立启动、无 `ws-confirm`、站点快照默认折叠与展开/收起；分页/签名跳过/↑↓ 改顺序/合成拖拽/筛选切换/链接指向 n.novelia.cc/清空队列与记录/设置页端点卡统计与测试/账号块与工作区入口/记录表/日志面板/写回计数/`llmAdjusted` 提示/并发上限落库、段数默认 2/1 与改 3/0）。
+- 浏览器：`tools/.e2e-daemon-sync.js`（52/52；手动 + 自动指纹 + `pendingWorkspace` 强推 + records 快照 + ops 应用/ack/回推 + reorder/clear-queue/clear-records/retry-all(top) + Addon fetch/tab 桥）；`tools/.e2e-workspace-gui.js`（**62/62**；两张端点卡与各自启停、端点 2 未配置禁用/配置后可用并可独立启动、无 `ws-confirm`、站点快照默认折叠与展开/收起；120 行全量渲染/无分页/签名跳过/↑↓ 改顺序/合成拖拽/筛选切换/链接指向 n.novelia.cc/清空队列与记录/设置页端点卡统计与测试/账号块与工作区入口/记录表/日志面板/写回计数/`llmAdjusted` 提示/并发上限落库、段数默认 2/1 与改 3/0）。
 
 ### 9.1 真机只读验证（2026-10-20，n.novelia.cc）
 

@@ -2,6 +2,19 @@
 
 All notable changes 按版本记录；版本号跟随油猴脚本 `@version`。
 
+## 未发布（daemon v0.8.0-alpha.6）
+
+本轮只改 daemon 控制台工作区队列的展示方式（油猴脚本 `@version` 仍为 `v0.8.0-alpha.3`）。
+
+### daemon：工作区队列去掉分页，全量一次性渲染
+
+用户反馈：GPT 工作区的 daemon 执行队列翻页麻烦，想一眼看全。
+
+- **去掉分页**：删除「上一页/下一页」与 `WS_QUEUE_PAGE_SIZE/WS_QUEUE_PAGE`；筛选后所有任务一次性进表，`#ws-queue-page` 改为 `#ws-queue-info`，只显示 `共 N 条（全量 M）`。容器仍是 460px 固定高度滚动，操作列吸右。
+- **保留可用性措施**：`wsQueueSignature` 覆盖全部筛选结果，内容没变时轮询不重建表格；滚动位置保持、事件委托、完整顺序拖拽排序（运行中任务不参与）全部不变。
+- **测试**：`daemon-test` `/ui` 改为断言无上一页/下一页且有条数信息（185/0）；workspace GUI e2e 新增 120 行纯前端全量渲染用例与无分页断言（59→**62/62**）；`tools/.probe-live-ui.js` 去掉单页 ≤100 行上限，改读 `#ws-queue-info`。
+- **文档**：spec-14 §6/§8/§9、`daemon/README.md`、`docs/architecture.md`、`AGENTS.md` 同步为「全量渲染 + 签名跳过，不恢复分页」。
+
 ## 未发布（daemon v0.8.0-alpha.5）
 
 本轮只改 daemon 工作区执行层、控制面与控制台（油猴脚本 `@version` 仍为 `v0.8.0-alpha.3`；站点快照默认折叠已在 alpha.4 小节）。

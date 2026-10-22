@@ -105,7 +105,7 @@
 
 同步是**双向**的（`spec-17`）：油猴把 `workspace-gpt` 的 `jobs[]` 与 `uncompletedJobs[]`（records）随快照上行（任务/进度/完成记录变化才推，`pendingWorkspace` 可强推）；daemon 的 retry/retry-all（含 ignored、含置顶）/↑↓/置顶置底/拖拽重排(reorder)/删除/清空已完成/清空队列/清空完成记录/job 完成或暂停经 `workspace_ops` 下发，页面按站点 store 语义幂等应用、ack 后立即强推。站点删除的任务留 `ignored` 墓碑（seen jobs ∪ records ∪ 待写回操作是保护区）；local 任务只镜像不可执行。任务名/项目名在 UI 里链到 n.novelia.cc（local 无链接）——链接 origin 由 `pickSiteOrigin(configOrigin, snapshotOrigin)` 决定：**先取 `config.origin`**，拒绝 loopback/私网主机，否则回退 `https://n.novelia.cc`（避免把用户指向本地 mock 快照）。
 
-**队列 UI 的可用性约束**（实机验收后定的规矩）：live 队列可能几百行，所以控制台每 1.5s 轮询**先算签名**（任务/state/sortOrder/progress/error + 当前页 + 筛选），没变就不重建表格；列表分页（100 行/页），拖拽排序提交的是**不受分页影响的完整顺序**，运行中的任务不参与重排。端点的编辑/启停/测试/统计**只在设置页**（工作区页只做「选择」）。
+**队列 UI 的可用性约束**（实机验收后定的规矩）：live 队列可能几百行且用户要求**不分页**，所以控制台每 1.5s 轮询**先算签名**（任务/state/sortOrder/progress/error + 筛选，覆盖全部筛选结果），没变就不重建表格；筛选后所有行一次性渲染（容器固定 460px 滚动），拖拽排序提交的是**当前完整顺序**，运行中的任务不参与重排。端点的编辑/启停/测试/统计**只在设置页**（工作区页只做「选择」）。
 
 #### 4.3.2 浏览器爬虫（`useBrowserCrawler`）
 
@@ -207,7 +207,7 @@ SCAN（分块缓存）→ EXTRACT（爬楼式轮次收敛）→ VERIFY（证据�
 | 工作区操作走 DB 队列 + 页面幂等应用 | daemon 不能直接写浏览器 localStorage；`workspace_ops` 提供持久、可审计、可重试的下行通道，claim/60s 租约解决多标签页并发，幂等让 ack 丢失可安全重放（spec-17） |
 | 账号密码换 refresh-token，而不是伪造长寿命 access | 站点 access 只有 2 小时；refresh 是 auth 服务的 HttpOnly cookie（100 天），页面 JS 拿不到。daemon 自己登录并加密保存，属于正常续期路径，不采用 legado 的 100 天长 token 绕过 |
 | 端点管理只有设置页一个入口 | 同一件事（端点）两套 UI 会让用户不知道该在哪改：工作区页原本的只读折叠卡与设置页端点池重复。合并后端点的编辑/启停/测试/统计都在设置页，工作区页只做「选择」 |
-| 队列渲染签名跳过 + 分页，而不是加大轮询间隔 | live 队列近 500 行时整表重建会吞掉点击（用户反馈「上下移动没做」的真正原因）。签名跳过让没变化的轮询零重建，分页让 DOM 规模恒定；拖拽提交完整顺序，所以分页不影响排序语义 |
+| 队列全量渲染 + 签名跳过，而不是分页/加大轮询间隔 | 用户明确要求一眼看全队列，所以不做分页；但 live 队列近 500 行时无签名整表重建会吞掉点击（用户反馈「上下移动没做」的真正原因）。签名跳过让没变化的轮询零重建，只有筛选/数据变化才整表渲染；拖拽提交完整顺序，排序语义不受筛选影响。若将来上万行再考虑虚拟滚动 |
 | 链接 origin 先取 `config.origin` 且拒绝私网主机 | 快照 origin 可能残留 mock 站（`127.0.0.1:8790`），直接用会把用户点进本地假站；私网/回环一律拒绝并回退真实站点 |
 | 沙箱网络开放 | 与 LG 一致；fs 由 `--permission` 收紧，子进程/worker 被默认拒绝 |
 | 自动同步挂 5s glance tick | 零新增定时器；指纹短路保证无变化零请求；5s 才能让控制台「从站点同步」按钮几秒内生效（探测是免凭据的本机回环请求，代价可忽略） |
@@ -226,7 +226,7 @@ SCAN（分块缓存）→ EXTRACT（爬楼式轮次收敛）→ VERIFY（证据�
 | daemon 纯函数 | quality / translate / **protocol** / **pool** / workspace / **crawler** / **auth** / processors / prompt / glossary-io / lg-align / agent / agent-skills `-test.mjs` | 无 |
 | daemon 代理 | `daemon/proxy-test.mjs`（本地回环测试代理 + 自签证书 fixture；含 curl 兜底：回落成功 / 开关关闭 / noRetry 不触发 / curl 走代理） | 无 |
 | daemon 冒烟 | `daemon/daemon-test.mjs`（185 例：管线/调度/三协议/端点选择与停用/质检/Agent/会话操作/工作区（双 lane/records/ops/↑↓/reorder/clear-queue/clear-records/retry-all top）/浏览器爬虫/auth 续期（含 401 刷新重发与 `/auth/config`）/Addon 桥空响应/LG 导入（含站点 mode=jp 自动对齐）/站点请求重试/连接/术语表 400 幂等/401 分类/托盘端口） | mock 8790 |
-| 浏览器 e2e | `.e2e-agent-ui.js`（助手页）、`.e2e-agent-session-ops.js`（会话操作）、`.e2e-lg-gui.js`（导入 GUI：mock 车道一把 51 项；真机分阶段 `__LG_GUI_TEST` + `cdp setfiles` 真实文件）、`.e2e-daemon-sync.js`（连接/自动同步、工作区 records/ops/reorder/clear/Addon 桥，52 项）、`.e2e-workspace-gui.js`（GPT 工作区控制台烟测：两张端点卡/各自启停/快照折叠/分页/签名跳过/链接/↑↓/拖拽/筛选/清空/日志/写回计数/设置页端点统计与测试/账号块，59 项）、`.e2e-pool-gui.js`（设置页端点池：批量添加/profile 联动/默认端点/翻译与 Agent 下拉/保存/掩码）、`.e2e-workspace-backup.js`（工作区备份 + pipeline 双仓/jobOnly）、`.e2e-workspace-migrate.js`（旧仓翻译器迁移） | mock 8790 + stub 7343 + CDP 车道 |
+| 浏览器 e2e | `.e2e-agent-ui.js`（助手页）、`.e2e-agent-session-ops.js`（会话操作）、`.e2e-lg-gui.js`（导入 GUI：mock 车道一把 51 项；真机分阶段 `__LG_GUI_TEST` + `cdp setfiles` 真实文件）、`.e2e-daemon-sync.js`（连接/自动同步、工作区 records/ops/reorder/clear/Addon 桥，52 项）、`.e2e-workspace-gui.js`（GPT 工作区控制台烟测：两张端点卡/各自启停/快照折叠/120 行全量渲染/无分页/签名跳过/链接/↑↓/拖拽/筛选/清空/日志/写回计数/设置页端点统计与测试/账号块，62 项）、`.e2e-pool-gui.js`（设置页端点池：批量添加/profile 联动/默认端点/翻译与 Agent 下拉/保存/掩码）、`.e2e-workspace-backup.js`（工作区备份 + pipeline 双仓/jobOnly）、`.e2e-workspace-migrate.js`（旧仓翻译器迁移） | mock 8790 + stub 7343 + CDP 车道 |
 | 真机 | TM 重装（sha256 整文件比对）→ 实站全流程 | 测试 profile + LNA 旗标 |
 
 ## 8. 版本与发布

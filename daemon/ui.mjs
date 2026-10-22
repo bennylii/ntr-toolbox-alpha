@@ -579,9 +579,7 @@ export const UI_HTML = `<!doctype html>
         </select></label>
         <button class="btn ghost" id="ws-clear-queue" title="删除待处理/失败/不可执行的任务（运行中不动）">清空队列</button>
         <button class="btn ghost" id="ws-clear-records" title="删除已完成的记录">清空完成记录</button>
-        <span class="muted" id="ws-queue-page"></span>
-        <button class="btn ghost" id="ws-queue-prev">上一页</button>
-        <button class="btn ghost" id="ws-queue-next">下一页</button>
+        <span class="muted" id="ws-queue-info"></span>
       </div>
       <div class="ws-table-wrap"><div id="ws-queue"></div></div>
     </fieldset>
@@ -1035,9 +1033,7 @@ function renderWsJobLog(s) {
     (logs || '<span class="ws-log-empty">暂无日志</span>');
   if (atBottom) box.scrollTop = box.scrollHeight;
 }
-// ---- 队列渲染：分页 + 签名跳过 + 拖拽排序（旧 GPT 工作区靠拖拽排序，这里对齐） ----
-const WS_QUEUE_PAGE_SIZE = 100;
-let WS_QUEUE_PAGE = 0;
+// ---- 队列渲染：全量渲染 + 签名跳过 + 拖拽排序（旧 GPT 工作区靠拖拽排序，这里对齐） ----
 let WS_QUEUE_SIG = '';
 let WS_QUEUE_ALL = [];
 let WS_QUEUE_ROWS = [];
@@ -1052,9 +1048,9 @@ const wsFilterMatch = (row, filter) => {
   if (filter === 'ignored') return st === 'ignored';
   return true;
 };
-function wsQueueSignature(rows, slice, filter, page) {
-  let sig = filter + '|' + page + '|' + rows.length + '|';
-  for (const r of slice) {
+function wsQueueSignature(rows, filter) {
+  let sig = filter + '|' + rows.length + '|';
+  for (const r of rows) {
     const p = r.progress || r.siteProgress || {};
     sig += r.task + ':' + r.state + ':' + (r.sortOrder || 0) + ':' + (p.finished || 0) + '/' + (p.total || 0) + '/' + (p.error || 0) +
       ':' + (r.error || '') + ':' + (r.currentChapter || '') + '|';
@@ -1069,28 +1065,20 @@ function renderWsQueue(s) {
   const filter = ($('ws-queue-filter') && $('ws-queue-filter').value) || 'active';
   const rows = all.filter(function (row) { return wsFilterMatch(row, filter); });
   WS_QUEUE_ROWS = rows;
-  const pages = Math.max(1, Math.ceil(rows.length / WS_QUEUE_PAGE_SIZE));
-  if (WS_QUEUE_PAGE > pages - 1) WS_QUEUE_PAGE = pages - 1;
-  if (WS_QUEUE_PAGE < 0) WS_QUEUE_PAGE = 0;
-  const slice = rows.slice(WS_QUEUE_PAGE * WS_QUEUE_PAGE_SIZE, (WS_QUEUE_PAGE + 1) * WS_QUEUE_PAGE_SIZE);
-  const info = $('ws-queue-page');
-  if (info) info.textContent = '共 ' + rows.length + ' 条（全量 ' + all.length + '）· 第 ' + (WS_QUEUE_PAGE + 1) + '/' + pages + ' 页';
-  const prev = $('ws-queue-prev');
-  const next = $('ws-queue-next');
-  if (prev) prev.disabled = WS_QUEUE_PAGE <= 0;
-  if (next) next.disabled = WS_QUEUE_PAGE >= pages - 1;
+  const info = $('ws-queue-info');
+  if (info) info.textContent = '共 ' + rows.length + ' 条（全量 ' + all.length + '）';
   if (rows.length === 0) {
     WS_QUEUE_SIG = '';
     box.innerHTML = '<span class="muted">' + (all.length ? '当前筛选下没有任务。' : '队列为空：等站点快照自动导入，或点「按最近快照重新导入」。') + '</span>';
     return;
   }
-  // 内容没变就不重建表格：498 行时 1.5s 轮询整表重绘会吞掉点击
-  const sig = wsQueueSignature(rows, slice, filter, WS_QUEUE_PAGE);
+  // 内容没变就不重建表格：几百行时 1.5s 轮询整表重绘会吞掉点击
+  const sig = wsQueueSignature(rows, filter);
   if (sig === WS_QUEUE_SIG) return;
   WS_QUEUE_SIG = sig;
   const wrap = box.parentElement;
   const keepTop = wrap && wrap.scrollTop ? wrap.scrollTop : 0;
-  const body = slice.map(function (row) {
+  const body = rows.map(function (row) {
     const running = row.state === 'running';
     const p = row.progress || row.siteProgress || {};
     const tags = [row.kind, row.level, row.volumeId ? '卷 ' + row.volumeId : '', row.kind === 'web' ? '区间 [' + row.startIndex + ',' + row.endIndex + ')' : '', row.fromRecord ? '站点记录' : ''].filter(Boolean).join(' · ');
@@ -1119,7 +1107,7 @@ function renderWsQueue(s) {
   box.innerHTML = '<table><tr><th style="width:22px"></th><th style="width:70px">状态</th><th>任务</th><th style="width:230px">进度</th><th style="width:230px">操作</th></tr>' + body + '</table>';
   if (wrap && keepTop) wrap.scrollTop = keepTop;
 }
-// 拖拽落点 → 提交完整顺序（不受分页/筛选影响；服务端只调整未列出的相对顺序）
+// 拖拽落点 → 提交完整顺序（不受筛选影响；服务端只调整未列出的相对顺序）
 async function wsDropReorder(dragTask, targetTask, after) {
   const all = (WS_QUEUE_ALL || []).map(function (r) { return r.task; });
   const from = all.indexOf(dragTask);
@@ -2447,18 +2435,6 @@ $('ws-queue').addEventListener('dragend', function () {
   olds.forEach(function (el) { el.classList.remove('ws-drop'); });
 });
 $('ws-queue-filter').addEventListener('change', function () {
-  WS_QUEUE_PAGE = 0;
-  WS_QUEUE_SIG = '';
-  if (WS) renderWsQueue(WS);
-});
-$('ws-queue-prev').addEventListener('click', function () {
-  if (WS_QUEUE_PAGE <= 0) return;
-  WS_QUEUE_PAGE -= 1;
-  WS_QUEUE_SIG = '';
-  if (WS) renderWsQueue(WS);
-});
-$('ws-queue-next').addEventListener('click', function () {
-  WS_QUEUE_PAGE += 1;
   WS_QUEUE_SIG = '';
   if (WS) renderWsQueue(WS);
 });

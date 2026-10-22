@@ -10,7 +10,7 @@ const txt = (s) => { const el = $(s); return el ? el.textContent.trim() : ''; };
 // 1. 页头版本
 const hdr = document.querySelector('header, .topbar, #topbar');
 out.headerText = hdr ? hdr.textContent.replace(/\s+/g, ' ').trim().slice(0, 120) : '(no header)';
-ok('页头显示版本', /v0\.8\.0-alpha\.3/.test(document.body.textContent));
+ok('页头显示版本', /v0\.8\.0-alpha\.\d+/.test(document.body.textContent));
 
 // 2. 端点只读折叠卡已删除
 ok('工作区端点折叠卡已删除（无 #ws-pool-fold）', !$('#ws-pool-fold'));
@@ -25,13 +25,13 @@ out.workspaceNavFound = !!wsNav;
 const queue = $('#ws-queue');
 ok('队列表存在', !!queue);
 const rows = queue ? queue.querySelectorAll('tbody tr').length - 1 : 0;  // 减去表头行
-out.queueRowsOnPage = rows;
-ok('队列分页（单页 ≤ 100 行）', rows > 0 && rows <= 100, rows);
+out.queueRows = rows;
+ok('队列全量渲染（无分页上限）', rows > 0, rows);
 
-// 4. 分页信息
-const pageInfo = txt('#ws-queue-page');
-out.pageInfo = pageInfo;
-ok('有分页信息', pageInfo.length > 0, pageInfo);
+// 4. 队列条数信息
+const queueInfo = txt('#ws-queue-info');
+out.queueInfo = queueInfo;
+ok('有队列条数信息', queueInfo.length > 0, queueInfo);
 
 // 5. 筛选 / 清空按钮
 ok('有筛选下拉', !!$('#ws-queue-filter'));
