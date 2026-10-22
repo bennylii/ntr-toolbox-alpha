@@ -311,6 +311,20 @@ await t('调度器：用量按 run 落库（usage 表）', async () => {
   const totals = store.usageTotals(bookKey);
   assert.ok(totals.rows >= 1 && totals.requests > 0, JSON.stringify(totals));
 });
+await t('调度器：用量按端点分账（takeUsage(workerId) 各取各的桶）', async () => {
+  await resetMock();
+  const sch = new LlmScheduler({ engine, store, log: quiet, options: { workers: [mkW('ua', 'uak'), mkW('ub', 'ubk')], maxInFlight: 2, transportRetries: 0 } });
+  await Promise.all([
+    sch.call(HELLO, { workerId: 'ua' }),
+    sch.call(HELLO, { workerId: 'ub' }),
+  ]);
+  const a = sch.takeUsage('ua');
+  const b = sch.takeUsage('ub');
+  assert.equal(a.requests, 1, JSON.stringify(a));
+  assert.equal(b.requests, 1, JSON.stringify(b));
+  assert.ok(a.promptTokens > 0 && b.promptTokens > 0, JSON.stringify({ a, b }));
+  assert.equal(sch.takeUsage().requests, 0, '分账取完后全局余额为 0');
+});
 await t('调度器：auto 档（maxInFlight=0）429 后许可减半（起步 4 → 2）', async () => {
   await resetMock();
   const sch = new LlmScheduler({
@@ -1999,8 +2013,13 @@ await t('/workspace 初始：空队列、默认分段/上下文、/ping.pendingW
   assert.equal(st.config.prevSegLength, 3000, '前文预算按原文+译文合计，默认 3000');
   assert.equal(st.config.prevSegCount, 2, '前文对照最多 2 段');
   assert.equal(st.config.nextSegCount, 1, '后文参考 1 段');
-  assert.equal(st.config.secondaryWorkerId, '', '并行端点默认关闭');
+  assert.equal(st.config.secondaryWorkerId, '', '端点 2 默认关闭');
   assert.equal(st.config.autoImport, true);
+  assert.equal(st.lanes.length, 2, '两条端点 lane');
+  assert.equal(st.currentTask, '');
+  assert.ok(st.lanes.every((l) => l.running === false && l.currentTask === ''));
+  assert.equal(st.lanes[1].configured, false, '端点 2 未配置');
+  assert.equal(typeof st.llm.maxInFlight, 'number', '返回全局并发上限');
   const ping = await fetch(`${C}/ping`).then((r) => r.json());
   assert.equal(ping.pendingWorkspace, false);
   assert.equal(ping.pendingWorkspaceOps, 0);
@@ -2086,11 +2105,11 @@ await t('控制面：重试/置顶/置底/删除；运行中删除 400', async (
   r = await wsPost('/workspace/control', { action: 'move-down', task: 'web/mock/ws-move' });
   assert.equal(r.status, 200, JSON.stringify(r.data));
   assert.deepEqual(wsRunner.state().queue.map((x) => x.task).slice(0, 2), [WS_TASK, 'web/mock/ws-move']);
-  wsRunner.currentTask = WS_TASK;
+  wsRunner.lanes[0].currentTask = WS_TASK;
   r = await wsPost('/workspace/control', { action: 'delete', task: WS_TASK });
   assert.equal(r.status, 400, JSON.stringify(r.data));
   assert.ok(String(r.data.error).includes('正在运行'));
-  wsRunner.currentTask = '';
+  wsRunner.lanes[0].currentTask = '';
   r = await wsPost('/workspace/control', { action: 'delete', task: WS_TASK });
   assert.equal(r.status, 200, JSON.stringify(r.data));
   assert.equal(store.getWorkspaceJob(WS_TASK), null);
@@ -2316,7 +2335,12 @@ await t('Addon 桥：204/304 空响应可回填（HEAD/条件请求）', async (
 await t('/ui：GPT 工作区页与控制按钮存在；内嵌脚本可解析', async () => {
   const html = await fetch(`${C}/ui`).then((r) => r.text());
   assert.ok(html.includes('tab-workspace'));
-  assert.ok(html.includes('id="ws-start"') && html.includes('id="ws-queue"') && html.includes('id="ws-mirror"'));
+  assert.ok(html.includes('id="ws-lane-a"') && html.includes('id="ws-lane-b"'), '两张完整端点卡');
+  assert.ok(html.includes('id="ws-start-a"') && html.includes('id="ws-start-b"') && html.includes('id="ws-pause-a"') && html.includes('id="ws-pause-b"'), '两端点各自启停');
+  assert.ok(html.includes('id="ws-current-a"') && html.includes('id="ws-current-b"'), '两端点各自当前任务');
+  assert.ok(!html.includes('id="ws-confirm"'), '不再要求勾选停止站点 worker');
+  assert.ok(html.includes('共享 FIFO · 最多 2 个运行'), '队列说明');
+  assert.ok(html.includes('id="ws-queue"') && html.includes('id="ws-mirror"'));
   assert.ok(html.includes('id="ws-seglines"'), '每段行数输入');
   assert.ok(html.includes('id="ws-job-log"') && html.includes('id="ws-ops-info"') && html.includes('id="ws-crawler-info"'), '日志/写回/爬虫状态');
   // 端点池已并入设置页：工作区页只留跳转按钮，不再有只读折叠卡
@@ -2410,6 +2434,9 @@ await t('/workspace：返回端点池与当前选择；工作区端点覆盖可�
     assert.equal(store.getConfig('llm').maxInFlight, 2, '并发上限自动提到 2');
     const st2 = await wsGet();
     assert.equal(st2.config.secondaryWorkerId, 'ws-t1');
+    const collide = await wsPost('/workspace/config', { workerId: 'ws-t1' });
+    assert.equal(collide.status, 400, '端点 1 也不能改成与端点 2 相同：' + JSON.stringify(collide));
+    assert.equal(wsRunner.getConfig().workerId, 'ws-t0', '冲突时保存不生效');
     await wsPost('/workspace/config', { secondaryWorkerId: '' });
     assert.equal(wsRunner.getConfig().secondaryWorkerId, '');
     // 停用并行端点后由 sanitizeSelections 清空
@@ -2417,6 +2444,14 @@ await t('/workspace：返回端点池与当前选择；工作区端点覆盖可�
     store.setConfig('workerOff', { 'ws-t1': true });
     await wsPost('/workspace/config', { autoImport: true });
     assert.equal(wsRunner.getConfig().secondaryWorkerId, '', '端点停用后自动清空并行端点');
+    // 未显式设置 maxInFlight 时默认也是 1：同样要提到 2
+    await wsPost('/workspace/config', { secondaryWorkerId: '' });
+    store.setConfig('workerOff', {});
+    store.setConfig('llm', { workerId: 'ws-t0' });
+    const parDefault = await wsPost('/workspace/config', { secondaryWorkerId: 'ws-t1' });
+    assert.equal(parDefault.data.ok, true, JSON.stringify(parDefault.data));
+    assert.deepEqual(parDefault.data.llmAdjusted, { from: 1, to: 2 }, '默认 1 也要提到 2');
+    assert.equal(store.getConfig('llm').maxInFlight, 2);
   } finally {
     store.setConfig('workers', savedPool[0]);
     store.setConfig('workerOff', savedPool[1]);
@@ -2424,6 +2459,22 @@ await t('/workspace：返回端点池与当前选择；工作区端点覆盖可�
     store.setConfig('agent', savedPool[3]);
     store.setConfig('workspace', savedPool[4]);
   }
+});
+await t('/workspace/control：lane 校验；端点 2 未配置时 start lane 1 → 409', async () => {
+  await wsPost('/workspace/config', { secondaryWorkerId: '' });
+  for (const row of store.listWorkspaceJobs()) if (row.state !== 'running') store.deleteWorkspaceJob(row.task);
+  const bad = await wsPost('/workspace/control', { action: 'start', lane: 9 });
+  assert.equal(bad.status, 400, JSON.stringify(bad));
+  const badText = await wsPost('/workspace/control', { action: 'pause', lane: 'x' });
+  assert.equal(badText.status, 400, JSON.stringify(badText));
+  const laneB = await wsPost('/workspace/control', { action: 'start', lane: 1 });
+  assert.equal(laneB.status, 409, JSON.stringify(laneB));
+  const laneA = await wsPost('/workspace/control', { action: 'start', lane: 0 });
+  assert.equal(laneA.status, 200, JSON.stringify(laneA));
+  await new Promise((r) => setTimeout(r, 100));
+  const st = await wsGet();
+  assert.equal(st.lanes[0].configured, true);
+  assert.equal(st.lanes[0].running, false, '空队列启动后立即回到空闲');
 });
 await t('清理工作区测试数据', () => {
   for (const row of store.listWorkspaceJobs()) store.deleteWorkspaceJob(row.task);

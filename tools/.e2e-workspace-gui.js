@@ -20,7 +20,9 @@ try {
   check('侧栏有「GPT 工作区」入口', !!nav, nav && nav.textContent);
   nav.click();
   check('工作区页激活', await waitFor(() => $('tab-workspace').classList.contains('active'), 1000));
-  check('页面包含运行控制/队列/镜像/分段设置（含并行端点与前后文段数）', !!( $('ws-start') && $('ws-queue') && $('ws-mirror') && $('ws-seglen') && $('ws-seglines') && $('ws-prevlen') && $('ws-autoimport') && $('ws-worker2') && $('ws-prevcount') && $('ws-nextcount')), null);
+  check('页面包含两张端点卡/队列/快照/分段设置（含端点 2 与前后文段数）', !!( $('ws-lane-a') && $('ws-lane-b') && $('ws-start-a') && $('ws-start-b') && $('ws-pause-a') && $('ws-pause-b') && $('ws-current-a') && $('ws-current-b') && $('ws-queue') && $('ws-mirror') && $('ws-seglen') && $('ws-seglines') && $('ws-prevlen') && $('ws-autoimport') && $('ws-worker2') && $('ws-prevcount') && $('ws-nextcount')), null);
+  check('不再有「已停止站点 worker」勾选', !$('ws-confirm'), null);
+  check('端点 2 未配置时自己的开始按钮禁用', await waitFor(() => $('ws-start-b').disabled === true && $('ws-lane-b-state').textContent.includes('未配置'), 4000), [$('ws-start-b').disabled, $('ws-lane-b-state').textContent]);
   const mirrorDetails = $('ws-mirror-details');
   check('站点快照默认折叠', !!mirrorDetails && mirrorDetails.open === false, mirrorDetails && mirrorDetails.open);
   check('站点快照标题/只读说明', !!$('ws-mirror-fold') && $('ws-mirror-fold').textContent.includes('站点快照') && $('ws-mirror-fold').textContent.includes('只读'), $('ws-mirror-fold') && $('ws-mirror-fold').textContent.slice(0, 120));
@@ -63,9 +65,8 @@ try {
   check('设置页有账号自动续期与爬虫配置', !!$('auth-username') && !!$('auth-password') && !!$('auth-login') && !!$('crawler-path') && !!$('crawler-transport'), null);
   check('账号续期块在「站点与凭据」最上面', !!$('auth-block') && $('auth-block').compareDocumentPosition($('set-origin')) === Node.DOCUMENT_POSITION_FOLLOWING, null);
 
-  // 3) 启动前必须勾选「已停止站点 worker」
-  $('ws-start').click();
-  check('未勾选时拒绝启动并提示', await waitFor(() => $('toast').textContent.includes('先勾选'), 1000), $('toast').textContent);
+  // 3) 两端点各自启停：队列先留到后面的删除用例，这里只验证按钮契约
+  check('两张卡各自有开始/暂停按钮与状态行', !!$('ws-lane-a-state') && !!$('ws-lane-b-state') && !$('ws-start-a').disabled, [$('ws-lane-a-state').textContent, $('ws-lane-b-state').textContent]);
 
   // 4) 配置保存（含每段行数）
   $('ws-seglen').value = '600';
@@ -153,6 +154,8 @@ try {
     await sleep(800);
   }
   check('删除后队列清空', await waitFor(() => $('ws-queue').textContent.includes('队列为空'), 4000), $('ws-queue').textContent.slice(0, 80));
+  $('ws-start-a').click();
+  check('端点 1 可独立启动（空队列立即回到空闲）', await waitFor(() => $('toast').textContent.includes('端点 1 已开始'), 2000), $('toast').textContent);
 
   // 7) 端点池只在设置页：卡片有测试与统计；工作区页下拉跟着走
   check('工作区页无端点卡片容器，只有跳设置页的入口', !$('ws-pool') && !!$('ws-pool-manage') && !!$('ws-worker'), null);
@@ -188,20 +191,23 @@ try {
   }
   check('工作区端点覆盖落库', wsState && wsState.config.workerId === 'gui-w0' && wsState.selection.workspaceOverride === 'gui-w0', wsState && wsState.config);
   check('工作区页显示账号续期状态', /账号续期/.test($('ws-auth-link').textContent), $('ws-auth-link').textContent);
-  // 7b) 并行端点：章级并行（队列仍串行）；启用时并发上限自动 1→2
-  check('并行端点下拉列出另一个端点', await waitFor(() => Array.from($('ws-worker2').options).some((o) => o.value === 'gui-w1'), 4000), Array.from($('ws-worker2').options).map((o) => o.value));
+  // 7b) 端点 2：与端点 1 各跑一个任务；启用时并发上限自动 1→2
+  check('端点 2 下拉列出另一个端点', await waitFor(() => Array.from($('ws-worker2').options).some((o) => o.value === 'gui-w1'), 4000), Array.from($('ws-worker2').options).map((o) => o.value));
   $('ws-worker2').value = 'gui-w1';
   $('ws-worker2').dispatchEvent(new Event('change'));
-  check('启用并行端点提示并发上限已调整', await waitFor(() => $('toast').textContent.includes('并发上限'), 3000), $('toast').textContent);
+  check('启用端点 2 提示并发上限已调整', await waitFor(() => $('toast').textContent.includes('并发上限'), 3000), $('toast').textContent);
   let parState = null;
   for (let i = 0; i < 25; i += 1) {
     parState = await fetch('/workspace').then((r) => r.json());
     if (parState.config.secondaryWorkerId === 'gui-w1') break;
     await sleep(150);
   }
-  check('并行端点落库', parState && parState.config.secondaryWorkerId === 'gui-w1', parState && parState.config);
+  check('端点 2 落库', parState && parState.config.secondaryWorkerId === 'gui-w1', parState && parState.config);
+  check('端点 2 配置后自己的开始按钮可用', await waitFor(() => $('ws-start-b').disabled === false && $('ws-lane-b-state').textContent.includes('空闲'), 4000), [$('ws-start-b').disabled, $('ws-lane-b-state').textContent]);
+  $('ws-start-b').click();
+  check('端点 2 可独立启动', await waitFor(() => $('toast').textContent.includes('端点 2 已开始'), 2000), $('toast').textContent);
   const stPar = await fetch('/settings').then((r) => r.json());
-  check('启用并行端点后并发上限从 1 提到 2', stPar.settings.llm.maxInFlight === 2, stPar.settings.llm && stPar.settings.llm.maxInFlight);
+  check('启用端点 2 后并发上限从 1 提到 2', stPar.settings.llm.maxInFlight === 2, stPar.settings.llm && stPar.settings.llm.maxInFlight);
   await postJson('/workspace/config', { secondaryWorkerId: '' });
   await postJson('/settings', { workerOff: { 'gui-w0': false } });
 

@@ -242,7 +242,12 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
           lastSync: store.getConfig('lastSync') || null,
           workspace: workspaceRunner ? {
             running: workspaceRunner.running,
+            stopping: workspaceRunner.stopping,
             currentTask: workspaceRunner.currentTask,
+            currentTasks: workspaceRunner.currentTasks,
+            lanes: workspaceRunner.lanes.map((l) => ({
+              index: l.index, running: l.running, stopping: l.stopping, currentTask: l.currentTask,
+            })),
             stats: store.workspaceJobStats(),
           } : null,
           serve: { port, ...serveConfig() },
@@ -690,12 +695,18 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
       // ---- 移植的串行 GPT 工作区（站点快照单向同步 + daemon 持久队列）----
       if (req.method === 'GET' && url.pathname === '/workspace') {
         if (!workspaceRunner) { send(503, { ok: false, error: '工作区运行器未装配' }); return; }
+        const llmNow = llmConfig();
         send(200, {
           ok: true,
           ...workspaceRunner.state(),
           pool: poolForWorkspace(),
           selection: currentSelection(),
           auth: authSession ? authSession.status() : null,
+          llm: {
+            maxInFlight: scheduler
+              ? Number(scheduler.options.maxInFlight) || 0
+              : (llmNow.maxInFlight === undefined ? 1 : Number(llmNow.maxInFlight)),
+          },
         });
         return;
       }
@@ -738,31 +749,37 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
         if (body.secondaryWorkerId !== undefined) {
           const id2 = String(body.secondaryWorkerId || '').trim();
           if (id2 && !enabled.some((w) => w.id === id2)) {
-            send(400, { ok: false, error: `并行端点不在池里：${id2}` });
+            send(400, { ok: false, error: `端点 2 不在池里：${id2}` });
             return;
-          }
-          if (id2) {
-            // 主端点取“保存后”的工作区覆盖；空 = 跟随翻译设置，按当前翻译端点算
-            const wsCfg = store.getConfig('workspace') || {};
-            const primary = resolveSelections({
-              workers: store.getConfig('workers'),
-              off: store.getConfig('workerOff'),
-              llm: llmConfig(),
-              agentLlm: (store.getConfig('agent') || {}).llm || {},
-              workspace: { ...wsCfg, ...(body.workerId !== undefined ? { workerId: body.workerId } : {}) },
-            }).workspace;
-            if (primary && id2 === primary) {
-              send(400, { ok: false, error: `并行端点不能与工作区端点相同：${id2}` });
-              return;
-            }
           }
           body.secondaryWorkerId = id2;
         }
+        // 两个端点必须不同：无论这次改的是端点 1 还是端点 2，都按“保存后”的配置合并校验。
+        const wsSaved = store.getConfig('workspace') || {};
+        const wsNext = {
+          ...wsSaved,
+          ...(body.workerId !== undefined ? { workerId: body.workerId } : {}),
+          ...(body.secondaryWorkerId !== undefined ? { secondaryWorkerId: body.secondaryWorkerId } : {}),
+        };
+        const primaryNext = resolveSelections({
+          workers: store.getConfig('workers'),
+          off: store.getConfig('workerOff'),
+          llm: llmConfig(),
+          agentLlm: (store.getConfig('agent') || {}).llm || {},
+          workspace: wsNext,
+        }).workspace;
+        const secondaryNext = String(wsNext.secondaryWorkerId || '');
+        if (secondaryNext && primaryNext && secondaryNext === primaryNext) {
+          send(400, { ok: false, error: `端点 2 不能与端点 1 相同：${secondaryNext}` });
+          return;
+        }
         const config = workspaceRunner.setConfig(body || {});
-        // 章级并行要两个真实在途请求：单线程默认 1 会把两条 lane 串起来，这里提到 2
+        // 两个 job 各要一个真实在途请求：单线程默认 1 会把它们串起来，这里提到 2
         let llmAdjusted = null;
         const llm = llmConfig();
-        if (config.secondaryWorkerId && Number(llm.maxInFlight) === 1) {
+        // 未显式设置时调度器默认就是 1；显式 0 是自动档，不动
+        const inFlight = llm.maxInFlight === undefined ? 1 : Number(llm.maxInFlight);
+        if (config.secondaryWorkerId && inFlight === 1) {
           const merged = { ...llm, maxInFlight: 2 };
           store.setConfig('llm', merged);
           if (scheduler) scheduler.setOptions(schedulerOptionsFrom(merged));
@@ -777,10 +794,33 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
         const body = await readBody();
         const action = String(body.action || '');
         const task = String(body.task || '');
+        let lane = null;
+        if (body.lane !== undefined && body.lane !== null && body.lane !== '') {
+          lane = Number(body.lane);
+          if (!Number.isInteger(lane) || lane < 0 || lane > 1) {
+            send(400, { ok: false, error: '无效的端点（lane 只能是 0 或 1）' });
+            return;
+          }
+        }
+        if (action === 'start' && (lane === 1 || lane === null)) {
+          const ws = store.getConfig('workspace') || {};
+          const secondary = String(ws.secondaryWorkerId || '');
+          if (lane === 1 && !secondary) {
+            send(409, { ok: false, error: '端点 2 未配置端点' });
+            return;
+          }
+          if (secondary) {
+            const primary = currentSelection().workspace;
+            if (primary && secondary === primary) {
+              send(409, { ok: false, error: '端点 2 与端点 1 相同，请先更换' });
+              return;
+            }
+          }
+        }
         let result;
         try {
-          if (action === 'start') result = workspaceRunner.start();
-          else if (action === 'pause') result = workspaceRunner.pause();
+          if (action === 'start') result = workspaceRunner.start(lane);
+          else if (action === 'pause') result = workspaceRunner.pause(lane);
           else if (action === 'retry') result = workspaceRunner.retry(task, { top: body.top === true });
           else if (action === 'retry-all') result = workspaceRunner.retryAll({ top: body.top === true });
           else if (action === 'delete') result = workspaceRunner.delete(task);

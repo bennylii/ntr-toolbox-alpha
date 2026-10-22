@@ -414,6 +414,19 @@ export class Store {
   nextWorkspaceJob() {
     return workspaceJobRow(this.db.prepare("SELECT * FROM workspace_jobs WHERE state = 'pending' ORDER BY sortOrder ASC, id ASC LIMIT 1").get());
   }
+  listPendingWorkspaceJobs() {
+    return this.db.prepare("SELECT * FROM workspace_jobs WHERE state = 'pending' ORDER BY sortOrder ASC, id ASC").all().map(workspaceJobRow);
+  }
+  // 原子领取：只有仍是 pending 的行才会被改成 running，两条 lane/多进程不会重复领同一行。
+  claimWorkspaceJob(task, { startedAt = Date.now() } = {}) {
+    const now = Date.now();
+    const at = Number(startedAt) || now;
+    const progress = { phase: 'start', finished: 0, total: 0, error: 0, at };
+    const r = this.db.prepare(
+      "UPDATE workspace_jobs SET state = 'running', startedAt = ?, finishedAt = 0, error = '', currentChapter = '', progressJson = ?, updatedAt = ? WHERE task = ? AND state = 'pending'"
+    ).run(at, JSON.stringify(progress), now, String(task));
+    return (Number(r.changes) || 0) > 0;
+  }
   updateWorkspaceJob(task, patch = {}) {
     const sets = [];
     const values = [];
@@ -706,6 +719,23 @@ export class Store {
   releaseLock(bookKey, holder) {
     const row = this.db.prepare('SELECT holder FROM locks WHERE bookKey = ?').get(bookKey);
     if (row && row.holder === holder) this.db.prepare('DELETE FROM locks WHERE bookKey = ?').run(bookKey);
+  }
+  // 清理已退出 daemon 进程遗留的锁：只删 holder 里能解析出 PID 且该 PID 明确不存在（ESRCH）的行；
+  // 不确定（EPERM/未知错误）时保守保留，避免误删另一个正在运行的 daemon。
+  releaseLocksFromDeadProcesses(exceptPid = process.pid) {
+    const rows = this.db.prepare('SELECT bookKey, holder FROM locks').all();
+    let removed = 0;
+    for (const row of rows) {
+      const m = /^daemon:(\d+)/.exec(String(row.holder || ''));
+      if (!m) continue;
+      const pid = Number(m[1]);
+      if (!pid || pid === Number(exceptPid)) continue;
+      let alive = true;
+      try { process.kill(pid, 0); } catch (e) { alive = !(e && e.code === 'ESRCH'); }
+      if (alive) continue;
+      removed += Number(this.db.prepare('DELETE FROM locks WHERE bookKey = ? AND holder = ?').run(row.bookKey, row.holder).changes) || 0;
+    }
+    return removed;
   }
 
   close() { this.db.close(); }

@@ -94,13 +94,7 @@ export class TranslationPipeline {
     // 前文对照段数（0 = 不限，只受 prevSegLength 约束）；后文参考段数（0 = 关闭）
     const prevSegCount = Math.max(0, Math.floor(Number(opt.prevSegCount) || 0));
     const nextSegCount = Math.max(0, Math.floor(Number(opt.nextSegCount) || 0));
-    // 章级并行端点：同一任务内两章分别由主/并行端点处理（章内仍串行）；失效则退回单 lane
-    const secondaryRaw = String(opt.secondaryWorkerId || '').trim();
-    const secondaryWorkerId = (useSakura && secondaryRaw && secondaryRaw !== workerId
-      && schedulerWorkers.some((w) => w.id === secondaryRaw)) ? secondaryRaw : '';
-    if (secondaryRaw && !secondaryWorkerId && useSakura) {
-      this.log.log(`[llm] 并行端点 ${secondaryRaw} 不可用，章级并行关闭`);
-    }
+    // 单 job 单 lane：章节逐章串行；两个 job 的并行由 WorkspaceRunner 的两条 lane 负责。
     const report = (p) => {
       if (typeof progress !== 'function') return;
       try { progress(p); } catch { /* UI 回调异常不能打断翻译 */ }
@@ -195,8 +189,7 @@ export class TranslationPipeline {
       });
       if (rendered.warnings.length > 0) this.log.log(`[prompt] ${rendered.warnings.join('；')}`);
 
-      // 章级并行：每条 lane 绑定一个端点，共享章节游标；章内仍串行（sakura 的 prevPairs 每章重置）。
-      // beforeChapter 可能调外部爬虫（不保证可重入），用 promise 链串行化。
+      // beforeChapter 可能调外部爬虫（不保证可重入），用 promise 链串行化；单 job 内仍逐章串行。
       let prepChain = Promise.resolve();
       const withPrepLock = (fn) => {
         const run = prepChain.then(fn, fn);
@@ -407,22 +400,11 @@ export class TranslationPipeline {
         }
       };
 
-      // 章级并行：两条 lane 共享章节游标，各绑定一个端点；队列/任务层面仍是串行。
-      const laneWorkers = secondaryWorkerId ? [workerId, secondaryWorkerId] : [workerId];
-      let chapterCursor = 0;
-      const chapterLane = async (laneWorkerId) => {
-        for (;;) {
-          const chapterIndex = chapterCursor;
-          chapterCursor += 1;
-          if (chapterIndex >= targets.length) return;
-          if (shouldStop()) return;
-          await processChapter(chapterIndex, targets[chapterIndex], laneWorkerId);
-        }
-      };
-      const settled = await Promise.allSettled(laneWorkers.map((laneWorkerId) => chapterLane(laneWorkerId)));
-      const rejected = settled.find((r) => r.status === 'rejected');
-      // 401 等整轮错误：等所有 lane 收尾再抛，避免提前 releaseLock 后另一条还在写
-      if (rejected) throw rejected.reason;
+      // 单 job 单 lane：章节逐章串行；跨 job 的并行由 WorkspaceRunner 两条 lane 负责。
+      for (let chapterIndex = 0; chapterIndex < targets.length; chapterIndex += 1) {
+        if (shouldStop()) break;
+        await processChapter(chapterIndex, targets[chapterIndex], workerId);
+      }
 
       const stats = {
         level, translatorId, mode: useSakura ? 'sakura' : 'gpt', targets: targets.length, uploaded: uploads,
@@ -460,7 +442,7 @@ export class TranslationPipeline {
       this.store.setBookState(bookKey, state);
       throw err;
     } finally {
-      const usage = this.scheduler.takeUsage();
+      const usage = this.scheduler.takeUsage(workerId);
       if (usage.requests > 0) this.store.addUsage({ bookKey, runId, job: 'translate', ...usage });
       this.store.releaseLock(bookKey, holder);
     }

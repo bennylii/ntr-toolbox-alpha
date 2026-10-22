@@ -67,13 +67,27 @@ export class WorkspaceRunner {
     this.pipeline = pipeline;
     this.crawler = crawler;
     this.log = log;
-    this.running = false;
-    this.currentTask = '';
-    this.abortController = null;
-    this.loopPromise = null;
+    this.lanes = [0, 1].map((index) => ({
+      index,
+      key: index === 0 ? 'a' : 'b',
+      running: false,
+      stopping: false,
+      currentTask: '',
+      currentBookKey: '',
+      activeWorkerId: '',
+      startedAt: 0,
+      abortController: null,
+      loopPromise: null,
+    }));
+    this.crawlerChain = Promise.resolve();
     this.#migrateConfig();
     try { this.store.purgeWorkspaceOps(); } catch { /* 旧库/测试桩可能没有表 */ }
   }
+
+  get running() { return this.lanes.some((lane) => lane.running); }
+  get stopping() { return this.lanes.some((lane) => lane.stopping); }
+  get currentTask() { return (this.lanes.find((lane) => lane.currentTask) || {}).currentTask || ''; }
+  get currentTasks() { return this.lanes.map((lane) => lane.currentTask).filter(Boolean); }
 
   // 旧默认 500/1000 → 新默认 1500/3000/20 行；用户手动改过的值不覆盖
   #migrateConfig() {
@@ -104,7 +118,7 @@ export class WorkspaceRunner {
     if (patch.nextSegCount !== undefined) next.nextSegCount = clampInt(patch.nextSegCount, current.nextSegCount, 0, 20);
     // 工作区端点覆盖：空 = 跟随翻译设置；服务端在写入前校验 id 必须存在且未停用
     if (patch.workerId !== undefined) next.workerId = String(patch.workerId || '').trim().slice(0, 200);
-    // 章级并行端点：空 = 单端点串行；服务端校验必须存在、未停用且不同于主端点
+    // 端点 2：空 = 只跑端点 1；服务端校验必须存在、未停用且不同于端点 1
     if (patch.secondaryWorkerId !== undefined) next.secondaryWorkerId = String(patch.secondaryWorkerId || '').trim().slice(0, 200);
     this.store.setConfig('workspace', next);
     return next;
@@ -324,42 +338,127 @@ export class WorkspaceRunner {
     return this.importSnapshot(snapshot);
   }
 
-  // ---- 串行执行 ----
-  start() {
-    if (this.loopPromise) return { ok: false, error: '上一轮仍在停止中，请稍后再试' };
-    this.running = true;
-    this.abortController = new AbortController();
-    this.loopPromise = this.#runLoop()
-      .catch((err) => { this.log.error(`[workspace] 循环异常：${(err && err.message) || err}`); })
-      .finally(() => {
-        this.running = false;
-        this.currentTask = '';
-        this.abortController = null;
-        this.loopPromise = null;
-      });
-    return { ok: true };
+  // ---- 双 lane 执行：共享 FIFO，每个端点各跑一个 job（同书不并发）----
+  start(laneIndex = null) {
+    const indices = laneIndex == null ? [0, 1] : [Number(laneIndex)];
+    if (indices.some((i) => !Number.isInteger(i) || i < 0 || i >= this.lanes.length)) {
+      return { ok: false, error: `无效的端点：${laneIndex}` };
+    }
+    const config = this.getConfig();
+    const started = [];
+    const skipped = [];
+    for (const index of indices) {
+      const lane = this.lanes[index];
+      if (lane.running || lane.loopPromise) {
+        skipped.push({ lane: index, reason: lane.loopPromise ? '上一轮仍在停止中' : '已在运行' });
+        continue;
+      }
+      if (index === 1 && !config.secondaryWorkerId) {
+        skipped.push({ lane: index, reason: '端点 2 未配置端点' });
+        continue;
+      }
+      lane.running = true;
+      lane.stopping = false;
+      lane.abortController = new AbortController();
+      lane.loopPromise = this.#runLoop(lane)
+        .catch((err) => { this.log.error(`[workspace] 端点 ${index + 1} 循环异常：${(err && err.message) || err}`); })
+        .finally(() => {
+          lane.running = false;
+          lane.stopping = false;
+          lane.currentTask = '';
+          lane.currentBookKey = '';
+          lane.activeWorkerId = '';
+          lane.startedAt = 0;
+          lane.abortController = null;
+          lane.loopPromise = null;
+        });
+      started.push(index);
+    }
+    if (started.length === 0) {
+      return { ok: false, error: skipped.map((x) => `端点 ${x.lane + 1}：${x.reason}`).join('；') || '没有可启动的端点' };
+    }
+    return { ok: true, started, ...(skipped.length > 0 ? { skipped } : {}) };
   }
 
-  pause() {
-    if (!this.loopPromise) return { ok: false, error: '工作区未在运行' };
-    this.running = false;
-    if (this.abortController) this.abortController.abort();
-    return { ok: true };
+  pause(laneIndex = null) {
+    const indices = laneIndex == null ? [0, 1] : [Number(laneIndex)];
+    if (indices.some((i) => !Number.isInteger(i) || i < 0 || i >= this.lanes.length)) {
+      return { ok: false, error: `无效的端点：${laneIndex}` };
+    }
+    const paused = [];
+    const skipped = [];
+    for (const index of indices) {
+      const lane = this.lanes[index];
+      if (!lane.running && !lane.loopPromise) {
+        skipped.push({ lane: index, reason: '未在运行' });
+        continue;
+      }
+      lane.running = false;
+      lane.stopping = Boolean(lane.loopPromise);
+      if (lane.abortController) lane.abortController.abort();
+      paused.push(index);
+    }
+    if (paused.length === 0) {
+      return { ok: false, error: skipped.map((x) => `端点 ${x.lane + 1}：${x.reason}`).join('；') || '没有在运行的端点' };
+    }
+    return { ok: true, paused, ...(skipped.length > 0 ? { skipped } : {}) };
   }
 
-  async #runLoop() {
+  async #runLoop(lane) {
     for (;;) {
-      if (!this.running) break;
-      const job = this.store.nextWorkspaceJob();
+      if (!lane.running) break;
+      const config = this.getConfig();
+      // 端点 2 的配置被清空后，当前 job 跑完就停，避免下一个任务回落到端点 1。
+      if (lane.index === 1 && !config.secondaryWorkerId) break;
+      const job = this.#claimNext(lane);
       if (!job) break;
-      this.currentTask = job.task;
-      await this.#runJob(job);
-      this.currentTask = '';
+      lane.currentTask = job.task;
+      lane.currentBookKey = job.bookKey || '';
+      lane.activeWorkerId = lane.index === 0 ? config.workerId : config.secondaryWorkerId;
+      lane.startedAt = Number(job.startedAt) || Date.now();
+      await this.#runJob(job, lane);
+      lane.currentTask = '';
+      lane.currentBookKey = '';
+      lane.activeWorkerId = '';
+      lane.startedAt = 0;
     }
   }
 
-  async #runJob(job) {
-    if (!this.running) return;
+  #claimNext(lane) {
+    const excludeTasks = new Set();
+    const excludeBooks = new Set();
+    for (const other of this.lanes) {
+      if (other === lane) continue;
+      if (other.currentTask) excludeTasks.add(other.currentTask);
+      if (other.currentBookKey) excludeBooks.add(other.currentBookKey);
+    }
+    for (const row of this.store.listPendingWorkspaceJobs()) {
+      if (excludeTasks.has(row.task)) continue;
+      const parsed = safeParse(row.task);
+      const bookKey = parsed.bookKey || row.bookKey || '';
+      if (bookKey && excludeBooks.has(bookKey)) continue;
+      const startedAt = Date.now();
+      if (!this.store.claimWorkspaceJob(row.task, { startedAt })) continue;
+      return { ...row, state: 'running', bookKey, parsed, startedAt };
+    }
+    return null;
+  }
+
+  // 外部 crawler 不保证可重入：两条 lane 的 prepareBook/prepareChapter 串行进入，
+  // 翻译请求本身仍可并行。
+  #withCrawlerLock(fn) {
+    const run = this.crawlerChain.then(fn, fn);
+    this.crawlerChain = run.then(() => {}, () => {});
+    return run;
+  }
+
+  async #runJob(job, lane) {
+    if (!lane.running) {
+      const current = this.store.getWorkspaceJob(job.task) || job;
+      const progress = { ...(current.progress || {}), phase: 'aborted', message: '已暂停', at: Date.now() };
+      this.store.updateWorkspaceJob(job.task, { state: 'pending', startedAt: 0, currentChapter: '', error: '', progress });
+      return;
+    }
     const parsed = safeParse(job.task);
     if (!parsed.supported) {
       this.store.updateWorkspaceJob(job.task, { state: 'ignored', error: parsed.reason || '不可执行', finishedAt: Date.now() });
@@ -395,7 +494,7 @@ export class WorkspaceRunner {
       logs = [...logs, item].slice(-500);
       this.store.updateWorkspaceJob(job.task, { logs });
     };
-    const startedAt = Date.now();
+    const startedAt = Number(job.startedAt) || Date.now();
     this.store.updateWorkspaceJob(job.task, {
       state: 'running', startedAt, finishedAt: 0, error: '', currentChapter: '',
       progress: { phase: 'start', finished: 0, total: 0, error: 0, at: startedAt },
@@ -436,7 +535,7 @@ export class WorkspaceRunner {
     const beforeBook = parsed.useBrowserCrawler
       ? async (ctx) => {
         if (!crawler) { pushLog(nowLog('crawler', '浏览器爬虫未加载：元数据/目录交给站点服务端处理', 'warn')); return; }
-        await crawler.prepareBook({ ...ctx, parsed, log: (e) => pushLog({ ...e, scope: e.scope || 'crawler' }) });
+        await this.#withCrawlerLock(() => crawler.prepareBook({ ...ctx, parsed, log: (e) => pushLog({ ...e, scope: e.scope || 'crawler' }) }));
       }
       : undefined;
     const beforeChapter = parsed.useBrowserCrawler
@@ -445,13 +544,13 @@ export class WorkspaceRunner {
           pushLog(nowLog('crawler', `浏览器爬虫未加载：第 ${ctx.chapterIndex + 1}/${ctx.chaptersTotal} 章回退站点服务端同步`, 'warn'));
           return { sync: true };
         }
-        return crawler.prepareChapter({ ...ctx, parsed, log: (e) => pushLog({ ...e, scope: e.scope || 'crawler' }) });
+        return this.#withCrawlerLock(() => crawler.prepareChapter({ ...ctx, parsed, log: (e) => pushLog({ ...e, scope: e.scope || 'crawler' }) }));
       }
       : undefined;
 
     try {
       const result = await this.pipeline.runBook(parsed.bookKey, {
-        signal: this.abortController ? this.abortController.signal : undefined,
+        signal: lane.abortController ? lane.abortController.signal : undefined,
         options: {
           translatorId: 'gpt',
           level: parsed.level,
@@ -464,13 +563,11 @@ export class WorkspaceRunner {
           prevSegLength: config.prevSegLength,
           prevSegCount: config.prevSegCount,
           nextSegCount: config.nextSegCount,
-          // 章级并行端点（空 = 单 lane）；失效时管线自行退回单 lane
-          ...(config.secondaryWorkerId ? { secondaryWorkerId: config.secondaryWorkerId } : {}),
           concurrency: 1,
           // sync 档：没有爬虫钩子时也让站点服务端抓源（旧工作区的 syncSource 语义）
           syncSource: parsed.syncSource === true,
-          // 仅在工作区明确覆盖时传；空值让 TranslationPipeline 跟随翻译设置
-          ...(config.workerId ? { workerId: config.workerId } : {}),
+          // 本 job 固定端点；空值让 TranslationPipeline 跟随翻译设置（只可能是端点 1）
+          ...(lane.activeWorkerId ? { workerId: lane.activeWorkerId } : {}),
         },
         progress: onProgress,
         onLog: pushLog,
@@ -478,7 +575,7 @@ export class WorkspaceRunner {
         beforeChapter,
       });
       const stats = (result && result.stats) || {};
-      if (stats.aborted || !this.running) {
+      if (stats.aborted || !lane.running) {
         const current = this.store.getWorkspaceJob(job.task) || job;
         const progress = { ...(current.progress || {}), phase: 'aborted', message: '已暂停', at: Date.now() };
         this.store.updateWorkspaceJob(job.task, {
@@ -533,7 +630,7 @@ export class WorkspaceRunner {
       pushLog(nowLog('run', `完成：上传 ${stats.uploaded || 0} / 跳过 ${stats.skipped || 0} / 请求 ${stats.requests || 0}`));
     } catch (err) {
       const message = (err && err.message) || String(err);
-      if ((this.abortController && this.abortController.signal.aborted) || !this.running) {
+      if ((lane.abortController && lane.abortController.signal.aborted) || !lane.running) {
         const current = this.store.getWorkspaceJob(job.task) || job;
         const progress = { ...(current.progress || {}), phase: 'aborted', message: '已暂停', at: Date.now() };
         this.store.updateWorkspaceJob(job.task, {
@@ -593,6 +690,9 @@ export class WorkspaceRunner {
   }
 
   // ---- 队列操作 ----
+  #runningTasks() {
+    return new Set(this.lanes.map((lane) => lane.currentTask).filter(Boolean));
+  }
   // 重试/恢复时重置运行态：只清本次运行的相位与文案，保留 finished/total（进度条不倒退）
   #resetRunState(row) {
     const p = (row && row.progress && typeof row.progress === 'object') ? row.progress : {};
@@ -604,7 +704,7 @@ export class WorkspaceRunner {
   retry(task, { top = false } = {}) {
     const row = this.store.getWorkspaceJob(task);
     if (!row) throw new Error('任务不存在');
-    if (row.state === 'running' || row.task === this.currentTask) throw new Error('任务正在运行');
+    if (row.state === 'running' || this.#runningTasks().has(row.task)) throw new Error('任务正在运行');
     this.store.updateWorkspaceJob(task, this.#resetRunState(row));
     if (top) {
       const min = this.store.listWorkspaceJobs().reduce((m, j) => Math.min(m, Number(j.sortOrder) || 0), 0);
@@ -632,7 +732,7 @@ export class WorkspaceRunner {
   delete(task) {
     const row = this.store.getWorkspaceJob(task);
     if (!row) throw new Error('任务不存在');
-    if (row.state === 'running' || row.task === this.currentTask) throw new Error('任务正在运行，先暂停');
+    if (row.state === 'running' || this.#runningTasks().has(row.task)) throw new Error('任务正在运行，先暂停');
     const scope = (row.state === 'done' || row.state === 'failed' || (row.progress && row.progress.fromRecord)) ? 'all' : 'jobs';
     this.store.deleteWorkspaceJob(task);
     this.#queueOp('delete', task, { scope });
@@ -664,8 +764,9 @@ export class WorkspaceRunner {
     const rows = this.store.listWorkspaceJobs();
     if (rows.length === 0) return { changed: 0, tasks: [] };
     const byTask = new Map(rows.map((r) => [r.task, r]));
+    const runningTasks = this.#runningTasks();
     const locked = new Set(rows
-      .filter((r) => r.state === 'running' || r.task === this.currentTask)
+      .filter((r) => r.state === 'running' || runningTasks.has(r.task))
       .map((r) => r.task));
     const slots = rows.map((r, index) => ({ task: r.task, index })).filter((s) => locked.has(s.task));
     const order = [];
@@ -792,11 +893,32 @@ export class WorkspaceRunner {
       ...withMeta(rec, byTask.get(rec.task)),
       finished: isWorkspaceJobFinished(rec),
     }));
+    const cfg = this.getConfig();
+    const lanes = this.lanes.map((lane) => {
+      const row = lane.currentTask ? byTask.get(lane.currentTask) : null;
+      const p = row && row.progress ? row.progress : null;
+      return {
+        index: lane.index,
+        key: lane.key,
+        label: lane.index === 0 ? '端点 1' : '端点 2',
+        running: lane.running,
+        stopping: lane.stopping,
+        currentTask: lane.currentTask,
+        currentChapter: row ? row.currentChapter : '',
+        progress: p,
+        requests: p ? Number(p.requests) || 0 : 0,
+        workerId: lane.activeWorkerId || (lane.index === 0 ? cfg.workerId : cfg.secondaryWorkerId),
+        startedAt: lane.startedAt,
+        configured: lane.index === 0 || Boolean(cfg.secondaryWorkerId),
+      };
+    });
     return {
       running: this.running,
-      stopping: Boolean(this.loopPromise && !this.running),
+      stopping: this.stopping,
       currentTask: this.currentTask,
-      config: this.getConfig(),
+      currentTasks: this.currentTasks,
+      lanes,
+      config: cfg,
       pendingSyncAt: this.pendingSync(),
       ops: this.opsStatus(),
       crawler: this.crawler && typeof this.crawler.status === 'function'
@@ -822,10 +944,22 @@ export class WorkspaceRunner {
   }
 
   recover() {
+    let locks = 0;
+    try { locks = this.store.releaseLocksFromDeadProcesses(); } catch { /* 旧库/测试桩可能没有锁清理 */ }
     // 崩溃/重启遗留的 running → pending；同时清掉上次运行的相位/文案（need-auth 等不再残留）
-    const rows = this.store.listWorkspaceJobs().filter((r) => r.state === 'running');
+    const all = this.store.listWorkspaceJobs();
+    const rows = all.filter((r) => r.state === 'running');
     for (const row of rows) this.store.updateWorkspaceJob(row.task, this.#resetRunState(row));
+    // pending 行上残留的 need-auth 文案也清掉（下一轮会重新判断鉴权）；failed 行保留，重试逻辑负责
+    const pendingAuth = all.filter((r) => r.state === 'pending' && r.progress && r.progress.phase === 'need-auth');
+    for (const row of pendingAuth) {
+      this.store.updateWorkspaceJob(row.task, {
+        progress: { ...row.progress, phase: 'pending', message: '', at: Date.now() },
+      });
+    }
     if (rows.length > 0) this.log.log(`[workspace] 恢复 ${rows.length} 个中断的 running 任务为 pending`);
+    if (pendingAuth.length > 0) this.log.log(`[workspace] 清理 ${pendingAuth.length} 个 pending 任务上的陈旧 need-auth 文案`);
+    if (locks > 0) this.log.log(`[workspace] 清理 ${locks} 个已退出进程遗留的书锁`);
     return rows.length;
   }
 }

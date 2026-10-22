@@ -81,6 +81,7 @@ export class LlmScheduler {
     this._peak = 0;
     this._rpmNext = 0;
     this._usage = { requests: 0, promptTokens: 0, completionTokens: 0 };
+    this._usageByWorker = new Map();
     this._stats = { requests: 0, transportRetries: 0, promptTooLong: 0, byWorker: {}, lastError: '' };
     if (Array.isArray(options.workers)) this.setWorkers(options.workers);
   }
@@ -302,19 +303,30 @@ export class LlmScheduler {
   }
 
   _account(messages, result, usage) {
-    this._usage.requests += 1;
+    const workerId = String((result && result.workerId) || '');
+    const bucket = this._usageByWorker.get(workerId) || { requests: 0, promptTokens: 0, completionTokens: 0 };
+    let promptTokens;
+    let completionTokens;
     if (usage) {
-      this._usage.promptTokens += usage.promptTokens;
-      this._usage.completionTokens += usage.completionTokens;
-      return;
-    }
-    this._usage.promptTokens += estimateTokens(messages).tokens;
-    if (result && result.ok) {
-      this._usage.completionTokens += estimateTokens([{ content: result.content || '' }]).tokens;
-      if (Array.isArray(result.toolCalls) && result.toolCalls.length > 0) {
-        this._usage.completionTokens += estimateTokens(result.toolCalls.map((tc) => ({ content: `${tc.name}${tc.arguments}` }))).tokens;
+      promptTokens = Number(usage.promptTokens) || 0;
+      completionTokens = Number(usage.completionTokens) || 0;
+    } else {
+      promptTokens = estimateTokens(messages).tokens;
+      completionTokens = 0;
+      if (result && result.ok) {
+        completionTokens += estimateTokens([{ content: result.content || '' }]).tokens;
+        if (Array.isArray(result.toolCalls) && result.toolCalls.length > 0) {
+          completionTokens += estimateTokens(result.toolCalls.map((tc) => ({ content: `${tc.name}${tc.arguments}` }))).tokens;
+        }
       }
     }
+    this._usage.requests += 1;
+    this._usage.promptTokens += promptTokens;
+    this._usage.completionTokens += completionTokens;
+    bucket.requests += 1;
+    bucket.promptTokens += promptTokens;
+    bucket.completionTokens += completionTokens;
+    this._usageByWorker.set(workerId, bucket);
   }
 
   // call(messages, { signal, tools, toolChoice, workerId }) → { ok, content, reasoning, toolCalls, finishReason, workerId, … }
@@ -385,10 +397,20 @@ export class LlmScheduler {
     }
   }
 
-  // 取出并清零待落库用量（管线在每轮 run 结束时调用）
-  takeUsage() {
-    const u = this._usage;
-    this._usage = { requests: 0, promptTokens: 0, completionTokens: 0 };
+  // 取出并清零待落库用量（管线在每轮 run 结束时调用）。
+  // 传 workerId 时只取该端点的桶（两个工作区 lane 并发时各记各的账）；不传 = 旧的全局清零。
+  takeUsage(workerId = '') {
+    if (!workerId) {
+      const u = this._usage;
+      this._usage = { requests: 0, promptTokens: 0, completionTokens: 0 };
+      this._usageByWorker.clear();
+      return u;
+    }
+    const u = this._usageByWorker.get(workerId) || { requests: 0, promptTokens: 0, completionTokens: 0 };
+    this._usageByWorker.delete(workerId);
+    this._usage.requests = Math.max(0, this._usage.requests - u.requests);
+    this._usage.promptTokens = Math.max(0, this._usage.promptTokens - u.promptTokens);
+    this._usage.completionTokens = Math.max(0, this._usage.completionTokens - u.completionTokens);
     return u;
   }
 

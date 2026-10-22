@@ -543,7 +543,7 @@ await t('前文最多 2 段、后文取下 1 段原文；段缓存键随上下�
   assert.equal(h.calls.length, 3, '关掉后文 → 只有原本带后文的三段 miss');
   h.close();
 });
-await t('章级并行：主/并行端点各领一章，章内仍串行，前后文不串章', async () => {
+await t('单 job 单 lane：三章依次执行、峰值 1、固定端点 1；secondaryWorkerId 不再开第二条 lane', async () => {
   const h = await makeTr('web:par/1', null, {
     chapters: [{ chapterId: 'c1' }, { chapterId: 'c2' }, { chapterId: 'c3' }],
     byChapter: { c1: ['c1-a', 'c1-b'], c2: ['c2-a', 'c2-b'], c3: ['c3-a', 'c3-b'] },
@@ -555,9 +555,9 @@ await t('章级并行：主/并行端点各领一章，章内仍串行，前后�
   const opts = { translatorId: 'gpt', level: 'all', segmentMode: 'sakura', segLength: 1, prevSegLength: 100, prevSegCount: 2, nextSegCount: 0, concurrency: 1, workerId: 'A', secondaryWorkerId: 'B' };
   await h.run(opts);
   assert.equal(h.calls.length, 6, '三章 × 两段');
-  assert.equal(h.peak(), 2, '两条 lane 同时在途');
+  assert.equal(h.peak(), 1, '单 job 内请求串行');
   const workers = new Set(h.calls.map((c) => c.workerId));
-  assert.deepEqual([...workers].sort(), ['A', 'B'], '两条 lane 各用各的端点');
+  assert.deepEqual([...workers], ['A'], '所有请求固定端点 1（跨 job 并行由 WorkspaceRunner 负责）');
   assert.equal(h.uploads.length, 3);
   assert.deepEqual(h.uploads.map((u) => u.chapterId).sort(), ['c1', 'c2', 'c3']);
   // 每章首段的请求不含前文对照；章内第二段带本章第一段

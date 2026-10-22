@@ -1,6 +1,6 @@
-# spec-14 串行 GPT 工作区（daemon 移植版）
+# spec-14 GPT 工作区（daemon 移植版：两端点两任务）
 
-上游 auto-novel `fd90b2d4` 起删除了旧 GPT 工作区（`/workspace/gpt` 重定向到 `/workspace/gpt-pipeline`）。本规格定义在 daemon 控制台里**移植旧串行工作区**：沿用旧工作区的任务串/档位/区间语义与 Sakura 式分段/前文上下文，走 GPT 通道（`translatorId='gpt'`），并提供站点队列/进度/完成记录的**双向同步**（快照上行 + 队列操作/完成状态下行）。
+上游 auto-novel `fd90b2d4` 起删除了旧 GPT 工作区（`/workspace/gpt` 重定向到 `/workspace/gpt-pipeline`）。本规格定义在 daemon 控制台里**移植旧工作区**：沿用旧工作区的任务串/档位/区间语义与 Sakura 式分段/前文上下文，走 GPT 通道（`translatorId='gpt'`），并提供站点队列/进度/完成记录的**双向同步**（快照上行 + 队列操作/完成状态下行）。执行层是**共享 FIFO + 两条端点 lane**：最多两个 job 同时运行，每个端点一个，单 job 内仍严格串行。
 
 实现文件：`daemon/workspace-task.mjs`（纯函数）、`daemon/workspace-runner.mjs`（持久队列 + 写回操作）、`daemon/store.mjs`（`workspace_jobs` / `workspace_ops`）、`daemon/translate-pipeline.mjs`（`segmentMode:'sakura'` + 爬虫钩子）、`daemon/translate.mjs`（分段/上下文纯函数）、`daemon/server.mjs`（`/workspace/*`）、`daemon/ui.mjs`（「GPT 工作区」页）、`ntr-toolbox-alpha.user.js`（快照/操作/Addon 桥）。爬虫与账号续期分别见 spec-16 / spec-18。
 
@@ -67,18 +67,21 @@
 
 ### 3.3 执行纪律
 
-- `segmentMode:'sakura'` 下强制 `concurrency=1`：同一章的分段严格串行（`prevPairs` 顺序确定）。任务与任务之间仍串行（队列一次一个 job）；配置了并行端点时章与章按 lane 并行（§3.4），章内不受影响。
+- `segmentMode:'sakura'` 下强制 `concurrency=1`：同一章的分段严格串行（`prevPairs` 顺序确定）。单 job 内章节也逐章串行；**任务与任务之间**的并行由 `WorkspaceRunner` 的两条端点 lane 负责（§3.4），不在管线内部拆章。
 - 上下文开启时（默认 2 段前文 + 1 段后文）每个段请求都会带上下文；`maxPromptChars`（默认 12000）仍生效，长章可调大上限或减小 `prevSegLength`。
 - 段失败时不把失败段推入 `prevPairs`；整章中断后已成功段仍在段缓存，重跑时从缓存重放。
 
-### 3.4 章级并行端点
+### 3.4 双端点：两个任务并行、各自启停
 
-- 配置 `config.workspace.secondaryWorkerId`（默认空 = 单端点串行）。非空时必须是**启用池里的另一个端点**，且不能等于当前生效的工作区主端点（服务端 400）。
-- `translate-pipeline` 把章节循环抽成 `processChapter(chapterIndex, target, laneWorkerId)`，按 `laneWorkers = [主端点, 并行端点]` 起两条 lane，共享一个章节游标：谁空下来谁取下一章。**章内仍严格串行**（`concurrency=1`）；`prevPairs` 每章重置，所以跨章并行安全。
-- 每条 lane 的每个请求都显式带自己的 `workerId`；`beforeChapter`（爬虫/同步钩子）用 promise 链串行化——外部 crawler 不保证可重入，只有翻译本身并行。
-- 错误处理：任一条 lane 抛错（如 401 need-auth）时，另一条 lane 也跑完自己的当前章再退出（`Promise.allSettled`），**全部收尾后才向外抛**——避免书锁提前释放、别的任务插进同一本书。
-- 调度器全局并发门默认 `maxInFlight=1`，并行端点不会真正同时请求；`POST /workspace/config` 保存并行端点时若并发上限为 1 会**自动提到 2**（响应 `llmAdjusted:{from:1,to:2}`，控制台 toast 提示）。`0`（自动）或 ≥2 不动。
-- 并行端点失效（被删/停用/等于主端点）时管线记一条日志并退回单 lane，不阻断任务。
+- 配置 `config.workspace.secondaryWorkerId`（默认空 = 只有端点 1）。非空时必须是**启用池里的另一个端点**，且不能等于当前生效的工作区端点 1（服务端 400；改端点 1 时也按保存后配置做合并校验）。端点 2 的语义是**第二条 job lane 的端点**，不是同一任务内两章并行。
+- 共享一条 FIFO 队列，最多同时运行 **2 个 job**，每条 lane 各取一个；单 job 内章节、分段严格串行（`concurrency=1`）。整本书固定用一个端点。
+- **同一 `bookKey` 不会同时跑**：`#claimNext(lane)` 排除另一条 lane 正在跑的任务与书；同书的下一条任务保持 `pending`，等当前书结束后再由任一 lane 领取。
+- **原子领取**：`store.claimWorkspaceJob(task)` 用 `UPDATE ... WHERE state='pending'` 条件更新；两条 lane（以及多进程）不会重复领同一行。
+- **各自启停**：`start(lane)/pause(lane)`（`lane` 0/1；不传 = 全部）。每条 lane 独立 `AbortController`；暂停只 abort 当前 lane，当前 job 回 `pending`、已完成章/段缓存保留，另一条 lane 继续。上传前管线检查 `shouldStop()`，未到上传点的不完整章不会上传（已在途的单次上传无法撤回）。
+- **爬虫钩子串行化**：`beforeBook/beforeChapter` 经 runner 级 promise 链串行进入（外部 crawler 不保证可重入）；LLM 请求本身仍可并行。
+- 调度器全局并发门默认 `maxInFlight=1`，两个 job 会被串起来；`POST /workspace/config` 保存端点 2 时若上限为 1 会**自动提到 2**（响应 `llmAdjusted:{from:1,to:2}`，控制台 toast 提示）。`0`（自动）或 ≥2 不动。
+- 端点 2 未配置时：`start(1)` 返回失败；`start()` 只启动端点 1。端点 2 在运行中被清空 → 当前 job 跑完后该 lane 退出，不会把下一个任务回落到端点 1。
+- 旧 alpha.4 的「同一任务两章并行」已移除；`translate-pipeline` 不再读取 `secondaryWorkerId`，也不会有第二条章节 lane。
 
 ### 3.5 术语表与段缓存键
 
@@ -103,12 +106,12 @@
 
 - **自动导入**：收到快照后，未完成的 web/文库任务插入 `pending`；local 只出现在站点镜像里（UI 标「不可执行」）；已完成任务不导入。开关 `config.workspace.autoImport`（默认开）。
 - **完成记录**：快照 `records`（站点 `uncompletedJobs`）先于 `jobs` 处理。无行的记录：已完成 → `done`，未完成 → `failed`（`progress.fromRecord=true`，可重试）；同一 task 同时出现在 jobs 与 records 时**以队列为准**（记录只是历史，未完成队列恢复为 pending）。
-- **不自动开跑**：导入只入队。点「开始」前 UI 必须勾选「已停止站点 GPT-pipeline worker」。
+- **不自动开跑**：导入只入队。开始由两条 lane 各自手动触发（`start(0)` / `start(1)`）；不再需要勾选「已停止站点 GPT-pipeline worker」（站点 worker 默认不运行）。
 - **墓碑**：站点快照里消失的非终态任务标 `ignored`，避免下一次同步把它当新任务复活；只有站点 `createAt` 变化（删除后重建）才复活为 `pending`。快照 `truncated=true` 时跳过墓碑整轮（避免把第 501 条之后的任务误判为删除）。**保护区**：`seen jobs ∪ seen records ∪ 有 pending/inflight 写回操作的 task` 不墓碑——刚完成/刚操作的本地行不会被站点快照误杀。
 - **站点已完成**：镜像里 `finishAt`/`progress` 判定完成的任务，若 daemon 行是 `pending/failed/ignored` → 标 `done`（不重复上传）；`running` 行不动。
 - **站点重新入队**：已有行是 `done/failed/ignored` 且快照 `job.createAt > row.siteCreateAt` → 重置 `pending`（清 error/finishedAt，日志体现）。站点点「重试」也会同步回 daemon。
 - **站点排序**：快照未截断时按 `snapshot.jobs` 顺序更新行 `sortOrder`；本地未写回的行排后面。
-- **串行**：`start()` 起单循环，取 `pending` 最小 `sortOrder,id`，跑完才取下一个。暂停 = abort 当前 run，当前 job 回 `pending`，已完成章/段由 progress/segcache 续跑。重启时 `running → pending`，运行器默认停止。
+- **执行**：`start(lane)` 起一条或两条 lane 循环，各取 `pending` 最小 `sortOrder,id`（排除同书与另一条 lane 已领）；同一 job 内章节/分段串行。暂停 = abort 当前 lane，当前 job 回 `pending`，已完成章/段由 progress/segcache 续跑；另一条 lane 不受影响。重启时 `running → pending`，运行器默认停止。
 - **失败**：`runBook` 有失败章 → job `failed`（可重试）；`uploaded>0` 的失败不会丢，重试只补未完成章。`stats.aborted` → `pending`。
 - **操作**：
   - `retry`（failed/ignored → pending，可选 `top` 置顶）、`retry-all`（本地 **failed 与 ignored** 一起重置为 pending，可选 `top` 全部置顶 + 一条 `retry-all` 写回）、`delete`（运行中拒绝）、`clear-done`、
@@ -118,9 +121,9 @@
   每个操作本地改完即入队一条 `workspace_ops`（§5.2）。
 - **链接**：`state()` 为 web/wenku 任务生成 `url`（web `/novel/{provider}/{id}`、wenku `/wenku/{id}`），local 无链接；UI 任务/项目名渲染为新标签链接。
   origin 由纯函数 `pickSiteOrigin(configOrigin, snapshotOrigin)` 决定：**先取 `config.origin`**（`/auth` 推来的真实站点），其次快照 origin；两者都必须是 http/https 且**主机不是 loopback/私网/`.local`/`.internal`**（`isLocalOrPrivateHost`），否则回退 `https://n.novelia.cc`。这样 live 库里残留的 mock 快照（`http://127.0.0.1:8790`）不会把用户看到的链接指到本地 mock。
-- **执行选项**：`translatorId:'gpt'`、`segmentMode:'sakura'`、`segLength/segMaxLines/prevSegLength/prevSegCount/nextSegCount` 来自配置、`level/startIndex/endIndex/volumeId` 来自任务串、`concurrency:1`；**端点**优先用 `config.workspace.workerId`（工作区覆盖），空值跟随 `config.llm.workerId`（spec-15 §4）；并行端点 `secondaryWorkerId` 见 §3.4。
-- **重试/恢复清残留**：`retry`/`retry-all`/`recover`（启动时把 `running` 收成 `pending`）统一重置 `progress.phase='pending'`、清空 `progress.message`/`currentChapter`/`error`，但保留 `progress.finished/total` 与 `chapterIndex/segmentIndex`（进度条不倒退）。否则 `need-auth: 401 …` 会一直留在进度格，看着像重试没生效。历史日志（`logJson`）保留当时的 401 记录。
-- **书登记**：job 首次运行时按任务串自动 `upsertBook`（web provider/novel，文库 novel）；同书仍由 `TranslationPipeline` 的 `acquireLock` 与 `/run` 互斥。
+- **执行选项**：`translatorId:'gpt'`、`segmentMode:'sakura'`、`segLength/segMaxLines/prevSegLength/prevSegCount/nextSegCount` 来自配置、`level/startIndex/endIndex/volumeId` 来自任务串、`concurrency:1`；**端点按 lane 固定**：lane 1 用 `config.workspace.workerId`（空值跟随 `config.llm.workerId`，spec-15 §4），lane 2 用 `config.workspace.secondaryWorkerId`；**不向管线传 `secondaryWorkerId`**。
+- **重试/恢复清残留**：`retry`/`retry-all`/`recover`（启动时把 `running` 收成 `pending`）统一重置 `progress.phase='pending'`、清空 `progress.message`/`currentChapter`/`error`，但保留 `progress.finished/total` 与 `chapterIndex/segmentIndex`（进度条不倒退）。`recover` 另外清掉 **pending 行**上残留的 `need-auth` 文案（保留 finished/total；failed 行不动），并清理 holder 为 `daemon:<pid>` 且该 PID 已明确退出（`ESRCH`）的**死进程书锁**；PID 仍存活或无法判断时保守保留。历史日志（`logJson`）保留当时的 401 记录。
+- **书登记**：job 首次运行时按任务串自动 `upsertBook`（web provider/novel，文库 novel）；两 job 并行时先靠领取阶段的同书排除，实际翻译仍由 `TranslationPipeline` 的 `acquireLock` 与 `/run` 互斥。
 - **日志**：`translate-pipeline` 通过 `onLog` 上报结构化事件 `{at, level, scope, msg, chapter, chapterIndex, chapterTotal, segments}`，scope = `run|plan|chapter|segment|cache|retry|crawler|upload`；runner 与 store 都截到最近 500 条，旧字符串日志兼容。不落正文。
 
 ## 5. 同步协议（双向）
@@ -162,32 +165,36 @@ daemon 侧：`POST /workspace/snapshot` 归一化（jobs/records 各 ≤500 条 
 
 | 方法/路径 | 语义 |
 |---|---|
-| `GET /workspace` | 运行器状态/当前任务/队列/站点镜像/站点记录/配置/统计/上次导入/`ops`/`crawler` |
+| `GET /workspace` | 运行器状态/`lanes[]`/当前任务/队列/站点快照/站点记录/配置/统计/上次导入/`ops`/`crawler`/`auth`/`llm.maxInFlight` |
 | `POST /workspace/snapshot` | 浏览器推送站点快照（jobs + records 镜像 + 自动入队） |
 | `POST /workspace/request` | 置「请油猴强推一次」标志 |
-| `POST /workspace/config` | `autoImport`、`segLength`（100–50000）、`segMaxLines`（1–200）、`prevSegLength`（0–100000）、`prevSegCount`（0–20）、`nextSegCount`（0–20）、`workerId`（空 = 跟随翻译设置；非空必须是启用端点，否则 400）、`secondaryWorkerId`（空 = 单端点；非空必须是启用池里且不同于主端点，否则 400；`maxInFlight=1` 时自动提到 2 并返回 `llmAdjusted`） |
-| `POST /workspace/control` | `start/pause/retry/retry-all/delete/clear-done/clear-queue/clear-records/reorder/move-top/move-bottom/move-up/move-down/reimport` |
+| `POST /workspace/config` | `autoImport`、`segLength`（100–50000）、`segMaxLines`（1–200）、`prevSegLength`（0–100000）、`prevSegCount`（0–20）、`nextSegCount`（0–20）、`workerId`（空 = 跟随翻译设置；非空必须是启用端点，否则 400）、`secondaryWorkerId`（空 = 只有端点 1；非空必须是启用池里的**另一个**端点，否则 400；改 `workerId` 时也按保存后配置校验两者不同；`maxInFlight=1` 时自动提到 2 并返回 `llmAdjusted`） |
+| `POST /workspace/control` | `start/pause/retry/retry-all/delete/clear-done/clear-queue/clear-records/reorder/move-top/move-bottom/move-up/move-down/reimport`；`start/pause` 可带 `lane: 0|1`（不传 = 全部；非法 400）。`start lane=1` 前校验端点 2 已配置且不同于端点 1，否则 409 |
 | `POST /workspace/ops/claim` | 领取待写回操作（60s 租约） |
 | `POST /workspace/ops/ack` | 回报应用结果（applied/failed） |
 | `POST /workspace/ops/retry` | 把 failed 重置为 pending |
 | `POST /workspace/test-worker` | 对池内指定端点发一句 `ping`（`{id}`）；返回 `{ok,error,content,latencyMs,model,protocol,workerId}`；停用/不在池的也能测；未知 id → 404 `翻译器不存在`（spec-15 §5） |
 | `GET /ping` | 增 `pendingWorkspace`、`pendingWorkspaceOps`（只返回布尔/计数） |
 
-`/workspace` 响应增 `pool`：只读端点清单（`{id, model, endpoint, keyTail, off, protocol, profileLabel, stats}`）与 `selection: {translate, agent, workspace, workspaceOverride}`（spec-15 §5），另增 `auth`（`authSession.status()` 摘要，供工作区页显示账号续期状态）。
+`/workspace` 响应增 `pool`：只读端点清单（`{id, model, endpoint, keyTail, off, protocol, profileLabel, stats}`）与 `selection: {translate, agent, workspace, workspaceOverride}`（spec-15 §5），另增 `auth`（`authSession.status()` 摘要，供工作区页显示账号续期状态）、`lanes[]`（每条 `{index,key,label,running,stopping,currentTask,currentChapter,progress,requests,workerId,startedAt,configured}`）与 `llm.maxInFlight`（UI 提示全局并发门）。
 
 > 端点**编辑**已统一到设置页（spec-15 §6.1）：工作区页不再渲染只读端点卡片，只保留「工作区端点」下拉与一个「端点池（设置）→」跳转按钮；`/workspace` 的 `pool` 字段保留给下拉与测试接口使用。
 
-`/status` 增 `workspace: {running, currentTask, stats}`。
+`/status` 增 `workspace: {running, stopping, currentTask, currentTasks, lanes[], stats}`。
 
 ## 6. 控制台页面
 
 侧栏「GPT 工作区」：
 
-- **运行控制**：开始（需勾选停止站点 worker）/暂停/重试未完成/清空已完成/手动同步工作区/按最近快照重新导入；顶部另有**工作区端点**下拉（`#ws-worker`，「跟随翻译设置」或指定启用端点，改动即存 `config.workspace.workerId`，只影响工作区队列）、**并行端点**下拉（`#ws-worker2`，「不启用（单端点串行）」或池内另一个启用端点，改动即存 `config.workspace.secondaryWorkerId`，只影响工作区队列；保存时若全局并发上限为 1 会提示已自动调到 2）与「**端点池（设置）→**」跳转按钮（切到设置页端点池）；运行中任务卡显示「并行：X（章级）」；**账号续期状态**行（`#ws-auth-link`）：显示「未配置/已配置（用户名·token 到期）」，点击跳到设置页「站点与凭据 → 账号自动续期」；当前任务卡（书名、当前章、章/段进度、请求数、最近 120 条结构化日志、自动滚底）；站点写回计数（待同步/进行中/失败 + 「重试失败写回」）；浏览器爬虫/Addon 通道状态（spec-16）。
+- **两张端点卡**：
+  - 端点 1（`#ws-lane-a`）：`#ws-worker` 下拉（「跟随翻译设置」或指定启用端点，存 `config.workspace.workerId`，只影响工作区队列）、`#ws-start-a` / `#ws-pause-a`、`#ws-lane-a-state`、当前任务卡 `#ws-current-a`。
+  - 端点 2（`#ws-lane-b`）：`#ws-worker2` 下拉（空 = 未配置/只跑端点 1；非空存 `config.workspace.secondaryWorkerId`）、`#ws-start-b` / `#ws-pause-b`、`#ws-lane-b-state`、当前任务卡 `#ws-current-b`。未配置时开始按钮禁用；保存时若全局并发上限为 1 会提示已自动调到 2。
+  - 每张当前任务卡显示书名/任务串、进度条、当前章、请求数与最近 **60** 条结构化日志（自动滚底）；两张卡各自更新，不复用 DOM id（`#ws-current-logs-a|b`）。`llm.maxInFlight===1` 且端点 2 已配置时提示「全局并发上限 1，两端点会被串行」。
+- **共享操作行**：重试未完成/清空已完成/手动同步工作区/按最近快照重新导入/「**端点池（设置）→**」跳转/账号续期状态链接（`#ws-auth-link`，点击跳到设置页「站点与凭据 → 账号自动续期」）；下方显示全局运行状态（运行中 N 个任务 + 两条 lane 的任务串）、站点写回计数（待同步/进行中/失败 + 「重试失败写回」）与浏览器爬虫/Addon 通道状态（spec-16）。
 - **分段设置**：`segLength`（默认 1500）、`segMaxLines`（默认 20）、`prevSegLength`（默认 3000）、`prevSegCount`（默认 2，0–20，0 = 不限段数）、`nextSegCount`（默认 1，0–20，0 = 关闭后文）、`autoImport`，说明 20 行打包/最后一段截断/普通翻译仍是 1500×30。
 - **任务日志**：`#ws-job-log` 面板；队列行「日志」把该任务完整 500 条日志显示在这里，轮询保持选择；「关闭」回空态。
 - **daemon 队列**（`#ws-queue`）：
-  - **工具栏**（`.ws-queue-toolbar`）：筛选下拉（`#ws-queue-filter`：待处理+失败（默认）/全部/待处理/失败/已完成/不可执行）、页码信息（`#ws-queue-page`）、上一页/下一页、`清空队列`、`清空完成记录`；
+  - **工具栏**（`.ws-queue-toolbar`）：筛选下拉（`#ws-queue-filter`：待处理+运行+失败（默认）/全部/待处理+运行/失败/已完成/不可执行）、页码信息（`#ws-queue-page`）、上一页/下一页、`清空队列`、`清空完成记录`；
   - **分页**：默认每页 **100** 行（`WS_QUEUE_PAGE_SIZE`），页码存模块变量，轮询不丢；表体容器固定高度 460px、可横向滚动，操作列 `position: sticky; right: 0`；
   - **签名跳过**：轮询先算队列签名（任务、state、sortOrder、progress、error + 当前页与筛选），**内容没变就不重建表格**——live 队列有近 500 行时不再每 1.5s 重建约 3500 个按钮，点击不会被重绘吞掉；
   - **排序**：每行左侧拖拽手柄（`≡`，`draggable=true`）支持 HTML5 拖拽排序（`dragstart` 记 task、`dragover` 高亮目标行、`drop` 按指针 Y 判断插入前/后）；另有 **↑/↓/置顶/置底** 按钮（`title` 说明），运行中的行禁用拖拽与移动；跨页移动用置顶/置底；
@@ -217,7 +224,7 @@ daemon 侧：`POST /workspace/snapshot` 归一化（jobs/records 各 ≤500 条 
 ### 7.2 明确不做（并说明原因）
 
 - **local / personal / personal2 任务**：浏览器 IndexedDB 不在 daemon 可读范围，只镜像不执行（重试与写回也跳过）。
-- **任务级并发**：daemon 的工作区仍是**单串行队列**（一次一个 job）。任务内部可选「章级并行端点」（两条 lane 各跑一章、章内一段一段串行，§3.4）；不配置时就是单端点串行。站点新 pipeline 的整池并发模型仍不移植。
+- **任务级并发**：不做站点新 pipeline 的整池并发；daemon 是**共享 FIFO + 最多两个 job lane**（每个端点一个，同书不并发），单 job 内严格串行。旧 alpha.4 的「同一任务内两章并行」已移除，避免与双 job 叠加成 2×2。
 - **旧 Sakura 退化路径、逐行翻译、模型白名单**：当前明确走 GPT 通道（`translatorId='gpt'`），不实现 Sakura 翻译器/模型探测/元数据翻译（spec-14 §3）。
 
 ### 7.3 已知 P1 差距（本轮不实现，只登记）
@@ -228,24 +235,24 @@ daemon 侧：`POST /workspace/snapshot` 归一化（jobs/records 各 ≤500 条 
 
 ## 8. 边界与风险
 
-- **双向写回以最后写入为准**：站点与 daemon 不要同时跑同一队列；操作/完成状态会写回站点，但无法探测站点 worker 是否在跑，只能靠启动前确认框。双方同时上传同一章仍可能重复提交。建议先停站点 GPT-pipeline worker。
+- **双向写回以最后写入为准**：站点与 daemon 不要同时跑同一队列；操作/完成状态会写回站点，但无法探测站点 worker 是否在跑。站点 worker 默认不运行；若同时运行，双方仍没有 claim/lease，可能重复上传同一章。
 - **local 不可执行**：浏览器 IndexedDB 不在 daemon 可读范围；只镜像，重试/写回也跳过 local/personal/personal2。
 - **`sync` 档**：有可用爬虫时强制同步源文；爬虫未加载时仍回退站点服务端 `chapter-task?sync=true`。
 - **旧 job 无 `finishAt`**：完成判定兼容内存进度（`finished >= total`）。
 - **站点快照必须完整**：只用 `jobs[] + records[]`；若页面只推送部分队列，daemon 会把缺失项当删除墓碑（快照显式 `truncated` 时跳过整轮墓碑）。
 - **上下文是新增扩展**：旧 Sakura 只提交译文；这里按确认的语义提交「原文 + 译文」成对，并额外提供后文参考；范围仍限本章（默认前文 2 段、后文 1 段）。
-- **并行只到章级**：任务与任务之间永远串行（队列 FIFO + 每本书的 `acquireLock`）；并行端点只在同一任务内让两章同时翻译，章内仍一段一段。两章同时上传互不依赖顺序。
-- **并行端点需要并发上限 ≥2**：调度器全局门默认 1，只加端点不会真的同时发请求；保存时自动把 1 提到 2（用户事后手动改回 1 也能跑，只是退化成交替单请求）。
+- **两条 lane 的边界**：两个 job 同时运行（各固定一个端点），同一 `bookKey` 由领取阶段排除；暂停只 abort 当前 lane，job 回 `pending`，已完成章/段保留。已在途的单次 LLM 请求可能仍会完成（管线忽略结果），已在途的单次站点上传无法撤回；上传前的 `shouldStop()` 保证不会开始新的不完整章上传。
+- **端点 2 需要并发上限 ≥2**：调度器全局门默认 1，两个 job 会退化成交替单请求；保存端点 2 时自动把 1 提到 2（用户事后手动改回 1 也能跑，只是变慢）。
 - **缓存键变更是一次性成本**：20 行/1500 字、后文进入 `|post:`、术语表进入 `|gl:` 都会让已缓存段首轮 miss 重译一次；不会重复上传已完成章节。
 - **队列里可能有几百行**：UI 已改成分页 + 签名跳过重建；拖拽排序只对**当前完整顺序**（跨页）生效——拖拽提交的是不受分页影响的完整 task 列表。运行中的任务不参与重排。
 - **端点管理只有一处**：工作区页不再有只读端点卡片，端点的编辑/启停/测试/统计统一在设置页（spec-15 §6.1）；工作区页只保留端点**选择**。
 
 ## 9. 测试
 
-- `daemon/workspace-test.mjs`（32/0）：任务串解析、web 区间/档位、文库忽略区间、完成判定、快照 jobs/records 归一化/上限、导入/记录/墓碑/复活/重排、暂停/恢复、重试/↑↓/排序/删除、写回操作 claim/ack/失败重试、链接、配置钳制与旧默认迁移、手动同步 TTL，reorder 顺序/未列出的任务保持原相对顺序、clearQueue/clearRecords、retryAll 覆盖 ignored 与 top、`pickSiteOrigin` 拒绝 loopback/私网、`syncSource` 透传，**+ `prevSegCount`(2)/`nextSegCount`(1)/`secondaryWorkerId` 默认与钳制、runBook 透传、retry/retryAll/recover 清 `progress.message`/phase/currentChapter 且保留 finished/total**。
-- `daemon/translate-test.mjs`（40/0）：1500 字/20 行/文末截断/超长行、GPT 1500×30 不变、空行与 `<图片>` 过滤回填、成对消息顺序、`prevSegLength` 整段截断、空上下文逐字兼容、管线 sakura 模式（每章重置 + 缓存命中重建上下文）、GPT 模式 `<图片>` 行过滤、管线 `syncSource` → `chapter-task?sync=true`，**+ `truncateContextPairs` maxCount 单段预算语义、`activeGlossaryPairs`、前文 2 段/后文 1 段与缓存键随上下文变化、章级并行（峰值 2、主/并行端点分属、章内串行、前后文不串章）、术语表进缓存键（命中词变化才重译）**。
-- `daemon/daemon-test.mjs`（183/0）：`/workspace` 快照/请求/配置（含 `segMaxLines`、`workerId` 覆盖、并行端点校验与 `maxInFlight 1→2` + `llmAdjusted`）/控制面（含 ↑↓、reorder、clear-queue、clear-records、retry-all 含 ignored 与 top）、records 镜像/导入、写回 claim/ack/retry、`/auth/*`、`/auth/config`、`/crawler/*`、`/browser/*`、站点完成不自动开跑、`/settings` 端点统计、`/ui` 脚本与新标记（无 `ws-pool-fold`，有 `ws-pool-manage`/`/workspace/test-worker`/账号块/**`ws-worker2`/`ws-prevcount`/`ws-nextcount`**）、非空术语表端到端请求（`stats.lastTranslate.glossaryLines`）。
-- 浏览器：`tools/.e2e-daemon-sync.js`（52/52；手动 + 自动指纹 + `pendingWorkspace` 强推 + records 快照 + ops 应用/ack/回推 + reorder/clear-queue/clear-records/retry-all(top) + Addon fetch/tab 桥）；`tools/.e2e-workspace-gui.js`（52/52；分页/签名跳过/↑↓ 改顺序/合成拖拽/筛选切换/链接指向 n.novelia.cc/清空队列与记录/设置页端点卡统计与测试/账号块与工作区入口/记录表/日志面板/写回计数/**并行端点下拉与保存/`llmAdjusted` 提示/并发上限落库、段数默认 2/1 与改 3/0**）。
+- `daemon/workspace-test.mjs`（**36/0**）：任务串解析、web 区间/档位、文库忽略区间、完成判定、快照 jobs/records 归一化/上限、导入/记录/墓碑/复活/重排、暂停/恢复、重试/↑↓/排序/删除、写回操作 claim/ack/失败重试、链接、配置钳制与旧默认迁移、手动同步 TTL，reorder 顺序/未列出的任务保持原相对顺序、clearQueue/clearRecords、retryAll 覆盖 ignored 与 top、`pickSiteOrigin` 拒绝 loopback/私网、`syncSource` 透传，**+ 两个端点各跑一个 job（两条 lane 同时 running、端点 1 跟随/端点 2 固定、不再向管线传 `secondaryWorkerId`）、单 lane 内串行、暂停只停当前 lane（另一条继续完成）、同 bookKey 不并发、端点 2 未配置时 `start(1)` 拒绝、`claimWorkspaceJob` 条件领取、`recover` 清 pending need-auth + 死进程锁 + 保留当前进程锁、`prevSegCount`(2)/`nextSegCount`(1)/`secondaryWorkerId` 默认与钳制**。
+- `daemon/translate-test.mjs`（**40/0**）：1500 字/20 行/文末截断/超长行、GPT 1500×30 不变、空行与 `<图片>` 过滤回填、成对消息顺序、`prevSegLength` 整段截断、空上下文逐字兼容、管线 sakura 模式（每章重置 + 缓存命中重建上下文）、GPT 模式 `<图片>` 行过滤、管线 `syncSource` → `chapter-task?sync=true`，**+ `truncateContextPairs` maxCount 单段预算语义、`activeGlossaryPairs`、前文 2 段/后文 1 段与缓存键随上下文变化、单 job 单 lane（三章依次执行、峰值 1、固定端点 1，传 `secondaryWorkerId` 也不开第二条 lane）、术语表进缓存键（命中词变化才重译）**。
+- `daemon/daemon-test.mjs`（**185/0**）：`/workspace` 快照/请求/配置（含 `segMaxLines`、`workerId` 覆盖、端点 2 校验与 `maxInFlight 1→2` + `llmAdjusted`、把端点 1 改成端点 2 被 400）/控制面（含 ↑↓、reorder、clear-queue、clear-records、retry-all 含 ignored 与 top、非法 lane 400、端点 2 未配置时 `start lane 1` 409）、records 镜像/导入、写回 claim/ack/retry、`/auth/*`、`/auth/config`、`/crawler/*`、`/browser/*`、站点完成不自动开跑、`/settings` 端点统计、`/ui` 脚本与新标记（两张端点卡/各自启停/无 `ws-confirm`、`ws-mirror-fold/details` 默认收起、无 `ws-pool-fold`）、调度器用量按端点分账、非空术语表端到端请求（`stats.lastTranslate.glossaryLines`）。
+- 浏览器：`tools/.e2e-daemon-sync.js`（52/52；手动 + 自动指纹 + `pendingWorkspace` 强推 + records 快照 + ops 应用/ack/回推 + reorder/clear-queue/clear-records/retry-all(top) + Addon fetch/tab 桥）；`tools/.e2e-workspace-gui.js`（**59/59**；两张端点卡与各自启停、端点 2 未配置禁用/配置后可用并可独立启动、无 `ws-confirm`、站点快照默认折叠与展开/收起；分页/签名跳过/↑↓ 改顺序/合成拖拽/筛选切换/链接指向 n.novelia.cc/清空队列与记录/设置页端点卡统计与测试/账号块与工作区入口/记录表/日志面板/写回计数/`llmAdjusted` 提示/并发上限落库、段数默认 2/1 与改 3/0）。
 
 ### 9.1 真机只读验证（2026-10-20，n.novelia.cc）
 

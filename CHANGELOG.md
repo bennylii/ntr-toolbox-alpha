@@ -2,6 +2,23 @@
 
 All notable changes 按版本记录；版本号跟随油猴脚本 `@version`。
 
+## 未发布（daemon v0.8.0-alpha.5）
+
+本轮只改 daemon 工作区执行层、控制面与控制台（油猴脚本 `@version` 仍为 `v0.8.0-alpha.3`；站点快照默认折叠已在 alpha.4 小节）。
+
+### daemon：工作区双端点——两个任务并行、各自启停
+
+用户确认的模型：共享一条 FIFO 队列，最多 **2 个 job** 同时运行，每个端点一个；单 job 内章节/分段严格串行；同一本书不会同时跑；暂停只停当前端点，另一条继续。
+
+- **执行层（两条 lane）**：`WorkspaceRunner` 从单循环改成两条 lane 状态机——`start(lane)/pause(lane)`（不传 = 全部）、每条 lane 独立 `AbortController`、`state().lanes` 暴露各自状态；`#claimNext(lane)` 排除另一条 lane 的 `currentTask`/`currentBookKey`；新增 `store.claimWorkspaceJob()` 条件更新原子领取，同书的下一条任务保持 `pending`。
+- **移除旧章级并行**：`translate-pipeline` 删除 `secondaryWorkerId` 解析与章节双 lane，回到单 job 单 lane；`config.workspace.secondaryWorkerId` 字段名保留，语义改为「端点 2 的端点」，不再传给管线。
+- **暂停语义**：暂停只 abort 当前 lane，job 回 `pending`、已完成章/段缓存保留；上传前的 `shouldStop()` 保证不开始新的不完整章上传（已在途的单次上传无法撤回）。
+- **控制面**：`GET /workspace` 增 `lanes[]` 与 `llm.maxInFlight`；`POST /workspace/config` 在改端点 1 时也按保存后配置校验两端点不同；`POST /workspace/control` 解析 `lane`（0/1；非法 400；`start lane 1` 未配置端点 2 → 409）；`GET /status` 增 `currentTasks/lanes`。
+- **控制台**：运行控制拆成两张完整端点卡（端点下拉/开始/暂停/状态/当前任务/进度/当前章/请求数/最近 60 条日志），共享操作行保留重试未完成/清空已完成/手动同步/按最近快照重新导入/端点池入口/账号续期；删除「已停止站点 GPT-pipeline worker」勾选；队列 legend 改「共享 FIFO · 最多 2 个运行」，筛选文案改为「待处理 + 运行 + 失败 / 待处理 + 运行」。
+- **可靠性**：`recover()` 清掉 pending 行残留的 `need-auth` 文案（保留进度计数）；`releaseLocksFromDeadProcesses()` 只清 holder PID 已明确退出（`ESRCH`）的书锁，当前进程/无法判断的锁保留；调度器 `takeUsage(workerId)` 按端点分账，两个 job 的用量各记各的。
+- **测试**：`workspace-test` 32→**36/0**（两 lane 并发、单 lane 串行、只暂停当前 lane、同书排除、端点 2 未配置拒绝、原子领取、recover 清 need-auth/死锁）；`translate-test` 仍 **40/0**（原章级并行用例改为单 job 单 lane）；`daemon-test` 183→**185/0**（lanes/llm、端点 1 冲突 400、control lane 校验、用量分账、两卡/无 confirm 的 `/ui` 标记）；`tools/.e2e-workspace-gui.js` **59/59**（两张卡、端点 2 未配置禁用/配置后独立启动、无 confirm、快照折叠）。
+- **文档**：spec-14（执行模型/§3.4/§4/§5/§6/§7.2/§8/§9）、`docs/architecture.md`（§4.3.1/API/决策/测试矩阵）、`daemon/README.md`、`AGENTS.md`（模块地图 + 三条陷阱）、根 `README.md`。
+
 ## 未发布（daemon v0.8.0-alpha.4）
 
 本轮只改 daemon 控制台/工作区（油猴脚本 `@version` 仍为 `v0.8.0-alpha.3`，构建流程照旧）。

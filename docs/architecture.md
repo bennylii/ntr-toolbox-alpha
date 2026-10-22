@@ -54,7 +54,7 @@
 |---|---|---|
 | 项目 | `books` | 项目 = 登记的书（key/kind/origin/title/state） |
 | 翻译 | `progress` `segcache` `chaptermeta` | 章/段级进度、段缓存（含处理链版本键）、章级重试计数 |
-| 串行工作区 | `workspace_jobs` `workspace_ops` | 移植旧 GPT 工作区的持久队列（任务串/档位/区间/状态/进度/日志/站点快照字段/`sortOrder`）；下行操作队列（retry/retry-all/move/reorder/delete/clear-done/clear-queue/clear-records/complete/progress，claim/ack/租约） |
+| GPT 工作区（两 lane） | `workspace_jobs` `workspace_ops` | 移植旧 GPT 工作区的持久队列（任务串/档位/区间/状态/进度/日志/站点快照字段/`sortOrder`）；共享 FIFO 由两条端点 lane 领取（同书排除、条件更新）；下行操作队列（retry/retry-all/move/reorder/delete/clear-done/clear-queue/clear-records/complete/progress，claim/ack/租约） |
 | 术语 | `ledger` `chunks` `snapshots` | 术语管线账本、分块缓存、写回前快照（回滚用） |
 | 规则/提示词 | `rules` `prompts` | 文本处理链规则、提示词四槽（bookKey='' 为全局） |
 | 质检 | `warnings` | 七码警告逐条落库（check 任务全量替换该书） |
@@ -99,9 +99,9 @@
 
 `runBook` 生命周期：取 toc（按 glossaryUuid 判 expire/normal/all）→ 逐章 chapter-task → 行分段（普通翻译 1500 字/30 行；`segmentMode:'sakura'` 时工作区默认 1500 字/20 行、最后一段截断，见 §4.3.1）→ 段缓存命中检查 → LLM（`#编号` 协议 + 行数校验重试）→ 合并 → 处理链（资源投影/保留段/替换表/标点）→ 上传（§4.1-3 契约）→ 进度落库 → **丢弃本章文本**（内存纪律：浏览器工作区的泄漏修复）。断点续跑靠 progress + segcache。整本沿用 `runBook` 开始时解析出的端点：工作区 `options.workerId` → `config.llm.workerId` → 第一个启用端点。
 
-#### 4.3.1 串行 GPT 工作区（移植旧 `/workspace/gpt`）
+#### 4.3.1 GPT 工作区（移植旧 `/workspace/gpt`；共享 FIFO + 两端点两任务）
 
-上游 `fd90b2d4` 删除旧串行工作区后，daemon 在控制台「GPT 工作区」页移植其任务语义（规格 `docs/cleanroom/spec-14-serial-workspace.md`）：`workspace-task.mjs` 解析旧任务串（web/wenku/local；`level normal|expire|all|sync`；web 先剔缺 chapterId 再按区间切片，文库忽略区间），`workspace-runner.mjs` 用 `workspace_jobs` 表维护持久队列并串行执行；`translate-pipeline.mjs` 的 `segmentMode:'sakura'` 提供 **1500 字 / 20 行**按行分段（最后一段按剩余行截断）、空行/`<图片>` 过滤回填、每章重置的「原文 user + 译文 assistant」成对上下文（默认前文 **2 段**、单段预算 3000；另有 **1 段**后文原文作参考），通道仍是 GPT `#n:` 协议。工作区页运行控制顶部可选**工作区端点**（`config.workspace.workerId`，空 = 跟随翻译设置）与**并行端点**（`config.workspace.secondaryWorkerId`）：队列仍一次只跑一个任务，任务内两条 lane 各绑一个端点按章并行、章内仍串行，启用时全局并发上限 1 自动提到 2。术语表只保留本段正文命中的条目，且命中词进入段缓存键（改术语表只重译命中段）。日志是结构化对象（scope/章/段/等级），runner 保留最近 500 条。
+上游 `fd90b2d4` 删除旧串行工作区后，daemon 在控制台「GPT 工作区」页移植其任务语义（规格 `docs/cleanroom/spec-14-serial-workspace.md`）：`workspace-task.mjs` 解析旧任务串（web/wenku/local；`level normal|expire|all|sync`；web 先剔缺 chapterId 再按区间切片，文库忽略区间），`workspace-runner.mjs` 用 `workspace_jobs` 表维护持久队列并驱动**两条端点 lane**（共享 FIFO，最多两个 job 同时运行，每个端点一个；同一 `bookKey` 领取时排除；条件更新 `claimWorkspaceJob` 原子领取；单 job 内章/段严格串行）；`translate-pipeline.mjs` 的 `segmentMode:'sakura'` 提供 **1500 字 / 20 行**按行分段（最后一段按剩余行截断）、空行/`<图片>` 过滤回填、每章重置的「原文 user + 译文 assistant」成对上下文（默认前文 **2 段**、单段预算 3000；另有 **1 段**后文原文作参考），通道仍是 GPT `#n:` 协议。两张端点卡各自选择端点并各自启停：端点 1 用 `config.workspace.workerId`（空 = 跟随翻译设置），端点 2 用 `config.workspace.secondaryWorkerId`（空 = 只跑端点 1）；暂停只 abort 当前 lane，job 回 `pending`，另一条继续。端点 2 启用时全局并发上限 1 自动提到 2。术语表只保留本段正文命中的条目，且命中词进入段缓存键（改术语表只重译命中段）。日志是结构化对象（scope/章/段/等级），runner 保留最近 500 条，每张卡显示当前任务最近 60 条。
 
 同步是**双向**的（`spec-17`）：油猴把 `workspace-gpt` 的 `jobs[]` 与 `uncompletedJobs[]`（records）随快照上行（任务/进度/完成记录变化才推，`pendingWorkspace` 可强推）；daemon 的 retry/retry-all（含 ignored、含置顶）/↑↓/置顶置底/拖拽重排(reorder)/删除/清空已完成/清空队列/清空完成记录/job 完成或暂停经 `workspace_ops` 下发，页面按站点 store 语义幂等应用、ack 后立即强推。站点删除的任务留 `ignored` 墓碑（seen jobs ∪ records ∪ 待写回操作是保护区）；local 任务只镜像不可执行。任务名/项目名在 UI 里链到 n.novelia.cc（local 无链接）——链接 origin 由 `pickSiteOrigin(configOrigin, snapshotOrigin)` 决定：**先取 `config.origin`**，拒绝 loopback/私网主机，否则回退 `https://n.novelia.cc`（避免把用户指向本地 mock 快照）。
 
@@ -180,7 +180,7 @@ SCAN（分块缓存）→ EXTRACT（爬楼式轮次收敛）→ VERIFY（证据�
 | `GET /auth/status`、`POST /auth/login\|refresh\|clear\|config` | 账号自动续期：脱敏状态、登录（保存加密凭据）、立即刷新、清除凭据、**只切换自动续期开关**（勾选即存，不必重登）（spec-18） |
 | `GET /crawler/status`、`POST /crawler/config\|reload` | 浏览器爬虫：加载状态/六源站/有效传输/Addon 连接；保存路径与传输并热重载（spec-16） |
 | `POST /browser/hello\|result`、`GET /browser/next` | 页面 Addon 抓取桥：心跳、长轮询取请求（204 空闲）、回填响应（spec-16） |
-| `GET /workspace`、`POST /workspace/snapshot\|request\|config\|control\|test-worker` | 串行工作区：状态/队列（含只读 `pool`、`selection` 与 `auth` 摘要）、站点快照（jobs + records，自动入队）、请求油猴强推（`/ping.pendingWorkspace`）、分段配置 + `workerId` 覆盖、start/pause/retry/retry-all(top)/↑↓/reorder/delete/clear-done/clear-queue/clear-records 等、单端点测试（停用的也能测） |
+| `GET /workspace`、`POST /workspace/snapshot\|request\|config\|control\|test-worker` | GPT 工作区：状态/`lanes[]`/队列（含只读 `pool`、`selection`、`auth`、`llm.maxInFlight`）、站点快照（jobs + records，自动入队）、请求油猴强推（`/ping.pendingWorkspace`）、分段配置 + 两个端点选择、start/pause(lane 0/1)/retry/retry-all(top)/↑↓/reorder/delete/clear-done/clear-queue/clear-records 等、单端点测试（停用的也能测） |
 | `POST /workspace/ops/claim\|ack\|retry` | 工作区下行操作：领取（60s 租约）、回报应用结果、失败重试（spec-17） |
 | `POST /run` | 派发 `translate / glossary / check / lg-import / lg-readback`（单队列，lg-import/lg-readback 路径白名单） |
 | `POST /settings` | llm / agent（含 llm 子对象）/ **workerOff** / origin / serve（port、origins）/ textPreserve.preset / proxy（enabled、url、noProxy）；workers 整池保存，`llm.workerId` 与 `agent.llm.workerId` 一并写入，末尾统一校正失效选择（`workerRoles` 已忽略） |
@@ -196,7 +196,7 @@ SCAN（分块缓存）→ EXTRACT（爬楼式轮次收敛）→ VERIFY（证据�
 | 决策 | 理由 |
 |---|---|
 | daemon 零 npm 依赖（node:sqlite / Intl.Segmenter / 内置 fetch） | 个人工具可移植性优先；Node ≥ 24 内置能力足够 |
-| 单队列 FIFO + 书锁 | 站点多写者会互相覆盖 glossaryUuid/章节；串行是唯一安全模型 |
+| 单队列 FIFO + 两条端点 lane（同书排除）+ 书锁 | 站点多写者会互相覆盖 glossaryUuid/章节；单 job 内必须串行。工作区允许两个 job 同时跑以吃满两个端点，但领取阶段排除同一 `bookKey`，实际翻译仍由书锁互斥 |
 | 单池 + 三处端点选择（而非翻译池/助手池两套） | 站点 GPT-pipeline 就是「一个池、每 worker 带协议/思考参数」；两套池会让「同一端点只想给 Agent 用」变成复制粘贴。单池 + `llm.workerId` / `agent.llm.workerId` / `workspace.workerId` 表达力等价，且 `/auth` 全量覆盖不会打乱选择（按 id 独立存储）。「必须选一个」让成本与行为可预测；停用与选择失效统一回落到第一个启用端点。逆向 Gemini 单线程的约束由调度器的全局并发门承担，与池的划分无关 |
 | 三协议只在 daemon 实现（`llm-protocol.mjs`），引擎只服务浏览器 | 浏览器直连 Anthropic 类端点会被 CORS 拦，而 daemon 所有出网都经 `proxy.mjs` 收口；把协议放在边界层后，内部消息保持 OpenAI 中立形状，`agent-tools/session/loop` 与 `estimateTokens` 零改动，油猴侧（只发 completions）与 `engine-test` 也不受影响 |
 | 项目 = 书，不建新实体 | 数据层天然按 bookKey 分账；「项目化」是组织层，不动 schema |
@@ -225,8 +225,8 @@ SCAN（分块缓存）→ EXTRACT（爬楼式轮次收敛）→ VERIFY（证据�
 | 油猴页面流 | `tools/.e2e-*.js`（inject）+ `tools/.run-suite.mjs` | mock 8788/8790 + CDP 车道 |
 | daemon 纯函数 | quality / translate / **protocol** / **pool** / workspace / **crawler** / **auth** / processors / prompt / glossary-io / lg-align / agent / agent-skills `-test.mjs` | 无 |
 | daemon 代理 | `daemon/proxy-test.mjs`（本地回环测试代理 + 自签证书 fixture；含 curl 兜底：回落成功 / 开关关闭 / noRetry 不触发 / curl 走代理） | 无 |
-| daemon 冒烟 | `daemon/daemon-test.mjs`（182 例：管线/调度/三协议/端点选择与停用/质检/Agent/会话操作/串行工作区（records/ops/↑↓/reorder/clear-queue/clear-records/retry-all top）/浏览器爬虫/auth 续期（含 401 刷新重发与 `/auth/config`）/Addon 桥空响应/LG 导入（含站点 mode=jp 自动对齐）/站点请求重试/连接/术语表 400 幂等/401 分类/托盘端口） | mock 8790 |
-| 浏览器 e2e | `.e2e-agent-ui.js`（助手页）、`.e2e-agent-session-ops.js`（会话操作）、`.e2e-lg-gui.js`（导入 GUI：mock 车道一把 51 项；真机分阶段 `__LG_GUI_TEST` + `cdp setfiles` 真实文件）、`.e2e-daemon-sync.js`（连接/自动同步、工作区 records/ops/reorder/clear/Addon 桥，52 项）、`.e2e-workspace-gui.js`（GPT 工作区控制台烟测：分页/签名跳过/链接/↑↓/拖拽/筛选/清空/日志/写回计数/设置页端点统计与测试/账号块，45 项）、`.e2e-pool-gui.js`（设置页端点池：批量添加/profile 联动/默认端点/翻译与 Agent 下拉/保存/掩码）、`.e2e-workspace-backup.js`（工作区备份 + pipeline 双仓/jobOnly）、`.e2e-workspace-migrate.js`（旧仓翻译器迁移） | mock 8790 + stub 7343 + CDP 车道 |
+| daemon 冒烟 | `daemon/daemon-test.mjs`（185 例：管线/调度/三协议/端点选择与停用/质检/Agent/会话操作/工作区（双 lane/records/ops/↑↓/reorder/clear-queue/clear-records/retry-all top）/浏览器爬虫/auth 续期（含 401 刷新重发与 `/auth/config`）/Addon 桥空响应/LG 导入（含站点 mode=jp 自动对齐）/站点请求重试/连接/术语表 400 幂等/401 分类/托盘端口） | mock 8790 |
+| 浏览器 e2e | `.e2e-agent-ui.js`（助手页）、`.e2e-agent-session-ops.js`（会话操作）、`.e2e-lg-gui.js`（导入 GUI：mock 车道一把 51 项；真机分阶段 `__LG_GUI_TEST` + `cdp setfiles` 真实文件）、`.e2e-daemon-sync.js`（连接/自动同步、工作区 records/ops/reorder/clear/Addon 桥，52 项）、`.e2e-workspace-gui.js`（GPT 工作区控制台烟测：两张端点卡/各自启停/快照折叠/分页/签名跳过/链接/↑↓/拖拽/筛选/清空/日志/写回计数/设置页端点统计与测试/账号块，59 项）、`.e2e-pool-gui.js`（设置页端点池：批量添加/profile 联动/默认端点/翻译与 Agent 下拉/保存/掩码）、`.e2e-workspace-backup.js`（工作区备份 + pipeline 双仓/jobOnly）、`.e2e-workspace-migrate.js`（旧仓翻译器迁移） | mock 8790 + stub 7343 + CDP 车道 |
 | 真机 | TM 重装（sha256 整文件比对）→ 实站全流程 | 测试 profile + LNA 旗标 |
 
 ## 8. 版本与发布

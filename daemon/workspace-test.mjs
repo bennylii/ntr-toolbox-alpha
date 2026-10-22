@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -217,16 +218,20 @@ await t('配置范围钳制；手动同步标志 TTL', () => {
 });
 
 console.log('== 运行器：串行执行 / 进度 / 暂停 / 恢复 ==');
-await t('逐 job 串行；sakura 选项与进度落库', async () => {
+await t('两个端点各跑一个 job；单 job 内 sakura 选项与进度落库', async () => {
   store.clearWorkspaceJobs('pending');
   store.clearWorkspaceJobs('failed');
   const calls = [];
+  let releaseHold;
+  const hold = new Promise((resolve) => { releaseHold = resolve; });
+  const timer = setTimeout(releaseHold, 2000);
   const pipeline = {
     async runBook(bookKey, ctx) {
       calls.push({ bookKey, options: ctx.options });
       ctx.progress({ phase: 'plan', chaptersTotal: 2, finished: 0, total: 2, message: '计划 2 章' });
       ctx.progress({ phase: 'segment', chapterIndex: 1, chaptersTotal: 2, segmentIndex: 1, segmentsTotal: 3, finished: 0, total: 2, currentChapter: '第一章', message: '章 1 段 1/3' });
-      await sleep(5);
+      if (calls.length === 2) releaseHold();
+      await hold;
       ctx.progress({ phase: 'done', chaptersTotal: 2, finished: 2, total: 2, uploaded: 2, skipped: 0, failed: 0, requests: 5, message: '完成' });
       return { stats: { uploaded: 2, skipped: 0, failed: 0, targets: 2, requests: 5 } };
     },
@@ -241,16 +246,34 @@ await t('逐 job 串行；sakura 选项与进度落库', async () => {
     ],
   });
   r.start();
+  assert.equal(await waitUntil(() => calls.length === 2, 1500), true, '两条 lane 没有同时开跑');
+  const mid = r.state();
+  assert.equal(mid.running, true);
+  assert.equal(mid.stats.running, 2);
+  assert.equal(mid.lanes.length, 2);
+  assert.equal(mid.lanes[0].running, true);
+  assert.equal(mid.lanes[1].running, true);
+  assert.equal(mid.lanes[0].currentTask, 'web/p/1?level=normal');
+  assert.equal(mid.lanes[1].currentTask, 'web/p/2?level=all');
+  assert.equal(mid.lanes[1].workerId, 'B');
+  releaseHold();
+  clearTimeout(timer);
   assert.equal(await waitUntil(() => !r.running, 4000), true, '运行器未结束');
   assert.equal(calls.length, 2, JSON.stringify(calls));
-  assert.equal(calls[0].options.segmentMode, 'sakura');
-  assert.equal(calls[0].options.concurrency, 1);
-  assert.equal(calls[0].options.segLength, 600);
-  assert.equal(calls[0].options.prevSegLength, 1200);
-  assert.equal(calls[0].options.prevSegCount, 3);
-  assert.equal(calls[0].options.nextSegCount, 0);
-  assert.equal(calls[0].options.secondaryWorkerId, 'B');
-  assert.equal(calls[0].options.level, 'normal');
+  const a = calls.find((c) => c.bookKey === 'web:p/1');
+  const b = calls.find((c) => c.bookKey === 'web:p/2');
+  assert.ok(a && b, '每个端点各领到一个任务');
+  assert.equal(a.options.segmentMode, 'sakura');
+  assert.equal(a.options.concurrency, 1);
+  assert.equal(a.options.segLength, 600);
+  assert.equal(a.options.prevSegLength, 1200);
+  assert.equal(a.options.prevSegCount, 3);
+  assert.equal(a.options.nextSegCount, 0);
+  assert.equal(a.options.workerId, undefined, '端点 1 未覆盖 → 跟随翻译设置');
+  assert.equal(b.options.workerId, 'B', '端点 2 固定用配置端点');
+  assert.equal('secondaryWorkerId' in a.options, false, '旧章级并行参数已移除');
+  assert.equal('secondaryWorkerId' in b.options, false);
+  assert.equal(a.options.level, 'normal');
   const rows = store.listWorkspaceJobs();
   const doneA = rows.find((x) => x.task === 'web/p/1?level=normal');
   const doneB = rows.find((x) => x.task === 'web/p/2?level=all');
@@ -276,19 +299,101 @@ await t('暂停：当前 job 回 pending，已完成进度保留；重跑继续�
   };
   const r = makeRunner(pipeline);
   r.importSnapshot({ readable: true, jobs: [{ task: 'web/p/3', description: 'pause', createAt: 3, progress: { finished: 0, total: 1 } }] });
-  r.start();
+  r.start(0);
   assert.equal(await waitUntil(() => started === 1, 1000), true, '未开始');
-  r.pause();
+  r.pause(0);
   assert.equal(await waitUntil(() => !r.running && !r.state().stopping, 2000), true, '未暂停');
   const row = store.getWorkspaceJob('web/p/3');
   assert.equal(row.state, 'pending');
   assert.equal(row.progress.phase, 'aborted');
   assert.ok(row.progress.total === 1);
   // 重跑：fake pipeline 继续挂起 → 立刻暂停，避免测试卡住
-  r.start();
+  r.start(0);
   assert.equal(await waitUntil(() => started === 2, 1000), true, '未重跑');
-  r.pause();
+  r.pause(0);
   assert.equal(await waitUntil(() => !r.running && !r.state().stopping, 2000), true);
+});
+await t('暂停只停当前端点：该 job 回 pending，另一端点继续完成', async () => {
+  store.db.exec('DELETE FROM workspace_jobs');
+  const started = [];
+  const releases = {};
+  const pipeline = {
+    runBook(bookKey, ctx) {
+      started.push(bookKey);
+      return new Promise((resolve) => {
+        ctx.progress({ phase: 'segment', finished: 0, total: 1, chapterIndex: 1, chaptersTotal: 1, message: '段 1/1' });
+        releases[bookKey] = () => resolve({ stats: { uploaded: 0, skipped: 0, failed: 0, targets: 1 } });
+        ctx.signal.addEventListener('abort', () => resolve({ stats: { aborted: true } }));
+      });
+    },
+  };
+  const r = makeRunner(pipeline);
+  r.setConfig({ secondaryWorkerId: 'B' });
+  store.addWorkspaceJob({ task: 'web/pa/1?level=all', description: 'A', bookKey: 'web:pa/1', state: 'pending', sortOrder: 1 });
+  store.addWorkspaceJob({ task: 'web/pa/2?level=all', description: 'B', bookKey: 'web:pa/2', state: 'pending', sortOrder: 2 });
+  r.start();
+  assert.equal(await waitUntil(() => started.length === 2, 1500), true, '两条 lane 未同时开跑');
+  const firstTask = r.state().lanes[0].currentTask;
+  const secondTask = r.state().lanes[1].currentTask;
+  assert.ok(firstTask && secondTask && firstTask !== secondTask, JSON.stringify([firstTask, secondTask]));
+  assert.equal(r.pause(0).ok, true);
+  assert.equal(await waitUntil(() => !r.state().lanes[0].running && !r.state().lanes[0].stopping, 2000), true, '端点 1 未停');
+  assert.equal(store.getWorkspaceJob(firstTask).state, 'pending', '暂停的 job 回 pending');
+  assert.equal(store.getWorkspaceJob(firstTask).progress.phase, 'aborted');
+  assert.equal(r.state().lanes[1].running, true, '端点 2 不受影响');
+  assert.equal(store.getWorkspaceJob(secondTask).state, 'running');
+  // 删掉暂停的 pending 行，避免端点 2 完成后又把它领走（否则运行器不会回到空闲）
+  store.deleteWorkspaceJob(firstTask);
+  releases[T.parseWorkspaceTask(secondTask).bookKey]();
+  assert.equal(await waitUntil(() => !r.running, 2000), true, '端点 2 未完成');
+  assert.equal(store.getWorkspaceJob(secondTask).state, 'done');
+});
+await t('同 bookKey 不同时跑：第二条保持 pending，等前一条结束后再领取', async () => {
+  store.db.exec('DELETE FROM workspace_jobs');
+  const started = [];
+  let releaseFirst;
+  const firstHold = new Promise((resolve) => { releaseFirst = resolve; });
+  const pipeline = {
+    async runBook(bookKey) {
+      started.push(bookKey);
+      if (started.length === 1) await firstHold;
+      return { stats: { uploaded: 0, skipped: 0, failed: 0, targets: 1 } };
+    },
+  };
+  const r = makeRunner(pipeline);
+  r.setConfig({ secondaryWorkerId: 'B' });
+  store.addWorkspaceJob({ task: 'web/same/a?level=normal', description: 'A', bookKey: 'web:same/a', state: 'pending', sortOrder: 1 });
+  store.addWorkspaceJob({ task: 'web/same/a?level=all', description: 'B', bookKey: 'web:same/a', state: 'pending', sortOrder: 2 });
+  r.start();
+  assert.equal(await waitUntil(() => started.length === 1 && r.state().stats.running === 1, 1500), true, '第一条未开始');
+  await sleep(80);
+  assert.equal(started.length, 1, '同书第二条不应并发开始');
+  const mid = r.state();
+  assert.equal(mid.lanes[0].currentTask, 'web/same/a?level=normal');
+  assert.equal(mid.lanes[1].running, false, '端点 2 无可用任务后退出');
+  assert.equal(store.getWorkspaceJob('web/same/a?level=all').state, 'pending');
+  releaseFirst();
+  assert.equal(await waitUntil(() => started.length === 2 && !r.running, 3000), true, '第二条未串行接上');
+  assert.equal(r.state().stats.done, 2);
+});
+await t('端点 2 未配置：start(1) 拒绝；start() 只启动端点 1', async () => {
+  store.db.exec('DELETE FROM workspace_jobs');
+  const r = makeRunner({ async runBook() { return { stats: {} }; } });
+  r.setConfig({ secondaryWorkerId: '' });
+  const one = r.start(1);
+  assert.equal(one.ok, false);
+  assert.ok(String(one.error).includes('未配置'));
+  const all = r.start();
+  assert.equal(all.ok, true);
+  assert.deepEqual(all.started, [0]);
+  await waitUntil(() => !r.running, 1000);
+});
+await t('claimWorkspaceJob 条件领取：同一行只能领一次', () => {
+  store.db.exec('DELETE FROM workspace_jobs');
+  store.addWorkspaceJob({ task: 'web/claim/1', state: 'pending', sortOrder: 1 });
+  assert.equal(store.claimWorkspaceJob('web/claim/1'), true);
+  assert.equal(store.claimWorkspaceJob('web/claim/1'), false);
+  assert.equal(store.getWorkspaceJob('web/claim/1').state, 'running');
 });
 await t('失败章标记 failed + 可重试；retry/置顶/置底/删除', async () => {
   store.clearWorkspaceJobs('pending');
@@ -299,7 +404,6 @@ await t('失败章标记 failed + 可重试；retry/置顶/置底/删除', async
   const r = makeRunner(pipeline);
   r.importSnapshot({ readable: true, jobs: [{ task: 'web/p/4', description: 'fail', createAt: 4, progress: { finished: 0, total: 2 } }] });
   // 快照里的未完成任务在第二次导入时不能被当成“站点已完成”
-  r.currentTask = '';
   r.start();
   assert.equal(await waitUntil(() => !r.running, 3000), true);
   let row = store.getWorkspaceJob('web/p/4');
@@ -312,12 +416,22 @@ await t('失败章标记 failed + 可重试；retry/置顶/置底/删除', async
   r.delete('web/p/4');
   assert.equal(store.getWorkspaceJob('web/p/4'), null);
 });
-await t('recover：running → pending；运行中删除被拒', () => {
+await t('recover：running → pending、陈旧 need-auth 清空、死进程锁清理；运行中删除被拒', () => {
+  store.db.exec('DELETE FROM workspace_jobs');
+  store.db.exec('DELETE FROM locks');
   store.addWorkspaceJob({ task: 'web/p/5', description: 'r', bookKey: 'web:p/5', kind: 'web', state: 'running' });
   store.updateWorkspaceJob('web/p/5', {
     currentChapter: '第五章',
     progress: { phase: 'need-auth', message: 'need-auth: 401 未授权：站点凭据失效，请重新同步凭据', finished: 3, total: 7, at: Date.now() },
   });
+  store.addWorkspaceJob({ task: 'web/p/6', description: 'p', bookKey: 'web:p/6', kind: 'web', state: 'pending' });
+  store.updateWorkspaceJob('web/p/6', {
+    progress: { phase: 'need-auth', message: 'need-auth: 401 未授权：站点凭据失效，请重新同步凭据', finished: 1, total: 2, at: Date.now() },
+  });
+  const dead = spawnSync(process.execPath, ['-e', ''], { stdio: 'ignore' });
+  assert.ok(dead.pid > 0, '需要拿到一个已退出进程的 PID');
+  store.acquireLock('lock:dead', 'daemon:' + dead.pid);
+  store.acquireLock('lock:live', 'daemon:' + process.pid);
   assert.equal(runner.recover(), 1);
   const recovered = store.getWorkspaceJob('web/p/5');
   assert.equal(recovered.state, 'pending');
@@ -326,10 +440,20 @@ await t('recover：running → pending；运行中删除被拒', () => {
   assert.equal(recovered.progress.phase, 'pending');
   assert.equal(recovered.progress.finished, 3);
   assert.equal(recovered.progress.total, 7);
+  const stale = store.getWorkspaceJob('web/p/6');
+  assert.equal(stale.state, 'pending');
+  assert.equal(stale.progress.message, '', 'pending 行上的陈旧 need-auth 文案也要清');
+  assert.equal(stale.progress.phase, 'pending');
+  assert.equal(stale.progress.finished, 1, '进度计数保留');
+  const holders = store.db.prepare('SELECT bookKey FROM locks ORDER BY bookKey').all().map((x) => x.bookKey);
+  assert.deepEqual(holders, ['lock:live'], '只清死进程锁，保留当前进程锁');
   const r = makeRunner({ async runBook() { return { stats: {} }; } });
-  r.currentTask = 'web/p/5';
-  assert.throws(() => r.delete('web/p/5'), /正在运行/);
+  r.lanes[0].currentTask = 'web/p/6';
+  assert.throws(() => r.delete('web/p/6'), /正在运行/);
+  r.lanes[0].currentTask = '';
   store.deleteWorkspaceJob('web/p/5');
+  store.deleteWorkspaceJob('web/p/6');
+  store.db.exec('DELETE FROM locks');
 });
 
 console.log('== 站点记录 / 双向写回 / 链接 ==');

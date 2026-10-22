@@ -518,26 +518,43 @@ export const UI_HTML = `<!doctype html>
   </div>
 
   <div class="page" id="tab-workspace" data-title="GPT 工作区">
-    <div class="muted" style="margin:0 0 8px">移植旧串行 GPT 工作区：任务来自站点 <code>workspace-gpt</code> 快照，完成记录/操作会写回站点 localStorage；启动前请停掉站点 GPT-pipeline 的 worker，避免同一章被重复上传。</div>
-    <fieldset><legend>运行控制</legend>
-      <label>工作区端点 <select id="ws-worker" aria-label="工作区端点"></select></label>
-      <label style="margin-left:12px">并行端点 <select id="ws-worker2" aria-label="并行端点"></select></label>
-      <div class="muted" id="ws-worker-info" style="margin:4px 0 8px">默认跟随「翻译设置」的端点；选具体端点只覆盖工作区队列，普通「任务」页翻译仍用翻译设置。</div>
-      <button class="btn primary" id="ws-start">开始</button>
-      <button class="btn" id="ws-pause">暂停</button>
-      <button class="btn ghost" id="ws-retry-all" title="Ctrl/Cmd + 点击 = 置顶重试">重试未完成</button>
-      <button class="btn ghost" id="ws-clear-done">清空已完成</button>
-      <button class="btn" id="ws-sync">手动同步工作区</button>
-      <button class="btn ghost" id="ws-reimport">按最近快照重新导入</button>
-      <label style="margin-left:10px"><input type="checkbox" id="ws-confirm"> 已停止站点 GPT-pipeline worker（启动前必须勾选）</label>
+    <div class="muted" style="margin:0 0 8px">任务来自站点 <code>workspace-gpt</code> 快照，完成记录/操作会写回站点 localStorage。两个端点各跑一个任务（最多 2 个同时运行）；任务内章/段严格串行；同一本书不会同时被两个端点执行；暂停只停当前端点，未到上传点的章不会上传。</div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <fieldset id="ws-lane-a" style="flex:1;min-width:340px">
+        <legend>端点 1 · 主端点</legend>
+        <label>端点 <select id="ws-worker" aria-label="端点 1 端点"></select></label>
+        <div class="muted" id="ws-worker-info" style="margin:4px 0 6px"></div>
+        <div class="ws-actions">
+          <button class="btn primary" id="ws-start-a">开始端点 1</button>
+          <button class="btn" id="ws-pause-a">暂停端点 1</button>
+          <span class="muted" id="ws-lane-a-state">空闲</span>
+        </div>
+        <div id="ws-current-a"></div>
+      </fieldset>
+      <fieldset id="ws-lane-b" style="flex:1;min-width:340px">
+        <legend>端点 2 · 并行任务</legend>
+        <label>端点 <select id="ws-worker2" aria-label="端点 2 端点"></select></label>
+        <div class="muted" id="ws-worker2-info" style="margin:4px 0 6px"></div>
+        <div class="ws-actions">
+          <button class="btn primary" id="ws-start-b">开始端点 2</button>
+          <button class="btn" id="ws-pause-b">暂停端点 2</button>
+          <span class="muted" id="ws-lane-b-state">未配置端点</span>
+        </div>
+        <div id="ws-current-b"></div>
+      </fieldset>
+    </div>
+    <fieldset><legend>共享操作</legend>
+      <div class="ws-actions">
+        <button class="btn ghost" id="ws-retry-all" title="Ctrl/Cmd + 点击 = 置顶重试">重试未完成</button>
+        <button class="btn ghost" id="ws-clear-done">清空已完成</button>
+        <button class="btn" id="ws-sync">手动同步工作区</button>
+        <button class="btn ghost" id="ws-reimport">按最近快照重新导入</button>
+        <button class="btn ghost" id="ws-pool-manage">端点池（设置）→</button>
+        <a href="#" id="ws-auth-link">账号续期：—</a>
+      </div>
       <div class="muted" id="ws-run-state" style="margin-top:4px"></div>
       <div class="muted" id="ws-ops-info" style="margin-top:2px"></div>
       <div class="muted" id="ws-crawler-info" style="margin-top:2px"></div>
-      <div style="margin-top:6px">
-        <button class="btn ghost" id="ws-pool-manage">端点池（设置）→</button>
-        <a href="#" id="ws-auth-link" style="margin-left:10px">账号续期：—</a>
-      </div>
-      <div id="ws-current"></div>
     </fieldset>
     <fieldset><legend>分段与关联上下文（旧 Sakura 工作区方式）</legend>
       <label>分段字符数 segLength <input type="number" id="ws-seglen" min="100" max="50000"></label>
@@ -550,12 +567,12 @@ export const UI_HTML = `<!doctype html>
       <div class="muted" style="margin-top:4px">默认 1500 字 / 20 行，最后一段按剩余行截断；普通「任务」页翻译仍是 1500 字 / 30 行。前文以「原文 + 译文」成对提交，最多 2 段（0 = 不限段数）、单段预算 3000（0 = 关闭）；后文参考下 1 段原文（0 = 关闭）；每章重置。</div>
     </fieldset>
     <fieldset><legend>任务日志</legend><div id="ws-job-log" class="ws-job-log"></div></fieldset>
-    <fieldset><legend>daemon 工作区队列（串行 · FIFO）</legend>
+    <fieldset><legend>daemon 工作区队列（共享 FIFO · 最多 2 个运行）</legend>
       <div class="ws-queue-toolbar">
         <label>筛选 <select id="ws-queue-filter" aria-label="队列筛选">
-          <option value="active">待处理 + 失败</option>
+          <option value="active">待处理 + 运行 + 失败</option>
           <option value="all">全部</option>
-          <option value="pending">待处理</option>
+          <option value="pending">待处理 + 运行</option>
           <option value="failed">失败</option>
           <option value="done">已完成</option>
           <option value="ignored">不可执行</option>
@@ -890,7 +907,6 @@ function renderStatus(status) {
 // ---- GPT 工作区（移植的旧串行队列；面板轮询只在页面激活时进行） ----
 let WS = null;
 let WS_TIMER = null;
-let WS_WORKER_SIG = '';
 function wsStopPolling() {
   if (WS_TIMER) { clearInterval(WS_TIMER); WS_TIMER = null; }
 }
@@ -961,29 +977,54 @@ function wsLink(row, text) {
   if (row.url) return '<a href="' + esc(row.url) + '" target="_blank" rel="noopener noreferrer">' + esc(text || row.url) + '</a>';
   return esc(text || '');
 }
-function renderWsCurrent(s) {
-  const box = $('ws-current');
+// 端点卡片：每张卡各自显示当前任务/进度/当前章/请求数/最近 60 条日志
+function renderWsLaneCard(s, laneIndex) {
+  const key = laneIndex === 0 ? 'a' : 'b';
+  const lane = (s.lanes || [])[laneIndex] || null;
+  const stateEl = $('ws-lane-' + key + '-state');
+  if (stateEl) {
+    let text = '空闲';
+    if (!lane) text = '状态不可用';
+    else if (!lane.configured) text = '未配置端点';
+    else if (lane.stopping) text = '正在暂停…';
+    else if (lane.running) text = lane.currentTask ? '运行中' : '运行中（等待任务）';
+    if (lane && lane.workerId) text += ' · ' + lane.workerId;
+    stateEl.textContent = text;
+  }
+  const start = $('ws-start-' + key);
+  if (start) start.disabled = !lane || !lane.configured || !!lane.running || !!lane.stopping;
+  const pause = $('ws-pause-' + key);
+  if (pause) pause.disabled = !lane || !lane.running;
+  const box = $('ws-current-' + key);
   if (!box) return;
-  const row = (s.queue || []).find(function (r) { return r.task === s.currentTask; });
+  const row = lane && lane.currentTask
+    ? (s.queue || []).find(function (r) { return r.task === lane.currentTask; })
+    : null;
   if (!row) {
-    box.innerHTML = s.running ? '<span class="muted">等待下一个任务…</span>' : '';
+    if (lane && lane.running) box.innerHTML = '<div class="ws-current muted">等待下一个任务…</div>';
+    else if (lane && !lane.configured) box.innerHTML = '<div class="ws-current muted">端点 2 未配置：先在设置页启用第二个端点，再在上方选择。</div>';
+    else box.innerHTML = '';
     return;
   }
   const p = row.progress || {};
-  const logs = (row.logs || []).slice(-120).map(function (line) { return wsLogHtml(line, 500); }).join('');
-  box.innerHTML = '<div><b>' + wsLink(row, row.description || row.task) + '</b> <span class="ws-badge">' + esc(row.state) + '</span></div>' +
+  const logId = 'ws-current-logs-' + key;
+  const oldLog = $(logId);
+  const stick = oldLog ? (oldLog.scrollTop + oldLog.clientHeight >= oldLog.scrollHeight - 24) : true;
+  const logs = (row.logs || []).slice(-60).map(function (line) { return wsLogHtml(line, 500); }).join('');
+  box.innerHTML = '<div class="ws-current">' +
+    '<div><b>' + wsLink(row, row.description || row.task) + '</b> <span class="ws-badge">' + esc(row.state) + '</span></div>' +
     '<div class="ws-task">' + wsLink(row, row.task) + '</div>' +
-    '<div style="margin-top:2px">' + wsBar(p) + ' · ' + esc(wsProgressLine(p)) + '</div>' +
+    '<div style="margin-top:2px">' + wsBar(p) + ' · ' + esc(wsProgressLine(p)) + ' · 请求 ' + (Number(lane.requests) || Number(p.requests) || 0) + '</div>' +
     (row.currentChapter ? '<div class="muted">当前章：' + esc(row.currentChapter) + '</div>' : '') +
-    (logs ? '<div class="ws-logs" id="ws-current-logs">' + logs + '</div>' : '');
-  const logBox = $('ws-current-logs');
-  if (logBox) logBox.scrollTop = logBox.scrollHeight;
+    (logs ? '<div class="ws-logs" id="' + logId + '">' + logs + '</div>' : '') +
+    '</div>';
+  if (stick) { const el = $(logId); if (el) el.scrollTop = el.scrollHeight; }
 }
 function renderWsJobLog(s) {
   const box = $('ws-job-log');
   if (!box) return;
   if (!WS_LOG_TASK) {
-    box.innerHTML = '<span class="ws-log-empty">点队列行的「日志」查看该任务完整日志（当前任务最近 120 条显示在运行控制里）。</span>';
+    box.innerHTML = '<span class="ws-log-empty">点队列行的「日志」查看该任务完整日志（两条端点卡各自显示当前任务最近 60 条）。</span>';
     return;
   }
   const row = (s.queue || []).find(function (r) { return r.task === WS_LOG_TASK; });
@@ -1146,77 +1187,66 @@ function renderWsMirror(s) {
       }).join('') + '</table>';
   }
 }
-// 工作区端点下拉：默认跟随翻译设置；选项签名不变时不重建，避免 1.5s 轮询打断操作
-function renderWsWorker(s) {
-  const el = $('ws-worker');
+// 端点下拉：按 lane 渲染；选项签名不变时不重建，避免 1.5s 轮询打断操作
+const WS_WORKER_SIGS = ['', ''];
+function renderWsWorker(s, laneIndex) {
+  const el = $(laneIndex === 0 ? 'ws-worker' : 'ws-worker2');
   if (!el) return;
-  const pool = (s.pool || []).filter((w) => !w.off);
-  const sel = s.selection || {};
-  const cfg = s.config || {};
-  const override = cfg.workerId || '';
-  const followLabel = '跟随翻译设置（当前：' + (sel.translate || '无') + '）';
-  const sig = followLabel + '|' + pool.map((w) => w.id + ':' + (w.model || '')).join(',') + '|' + override;
-  if (sig !== WS_WORKER_SIG) {
-    WS_WORKER_SIG = sig;
-    el.innerHTML = '';
-    const follow = document.createElement('option');
-    follow.value = '';
-    follow.textContent = followLabel;
-    el.appendChild(follow);
-    pool.forEach((w) => {
-      const o = document.createElement('option');
-      o.value = w.id;
-      o.textContent = w.model ? w.id + '（' + w.model + '）' : w.id;
-      el.appendChild(o);
-    });
-    el.value = (override && pool.some((w) => w.id === override)) ? override : '';
-  }
-  el.disabled = pool.length === 0;
-  const info = $('ws-worker-info');
-  if (info) {
-    const base = override
-      ? '当前覆盖：' + override + '（仅工作区队列；下一个任务生效）'
-      : '默认跟随「翻译设置」的端点' + (sel.translate ? '（当前：' + sel.translate + '）' : '') + '；只影响工作区队列。';
-    info.textContent = base + (cfg.secondaryWorkerId ? ' 并行端点 ' + cfg.secondaryWorkerId + ' 按章并行（队列仍一次只跑一个任务）。' : '');
-  }
-}
-// 并行端点下拉：空 = 单端点串行；主端点本身不列（服务端也拒绝相同 id）
-let WS_WORKER2_SIG = '';
-function renderWsWorker2(s) {
-  const el = $('ws-worker2');
-  if (!el) return;
-  const pool = (s.pool || []).filter((w) => !w.off);
+  const pool = (s.pool || []).filter(function (w) { return !w.off; });
   const sel = s.selection || {};
   const cfg = s.config || {};
   const primary = sel.workspace || '';
-  const current = cfg.secondaryWorkerId || '';
-  const options = pool.filter((w) => w.id !== primary);
-  const sig = primary + '|' + options.map((w) => w.id + ':' + (w.model || '')).join(',') + '|' + current;
-  if (sig !== WS_WORKER2_SIG) {
-    WS_WORKER2_SIG = sig;
+  const override = laneIndex === 0 ? (cfg.workerId || '') : (cfg.secondaryWorkerId || '');
+  const options = laneIndex === 0 ? pool : pool.filter(function (w) { return w.id !== primary; });
+  const emptyLabel = laneIndex === 0
+    ? '跟随翻译设置（当前：' + (sel.translate || '无') + '）'
+    : '未配置端点（只跑端点 1）';
+  const sig = laneIndex + '|' + emptyLabel + '|' + options.map(function (w) { return w.id + ':' + (w.model || ''); }).join(',') + '|' + override;
+  if (sig !== WS_WORKER_SIGS[laneIndex]) {
+    WS_WORKER_SIGS[laneIndex] = sig;
     el.innerHTML = '';
-    const none = document.createElement('option');
-    none.value = '';
-    none.textContent = '不启用（单端点串行）';
-    el.appendChild(none);
-    options.forEach((w) => {
+    const empty = document.createElement('option');
+    empty.value = '';
+    empty.textContent = emptyLabel;
+    el.appendChild(empty);
+    options.forEach(function (w) {
       const o = document.createElement('option');
       o.value = w.id;
       o.textContent = w.model ? w.id + '（' + w.model + '）' : w.id;
       el.appendChild(o);
     });
-    el.value = options.some((w) => w.id === current) ? current : '';
+    el.value = (override && options.some(function (w) { return w.id === override; })) ? override : '';
   }
-  el.disabled = options.length === 0;
+  el.disabled = options.length === 0 || (laneIndex === 1 && !primary);
+  const info = $(laneIndex === 0 ? 'ws-worker-info' : 'ws-worker2-info');
+  if (info) {
+    const bits = [];
+    if (laneIndex === 0) {
+      bits.push(override
+        ? '当前覆盖：' + override + '（仅工作区队列；下一个任务生效）'
+        : '默认跟随「翻译设置」的端点' + (sel.translate ? '（当前：' + sel.translate + '）' : '') + '；只影响工作区队列。');
+      if (cfg.secondaryWorkerId) bits.push('端点 2 同时运行另一个任务。');
+    } else if (cfg.secondaryWorkerId) {
+      bits.push('端点 2：' + cfg.secondaryWorkerId + '（与端点 1 各跑一个任务；任务内串行）');
+    } else {
+      bits.push('未配置端点：只由端点 1 串行跑队列。');
+    }
+    if (cfg.secondaryWorkerId && s.llm && Number(s.llm.maxInFlight) === 1) {
+      bits.push('全局并发上限 1，两端点会被串行。');
+    }
+    info.textContent = bits.join(' ');
+  }
 }
 function renderWorkspace(s) {
   const run = $('ws-run-state');
   if (run) {
     const stats = s.stats || {};
-    const bits = [s.running ? (s.currentTask ? '运行中：' + s.currentTask : '运行中（等待任务）') : (s.stopping ? '正在停止…' : '空闲（未开跑）')];
+    const lanes = Array.isArray(s.lanes) ? s.lanes : [];
+    const active = lanes.filter(function (l) { return l.currentTask; });
+    const bits = [s.running ? ('运行中 ' + Math.max(1, active.length) + ' 个任务') : (s.stopping ? '正在停止…' : '空闲（未开跑）')];
     bits.push('待处理 ' + (stats.pending || 0) + ' / 运行 ' + (stats.running || 0) + ' / 失败 ' + (stats.failed || 0) + ' / 完成 ' + (stats.done || 0) + ' / 忽略 ' + (stats.ignored || 0));
-    const parallel = (s.config || {}).secondaryWorkerId;
-    if (s.running && parallel) bits.push('并行：' + parallel + '（章级）');
+    if (active.length > 0) bits.push(active.map(function (l) { return l.label + '：' + l.currentTask; }).join(' · '));
+    if ((s.config || {}).secondaryWorkerId && s.llm && Number(s.llm.maxInFlight) === 1) bits.push('全局并发上限 1，两端点会被串行');
     if (s.pendingSyncAt) bits.push('已请求站点强推，等待油猴探测（≤5s）');
     run.textContent = bits.join(' · ');
   }
@@ -1247,11 +1277,10 @@ function renderWorkspace(s) {
   if (idle('ws-prevcount')) $('ws-prevcount').value = cfg.prevSegCount == null ? 2 : cfg.prevSegCount;
   if (idle('ws-nextcount')) $('ws-nextcount').value = cfg.nextSegCount == null ? 1 : cfg.nextSegCount;
   if (idle('ws-autoimport')) $('ws-autoimport').checked = cfg.autoImport !== false;
-  $('ws-start').disabled = !!s.running || !!s.stopping;
-  $('ws-pause').disabled = !s.running;
-  renderWsWorker(s);
-  renderWsWorker2(s);
-  renderWsCurrent(s);
+  renderWsWorker(s, 0);
+  renderWsWorker(s, 1);
+  renderWsLaneCard(s, 0);
+  renderWsLaneCard(s, 1);
   renderWsJobLog(s);
   renderWsQueue(s);
   renderWsMirror(s);
@@ -1259,6 +1288,7 @@ function renderWorkspace(s) {
 }
 async function wsAction(action, task, opts) {
   const top = !!(opts && opts.top);
+  const lane = opts && Number.isInteger(opts.lane) ? opts.lane : null;
   if (action === 'logs') {
     WS_LOG_TASK = task || '';
     if (WS) renderWsJobLog(WS);
@@ -1279,16 +1309,18 @@ async function wsAction(action, task, opts) {
     } catch (e) { toast(e.message, true); }
     return;
   }
-  if (action === 'start' && !$('ws-confirm').checked) {
-    toast('先勾选「已停止站点 GPT-pipeline worker」再开始', true);
+  if (action === 'start' && lane === 1 && WS && WS.config && !WS.config.secondaryWorkerId) {
+    toast('端点 2 未配置端点：先在卡片里选择第二个端点', true);
     return;
   }
   try {
-    const r = await post('/workspace/control', { action: action, task: task || '', top: top });
+    const body = { action: action, task: task || '', top: top };
+    if (lane !== null) body.lane = lane;
+    const r = await post('/workspace/control', body);
     if (r.state) { WS = r.state; renderWorkspace(r.state); } else { wsRefresh(); }
     const done = {
-      start: '已开始：逐 job / 章 / 段串行',
-      pause: '正在暂停：已完成的章/段会缓存',
+      start: lane === null ? '已开始：各端点各取一个任务，任务内串行' : ('端点 ' + (lane + 1) + ' 已开始'),
+      pause: lane === null ? '正在暂停：已完成的章/段会缓存' : ('端点 ' + (lane + 1) + ' 正在暂停；未到上传点的章不会上传'),
       'retry-all': top ? '已重置未完成任务并置顶' : '已把失败任务与站点未完成记录重置为待处理',
       'clear-done': '已清空已完成任务',
       'clear-queue': '已清空队列（运行中的任务保留）',
@@ -2334,8 +2366,10 @@ $('job-run').addEventListener('click', async () => {
 });
 
 // GPT 工作区按钮（轮询由导航切换控制；手动同步只置位，等油猴推快照）
-$('ws-start').addEventListener('click', function () { wsAction('start'); });
-$('ws-pause').addEventListener('click', function () { wsAction('pause'); });
+$('ws-start-a').addEventListener('click', function () { wsAction('start', '', { lane: 0 }); });
+$('ws-pause-a').addEventListener('click', function () { wsAction('pause', '', { lane: 0 }); });
+$('ws-start-b').addEventListener('click', function () { wsAction('start', '', { lane: 1 }); });
+$('ws-pause-b').addEventListener('click', function () { wsAction('pause', '', { lane: 1 }); });
 $('ws-retry-all').addEventListener('click', function (ev) { wsAction('retry-all', '', { top: !!(ev.ctrlKey || ev.metaKey) }); });
 $('ws-clear-done').addEventListener('click', function () { wsAction('clear-done'); });
 $('ws-reimport').addEventListener('click', function () { wsAction('reimport'); });
@@ -2346,7 +2380,7 @@ $('ws-worker').addEventListener('change', async function () {
     const workerId = $('ws-worker').value;
     const r = await post('/workspace/config', { workerId: workerId });
     if (r.config && WS) WS.config = r.config;
-    toast(workerId ? ('工作区端点已切换：' + workerId + '（下一个任务生效）') : '工作区端点已改为跟随翻译设置');
+    toast(workerId ? ('端点 1 已切换：' + workerId + '（下一个任务生效）') : '端点 1 已改为跟随翻译设置');
     wsRefresh();
   } catch (e) { toast(e.message, true); }
 });
@@ -2356,9 +2390,9 @@ $('ws-worker2').addEventListener('change', async function () {
     const r = await post('/workspace/config', { secondaryWorkerId: secondaryWorkerId });
     if (r.config && WS) WS.config = r.config;
     if (r.llmAdjusted) {
-      toast('并行端点已启用：' + secondaryWorkerId + '；已把设置页「并发上限」从 ' + r.llmAdjusted.from + ' 调到 ' + r.llmAdjusted.to + '（否则两个端点不会真正同时请求）');
+      toast('端点 2 已启用：' + secondaryWorkerId + '；已把设置页「并发上限」从 ' + r.llmAdjusted.from + ' 调到 ' + r.llmAdjusted.to + '（两个任务各要一个在途请求）');
     } else {
-      toast(secondaryWorkerId ? ('并行端点已启用：' + secondaryWorkerId + '（章级并行，下一个任务生效）') : '并行端点已关闭（单端点串行）');
+      toast(secondaryWorkerId ? ('端点 2 已启用：' + secondaryWorkerId + '（与端点 1 各跑一个任务，下一个任务生效）') : '端点 2 已关闭（只跑端点 1）');
     }
     wsRefresh();
   } catch (e) { toast(e.message, true); }
