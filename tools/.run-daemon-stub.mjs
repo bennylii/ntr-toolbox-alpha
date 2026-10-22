@@ -1,5 +1,6 @@
 // tools/.run-daemon-stub.mjs —— 「Daemon 连接 / GPT 工作区 / 写回 / Addon 桥」e2e 用的 stub（端口 7343）
 // 路由：GET /ping、POST /auth、GET /last、POST /request-auth、POST /workspace/snapshot、POST /request-workspace、POST /reset
+//       POST /workspace/control（action=add 记录 lastAdd；其它 action 返回 ok）
 //       POST /workspace/ops/claim|ack|retry、POST /seed-ops
 //       GET /browser/next、POST /browser/hello|result|seed
 // 跑法：node tools/.run-daemon-stub.mjs （另开一个终端，与 e2e 同时运行）
@@ -15,6 +16,9 @@ let ops = [];                     // {id,kind,task,payload,state,claimId,error}
 let nextOpId = 1;
 let ackCount = 0;
 let ackResults = [];
+let lastAdd = {};                 // 最近一次 /workspace/control action=add 的请求与响应
+let addCount = 0;
+const nativeTasks = new Set();    // action=add 已入队的任务（重复请求计 existing）
 let bridgeOnline = false;
 let bridgeVersion = '';
 let bridgeQueue = [];
@@ -75,6 +79,37 @@ http.createServer(async (req, res) => {
     workspaceCount += 1;
     pendingWorkspace = false;
     json(res, 200, { ok: true, imported: 0, updated: 0, revived: 0, finished: 0, tombstoned: 0, unsupported: 0, records: 0 }, headers);
+    return;
+  }
+  if (req.method === 'POST' && url.pathname === '/workspace/control') {
+    const body = await readJson(req);
+    const action = String(body.action || '');
+    if (action === 'add') {
+      const raw = body.tasks !== undefined ? body.tasks : body.task;
+      const list = Array.isArray(raw) ? raw : (raw == null ? [] : [raw]);
+      const seen = new Set();
+      const unsupported = [];
+      let added = 0;
+      let existing = 0;
+      for (const item of list) {
+        const task = String((item && typeof item === 'object' ? item.task : item) || '').trim();
+        if (!task || seen.has(task)) continue;
+        seen.add(task);
+        if (/^(local|personal2?)\//.test(task)) {
+          unsupported.push({ task, reason: '本地/私人任务不可执行' });
+        } else if (nativeTasks.has(task)) {
+          existing += 1;
+        } else {
+          nativeTasks.add(task);
+          added += 1;
+        }
+      }
+      lastAdd = { at: Date.now(), body, result: { added, existing, unsupported } };
+      addCount += 1;
+      json(res, 200, { ok: true, result: lastAdd.result }, headers);
+      return;
+    }
+    json(res, 200, { ok: true, result: { removed: 0 } }, headers);
     return;
   }
   if (req.method === 'POST' && url.pathname === '/seed-ops') {
@@ -174,6 +209,8 @@ http.createServer(async (req, res) => {
       __bridgeOnline: bridgeOnline,
       __bridgeVersion: bridgeVersion,
       __bridgeResults: bridgeResults,
+      __lastAdd: lastAdd,
+      __addCount: addCount,
     }, headers);
     return;
   }
@@ -181,6 +218,7 @@ http.createServer(async (req, res) => {
     last = {}; authCount = 0; pendingAuth = false;
     lastWorkspace = {}; workspaceCount = 0; pendingWorkspace = false;
     ops = []; nextOpId = 1; ackCount = 0; ackResults = [];
+    lastAdd = {}; addCount = 0; nativeTasks.clear();
     bridgeOnline = false; bridgeVersion = ''; bridgeQueue = []; bridgeResults = [];
     res.writeHead(200, { ...headers, 'content-type': 'application/json' });
     res.end('{"ok":true}');

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NTR Toolbox Alpha
 // @namespace    https://github.com/bennylii
-// @version      v0.8.0-alpha.3
+// @version      v0.8.0-alpha.7
 // @author       bennylii
 // @description  ToolBox for novel translation sites, with an AI glossary pipeline (alpha)
 // @match        https://books.fishhawk.top/*
@@ -21,7 +21,7 @@
     window._NTRToolBoxInstance = true;
 
     const CONFIG_VERSION = 23;
-    const VERSION = 'v0.8.0-alpha.3';
+    const VERSION = 'v0.8.0-alpha.7';
     const CONFIG_STORAGE_KEY = 'NTR_ToolBox_Config';
     const IS_MOBILE = /Mobi|Android/i.test(navigator.userAgent);
     const domainAllowed = (location.hostname === 'books.fishhawk.top' || location.hostname === 'books1.fishhawk.top' || location.hostname === 'n.novelia.cc');
@@ -462,6 +462,7 @@
             newNumberSetting('单次撷取web数量(可破限)', 20),
             newNumberSetting('撷取单页wenku数量(deving)', 20),
             newSelectSetting('模式', ['常规', '过期', '重翻'], '常规'),
+            newSelectSetting('队列目标', ['站点', 'Daemon'], '站点'),
             newSelectSetting('分段', ['智能', '固定'], '智能'),
             newNumberSetting('智能均分任务上限', 1000),
             newNumberSetting('智能均分章节下限', 5),
@@ -476,6 +477,8 @@
             const smartChapterLimit = getModuleSetting(cfg, '智能均分章节下限') || 5;
             const pageType = TaskUtils.getTypeString(window.location.pathname);
             const mode = getModuleSetting(cfg, '模式') || '常规';
+            const target = getModuleSetting(cfg, '队列目标') || '站点';
+            const daemonTarget = target === 'Daemon';
             const sepMode = getModuleSetting(cfg, '分段') || '智能';
             const r18Bypass = getModuleSetting(cfg, 'R18(需登入)');
             const level = SettingUtils.getTranslateMode(mode);
@@ -496,42 +499,46 @@
                 gpt: item.gpt,
             }));
 
-            // 卷目录：失败重试 3 次（间隔 1s）；GPT 模块的错误文案按上游原文统一冒号收尾
-            const wenkuVolumes = async (novelId) => {
-                for (let attempts = 0; attempts < 3; attempts++) {
-                    try {
-                        const res = await script.fetch(`${window.location.origin}/api/wenku/${novelId}`, r18Bypass);
-                        if (!res.ok) throw new Error('Network response was not ok');
-                        const data = await res.json();
-                        return data.volumeJp.map((v) => v.volumeId);
-                    } catch (error) {
-                        NotificationUtils.showError(`Failed to fetch data for ID ${novelId}, attempt ${attempts + 1}:`);
-                        if (attempts < 2) await new Promise((r) => setTimeout(r, 1000));
-                    }
-                }
-                return [];
-            };
-
             const jobs = [];
+            const daemonBuffer = [];
             let failed = false;
+            // 站点目标：保持旧路径（写 workspace-gpt）；Daemon 目标：只缓冲，末尾一次提交
+            const enqueue = async (tasks) => {
+                if (!Array.isArray(tasks) || tasks.length === 0) return;
+                jobs.push(...tasks);
+                if (daemonTarget) {
+                    daemonBuffer.push(...tasks);
+                    return;
+                }
+                await StorageUtils.addJobs(storeKey, tasks);
+            };
 
             switch (pageType) {
                 case 'wenkus': {
                     // 列表页：每个 /wenku/{id} 链接 → 拉卷目录 → 每卷一个 wenku 任务
-                    await Promise.all(
+                    const batches = await Promise.all(
                         TaskUtils.wenkuIds().map(async (id) => {
-                            const volumes = await wenkuVolumes(id);
-                            volumes.forEach((volumeId) => jobs.push({
+                            const volumes = await fetchWenkuVolumes(id, r18Bypass);
+                            return volumes.map((volumeId) => ({
                                 task: TaskUtils.wenkuLinkBuilder(id, volumeId, level),
                                 description: volumeId,
                             }));
                         })
                     );
-                    await StorageUtils.addJobs(storeKey, jobs);
+                    await enqueue(batches.flat());
                     break;
                 }
                 case 'wenku': {
-                    await clickSiteQueueButtons();
+                    if (!daemonTarget) {
+                        await clickSiteQueueButtons();
+                        break;
+                    }
+                    const novelId = (window.location.pathname.split('/wenku/')[1] || '').split(/[/?#]/)[0];
+                    const volumes = novelId ? await fetchWenkuVolumes(novelId, r18Bypass) : [];
+                    await enqueue(volumes.map((volumeId) => ({
+                        task: TaskUtils.wenkuLinkBuilder(novelId, volumeId, level),
+                        description: volumeId,
+                    })));
                     break;
                 }
                 case 'novels': {
@@ -539,9 +546,7 @@
                         const res = await script.fetch(`${window.location.origin}${TaskUtils.webSearchApi(webLimit)}`, r18Bypass);
                         if (!res.ok) throw new Error('Network response was not ok');
                         const data = await res.json();
-                        const splitJobs = await split(toJobs(data.items));
-                        await StorageUtils.addJobs(storeKey, splitJobs);
-                        jobs.push(...splitJobs);
+                        await enqueue(await split(toJobs(data.items)));
                     } catch (error) {
                         failed = true;
                         NotificationUtils.showError('Failed to fetch web search results.');
@@ -549,25 +554,38 @@
                     break;
                 }
                 case 'novel': {
+                    let novel = null;
                     try {
                         const statsRe = /总计 (\d+) \/ 百度 (\d+) \/ 有道 (\d+) \/ GPT (\d+) \/ Sakura (\d+)/;
                         const statSpan = [...document.querySelectorAll('span.n-text')].find((span) => statsRe.test(span.textContent));
                         if (!statSpan) throw new Error('无法找到统计信息');
                         if (document.title.includes('轻小说机翻机器人')) throw new Error('小说页尚未载入');
                         const matched = statSpan.textContent.match(statsRe);
-                        const novel = {
+                        novel = {
                             url: window.location.pathname.split('/novel')[1],
                             description: document.title,
                             total: matched[1],
                             gpt: matched[4],
                         };
-                        const splitJobs = await split([novel]);
-                        await StorageUtils.addJobs(storeKey, splitJobs);
-                        jobs.push(...splitJobs);
                     } catch (error) {
-                        failed = true;
-                        NotificationUtils.showError(`Failed to fetch data for ${document.title}.`);
+                        // Daemon 目标不依赖详情页统计：拿不到就按整本全区间加入，由 daemon 自己选章
+                        if (!daemonTarget) {
+                            failed = true;
+                            NotificationUtils.showError(`Failed to fetch data for ${document.title}.`);
+                            break;
+                        }
+                        const path = window.location.pathname.split('/novel')[1] || '';
+                        if (!path) {
+                            failed = true;
+                            NotificationUtils.showError(`Failed to fetch data for ${document.title}.`);
+                            break;
+                        }
+                        novel = { url: path, description: document.title, total: 0, gpt: 0 };
                     }
+                    const splitJobs = novel.total
+                        ? await split([novel])
+                        : [{ task: TaskUtils.webLinkBuilder(novel.url, 0, 65536, level), description: novel.description }];
+                    await enqueue(splitJobs);
                     break;
                 }
                 case 'favorite-web': {
@@ -583,8 +601,7 @@
                             const novels = toJobs(data.items);
                             novelCount = novels.length;
                             const tasks = await split(novels);
-                            await StorageUtils.addJobs(storeKey, tasks);
-                            jobs.push(...tasks);
+                            await enqueue(tasks);
                             // 页码文案的 3*page+1/-3 是上游原文（与 pageSize=90 并不一致），钉住
                             NotificationUtils.showSuccess(`成功排队 ${3 * page + 1}-${3 * page + 3}页, 共${novelCount}本小说`);
                         } catch (error) {
@@ -612,14 +629,13 @@
                             novelCount = ids.length;
                             const tasks = [];
                             await Promise.all(ids.map(async (id) => {
-                                const volumes = await wenkuVolumes(id);
+                                const volumes = await fetchWenkuVolumes(id, r18Bypass);
                                 volumes.forEach((volumeId) => tasks.push({
                                     task: TaskUtils.wenkuLinkBuilder(id, volumeId, level),
                                     description: volumeId,
                                 }));
                             }));
-                            await StorageUtils.addJobs(storeKey, tasks);
-                            jobs.push(...tasks);
+                            await enqueue(tasks);
                             NotificationUtils.showSuccess(`成功排队 ${3 * page + 1}-${3 * page + 3}页, 共${tasks.length}本小说`);
                         } catch (error) {
                             console.log(error);
@@ -636,8 +652,100 @@
                 default: { }
             }
             if (failed) return;
+            if (daemonTarget) {
+                if (daemonBuffer.length === 0) {
+                    NotificationUtils.showWarning('没有可加入 Daemon 的任务。');
+                    return;
+                }
+                const base = daemonBase();
+                if (!base) {
+                    NotificationUtils.showError('未配置 Daemon 地址（Daemon 连接模块）');
+                    return;
+                }
+                try {
+                    const r = await daemonAddTasks(base, daemonBuffer, { top: false, source: 'userscript' });
+                    const skipped = r.unsupported.length;
+                    NotificationUtils.showSuccess(`已加入 Daemon 队列：新增 ${r.added} 个，已存在 ${r.existing} 个${skipped ? `，跳过 ${skipped} 个` : ''}。`);
+                    if (skipped > 0) {
+                        NotificationUtils.showWarning(`Daemon 跳过：${r.unsupported.slice(0, 3).map((x) => `${x.task}（${x.reason}）`).join('；')}`);
+                    }
+                } catch (e) {
+                    NotificationUtils.showError(`加入 Daemon 队列失败：${(e && e.message) || e}`);
+                }
+                return;
+            }
             const uniqueBooks = new Set(jobs.map((j) => j.description));
             NotificationUtils.showSuccess(`排队成功 : 共 ${uniqueBooks.size} 本小说, 均分 ${jobs.length} 分段.`);
+        },
+    };
+
+    const moduleDaemonQueueAdd = {
+        name: '加入 Daemon 队列',
+        type: 'onclick',
+        whitelist: ['/novel', '/wenku', '/workspace'],
+        settings: [
+            newTextareaSetting('任务串（留空=当前页）', ''),
+            newStringSetting('说明', ''),
+            newSelectSetting('档位', ['常规', '过期', '重翻'], '常规'),
+            newBooleanSetting('置顶', false),
+            newStringSetting('bind', 'none'),
+        ],
+        run: async function (cfg) {
+            const base = daemonBase();
+            if (!base) {
+                NotificationUtils.showError('未配置 Daemon 地址（Daemon 连接模块）');
+                return;
+            }
+            const level = SettingUtils.getTranslateMode(getModuleSetting(cfg, '档位') || '常规');
+            const common = String(getModuleSetting(cfg, '说明') || '').trim();
+            const raw = String(getModuleSetting(cfg, '任务串（留空=当前页）') || '').trim();
+            const tasks = [];
+            if (raw) {
+                for (const line of raw.split(/\r?\n/)) {
+                    const text = line.trim();
+                    if (!text) continue;
+                    const at = text.indexOf(' | ');
+                    const task = at >= 0 ? text.slice(0, at).trim() : text;
+                    const description = at >= 0 ? text.slice(at + 3).trim() : common;
+                    if (task) tasks.push({ task, description });
+                }
+            } else {
+                const pageType = TaskUtils.getTypeString(window.location.pathname);
+                if (pageType === 'novel') {
+                    const path = window.location.pathname.split('/novel')[1] || '';
+                    if (path) {
+                        tasks.push({
+                            task: TaskUtils.webLinkBuilder(path, 0, 65536, level),
+                            description: common || document.title,
+                        });
+                    }
+                } else if (pageType === 'wenku' || pageType === 'wenkus') {
+                    const ids = pageType === 'wenku'
+                        ? [(window.location.pathname.split('/wenku/')[1] || '').split(/[/?#]/)[0]].filter(Boolean)
+                        : TaskUtils.wenkuIds();
+                    for (const id of ids) {
+                        const volumes = await fetchWenkuVolumes(id, true);
+                        volumes.forEach((volumeId) => tasks.push({
+                            task: TaskUtils.wenkuLinkBuilder(id, volumeId, level),
+                            description: common || volumeId,
+                        }));
+                    }
+                }
+                if (tasks.length === 0) {
+                    NotificationUtils.showError('当前页没有可加入的任务；请填任务串（每行一个）。');
+                    return;
+                }
+            }
+            try {
+                const r = await daemonAddTasks(base, tasks, { top: getModuleSetting(cfg, '置顶') === true, source: 'userscript' });
+                const skipped = r.unsupported.length;
+                NotificationUtils.showSuccess(`已加入 Daemon 队列：新增 ${r.added} 个，已存在 ${r.existing} 个${skipped ? `，跳过 ${skipped} 个` : ''}。`);
+                if (skipped > 0) {
+                    NotificationUtils.showWarning(`Daemon 跳过：${r.unsupported.slice(0, 3).map((x) => `${x.task}（${x.reason}）`).join('；')}`);
+                }
+            } catch (e) {
+                NotificationUtils.showError(`加入 Daemon 队列失败：${(e && e.message) || e}`);
+            }
         },
     };
 
@@ -1920,6 +2028,59 @@
             return await res.json();
         } catch (e) { return null; } finally { clearTimeout(timer); }
     };
+    // Daemon 地址：统一取「Daemon 连接」模块；旧配置/单测里没有该模块时回落到默认端口
+    const daemonBase = () => {
+        const box = window._NTRToolBox;
+        const mod = box && box.configuration && Array.isArray(box.configuration.modules)
+            ? box.configuration.modules.find((m) => m && m.name === 'Daemon 连接')
+            : null;
+        return String(getModuleSetting(mod, 'Daemon 地址') || 'http://127.0.0.1:7331').trim().replace(/\/$/, '');
+    };
+    const daemonLnaHint = (e) => (e instanceof TypeError && window.location.protocol === 'https:')
+        ? '；HTTPS 页面若被浏览器拦（Failed to fetch），在地址栏允许本站的本地网络访问权限'
+        : '';
+    // 浏览器 → daemon 原生队列：不写站点 localStorage；按 500 条分批，避免单请求过大
+    const daemonAddTasks = async (base, jobs, { top = false, source = 'userscript' } = {}) => {
+        const list = (Array.isArray(jobs) ? jobs : [])
+            .map((job) => (typeof job === 'string'
+                ? { task: job, description: '' }
+                : { task: String((job && job.task) || ''), description: String((job && job.description) || '') }))
+            .filter((job) => job.task);
+        const result = { ok: true, added: 0, existing: 0, unsupported: [] };
+        if (list.length === 0) return result;
+        const ping = await daemonProbe(base);
+        if (!ping || !ping.ok) {
+            const err = new Error(`daemon 不可达（${base}）：是否在跑？node daemon/index.mjs serve${daemonLnaHint(new TypeError())}`);
+            err.code = 'offline';
+            throw err;
+        }
+        for (let offset = 0; offset < list.length; offset += 500) {
+            const chunk = list.slice(offset, offset + 500);
+            const ctrl = new AbortController();
+            const timer = setTimeout(() => ctrl.abort(), 15000);
+            try {
+                const res = await fetch(`${base}/workspace/control`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ action: 'add', tasks: chunk, top: top === true, source }),
+                    signal: ctrl.signal,
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok || data.ok === false) throw new Error(data.error || `HTTP ${res.status}`);
+                const r = data.result || {};
+                result.added += Number(r.added) || 0;
+                result.existing += Number(r.existing) || 0;
+                if (Array.isArray(r.unsupported)) result.unsupported.push(...r.unsupported);
+            } catch (e) {
+                if (e && e.name === 'AbortError') throw new Error('daemon 入队超时（15s）');
+                if (e instanceof TypeError) e.message += daemonLnaHint(e);
+                throw e;
+            } finally {
+                clearTimeout(timer);
+            }
+        }
+        return result;
+    };
     const daemonSetStatus = (cfg, text) => {
         const s = ((cfg && cfg.settings) || []).find((x) => x && x.name === '连接状态');
         if (s) s.value = text;
@@ -2358,9 +2519,6 @@
     // skipWorkspace：自动同步里凭据与工作区快照分开判脏，避免一次 tick 推两遍
     const daemonPushCredentials = async (cfg, { silent = false, auto = false, skipWorkspace = false } = {}) => {
         const base = (getModuleSetting(cfg, 'Daemon 地址') || '').trim().replace(/\/$/, '');
-        const lnaHintOf = (e) => (e instanceof TypeError && window.location.protocol === 'https:')
-            ? '；HTTPS 页面若被浏览器拦（Failed to fetch），在地址栏允许本站的本地网络访问权限'
-            : '';
         if (!base) {
             daemonSetStatus(cfg, '未配置');
             if (!silent) NotificationUtils.showError('未配置 Daemon 地址（如 http://127.0.0.1:7331）');
@@ -2370,7 +2528,7 @@
         if (!ping || !ping.ok) {
             daemonSetStatus(cfg, '离线');
             if (window._NTRToolBox && typeof window._NTRToolBox.refreshDaemonGlance === 'function') window._NTRToolBox.refreshDaemonGlance(true);
-            if (!silent) NotificationUtils.showError(`daemon 不可达（${base}）：是否在跑？node daemon/index.mjs serve${lnaHintOf(new TypeError())}`);
+            if (!silent) NotificationUtils.showError(`daemon 不可达（${base}）：是否在跑？node daemon/index.mjs serve${daemonLnaHint(new TypeError())}`);
             return { ok: false, error: 'offline' };
         }
         const token = daemonReadToken();
@@ -2398,7 +2556,7 @@
             if (!silent) NotificationUtils.showSuccess(`已同步到 Daemon（${ping.version || 'daemon'}）：凭据 + ${workers.length} 个翻译器${wsTail}`);
             return { ok: true, version: ping.version || '', workers: workers.length, fingerprint: fp, workspace: ws };
         } catch (e) {
-            if (!silent) NotificationUtils.showError(`同步失败：${(e && e.message) || e}（daemon 是否在跑？node daemon/index.mjs serve${lnaHintOf(e)}）`);
+            if (!silent) NotificationUtils.showError(`同步失败：${(e && e.message) || e}（daemon 是否在跑？node daemon/index.mjs serve${daemonLnaHint(e)}）`);
             return { ok: false, error: String((e && e.message) || e) };
         }
     };
@@ -2575,6 +2733,7 @@
         moduleLaunchTranslator,
         moduleQueueSakuraV2,
         moduleQueueGPTV2,
+        moduleDaemonQueueAdd,
         moduleAutoRetry,
         moduleClearJobs,
         moduleFillGlossary,
@@ -2747,6 +2906,24 @@
             });
         }
     }
+
+    // 文库卷目录（站点接口）：失败重试 3 次（间隔 1s）；排队GPT v2 与「加入 Daemon 队列」共用
+    const fetchWenkuVolumes = async (novelId, r18Bypass = true) => {
+        for (let attempts = 0; attempts < 3; attempts++) {
+            try {
+                const res = await script.fetch(`${window.location.origin}/api/wenku/${novelId}`, r18Bypass);
+                if (!res.ok) throw new Error('Network response was not ok');
+                const data = await res.json();
+                return (Array.isArray(data.volumeJp) ? data.volumeJp : [])
+                    .map((v) => v && v.volumeId)
+                    .filter(Boolean);
+            } catch (error) {
+                NotificationUtils.showError(`Failed to fetch data for ID ${novelId}, attempt ${attempts + 1}:`);
+                if (attempts < 2) await new Promise((r) => setTimeout(r, 1000));
+            }
+        }
+        return [];
+    };
 
     // -----------------------------------
     // Glossary Engine (移植 KeywordGacha module/{Text,PromptBuilder,Response,Filter,Engine})
