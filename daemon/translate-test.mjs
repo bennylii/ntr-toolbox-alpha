@@ -365,6 +365,25 @@ await t('truncateContextPairs：从最新往前、整段、按原文+译文总�
   assert.equal(T.truncateContextPairs(pairs, 8).length, 2);
   assert.equal(T.truncateContextPairs(pairs, 3).length, 0, '最新一段超预算就停');
 });
+await t('truncateContextPairs：maxCount 段数封顶（预算变单段上限；0 = 旧纯预算语义）', () => {
+  const pairs = [
+    { source: ['aa'], translation: ['甲甲'] },   // 6
+    { source: ['bb'], translation: ['乙乙'] },   // 6
+    { source: ['cc'], translation: ['丙丙'] },   // 6
+  ];
+  const got = T.truncateContextPairs(pairs, 100, 2);
+  assert.equal(got.length, 2, '最多两段');
+  assert.deepEqual(got, [pairs[1], pairs[2]], '取最新的两段');
+  assert.deepEqual(T.truncateContextPairs(pairs, 100, 1), [pairs[2]]);
+  assert.equal(T.truncateContextPairs(pairs, 100, 0).length, 3, '0 = 不限段数');
+  assert.equal(T.truncateContextPairs(pairs, 8, 2).length, 2, '段数模式用单段预算：两段 4+4 都装得下');
+  assert.equal(T.truncateContextPairs(pairs, 3, 2).length, 0, '最新一段自身超单段预算即停');
+});
+await t('activeGlossaryPairs：只激活正文命中的条目（提示词与缓存键共用）', () => {
+  const pairs = T.activeGlossaryPairs({ アリス: '爱丽丝', ボブ: '鲍勃' }, ['アリスが来た']);
+  assert.deepEqual(pairs, [['アリス', '爱丽丝']]);
+  assert.deepEqual(T.activeGlossaryPairs({ アリス: '爱丽丝' }, []), []);
+});
 await t('buildTranslateMessages：前文成对 user/assistant，位于当前 #编号 user 之前；行首 # 转全角', () => {
   const messages = T.buildTranslateMessages(['当前'], {}, {
     contextPairs: [{ source: ['#前文'], translation: ['#译文'] }],
@@ -443,6 +462,136 @@ await t('逐段串行提交前段原文+译文；下一章首段不带上一章'
   assert.deepEqual(uploads.map((u) => u.paragraphsZh), [['译一', '译二'], ['译三', '译四']]);
   store.close();
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+console.log('== 管线 sakura 上下文窗口：前 2 段 + 后 1 段 / 术语表进缓存键 ==');
+const tick = (ms) => new Promise((r) => setTimeout(r, ms));
+const makeTr = async (key, paragraphs, extra = {}) => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const { Store } = await import(pathToFileURL(path.join(here, 'store.mjs')).href);
+  const { TranslationPipeline } = await import(pathToFileURL(path.join(here, 'translate-pipeline.mjs')).href);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ntr-tr-win-'));
+  const store = new Store(path.join(dir, 't.db'));
+  store.upsertBook({ key, kind: 'web', providerId: 'v', novelId: '1', title: 't', sourceLanguage: 'JA' });
+  const calls = [];
+  const uploads = [];
+  let glossary = extra.glossary || {};
+  let inflight = 0;
+  let peak = 0;
+  const fakeClient = {
+    async getNovel() { return { title: 't' }; },
+    async getTranslateTasks() {
+      return [{ glossaryUuid: 'g', toc: (extra.chapters || [{ chapterId: 'c1' }]).map((c) => ({ ...c, glossaryUuid: undefined })) }];
+    },
+    async getChapterTask(book, chapterId) {
+      const p = extra.byChapter ? extra.byChapter[chapterId] : paragraphs;
+      if (extra.delayChapter) await tick(extra.delayChapter);
+      return { chapterId, glossary: { ...glossary }, glossaryId: 'g', paragraphJp: p };
+    },
+    async uploadChapter(book, chapterId, payload) { uploads.push({ chapterId, paragraphsZh: payload.paragraphsZh }); },
+  };
+  const scheduler = {
+    workers: extra.workers || [],
+    async call(messages, opts) {
+      calls.push({ messages, workerId: opts && opts.workerId });
+      inflight += 1;
+      peak = Math.max(peak, inflight);
+      try {
+        if (extra.delayCall) await tick(extra.delayCall);
+        const final = messages[messages.length - 1].content;
+        const src = final.split('\n').filter((x) => /^#\d+:/.test(x)).map((x) => x.replace(/^#\d+:/, ''));
+        const render = extra.translate || ((s, i) => '译' + s);
+        return { ok: true, content: src.map((s, i) => '#' + (i + 1) + ':' + render(s, i)).join('\n') };
+      } finally { inflight -= 1; }
+    },
+    takeUsage() { return { requests: calls.length, promptTokens: 0, completionTokens: 0 }; },
+  };
+  const pipeline = new TranslationPipeline({ store, makeClient: () => fakeClient, scheduler, log: { log() { }, error() { } } });
+  const run = (options) => pipeline.runBook(key, { options });
+  return {
+    store, calls, uploads, run,
+    peak: () => peak,
+    setGlossary(next) { glossary = next; },
+    close() { store.close(); fs.rmSync(dir, { recursive: true, force: true }); },
+  };
+};
+await t('前文最多 2 段、后文取下 1 段原文；段缓存键随上下文变化', async () => {
+  const h = await makeTr('web:w/1', ['一', '二', '三', '四']);
+  const base = { translatorId: 'gpt', level: 'all', segmentMode: 'sakura', segLength: 1, prevSegLength: 100, prevSegCount: 2, nextSegCount: 1, concurrency: 1 };
+  await h.run(base);
+  assert.equal(h.calls.length, 4, '四行四段');
+  const final = (i) => h.calls[i].messages[h.calls[i].messages.length - 1].content;
+  assert.equal(h.calls[0].messages.length, 2, '首段无前文');
+  assert.ok(final(0).includes('【参考下文】') && final(0).includes('二'), '首段带下一段原文');
+  assert.deepEqual(h.calls[1].messages.slice(1, 3).map((m) => [m.role, m.content]), [['user', '一'], ['assistant', '译一']]);
+  assert.ok(final(1).includes('【参考下文】') && final(1).includes('三'), '第二段后文是第三段');
+  assert.deepEqual(h.calls[2].messages.slice(1, 5).map((m) => [m.role, m.content]),
+    [['user', '一'], ['assistant', '译一'], ['user', '二'], ['assistant', '译二']], '第三段带两段前文');
+  assert.deepEqual(h.calls[3].messages.slice(1, 5).map((m) => [m.role, m.content]),
+    [['user', '二'], ['assistant', '译二'], ['user', '三'], ['assistant', '译三']], '第四段取最新两段');
+  assert.ok(!final(3).includes('【参考下文】'), '末段无后文');
+
+  h.store.db.prepare('DELETE FROM progress WHERE bookKey = ?').run('web:w/1');
+  h.calls.length = 0;
+  await h.run(base);
+  assert.equal(h.calls.length, 0, '上下文不变 → 全部命中缓存');
+
+  h.store.db.prepare('DELETE FROM progress WHERE bookKey = ?').run('web:w/1');
+  h.calls.length = 0;
+  await h.run({ ...base, nextSegCount: 0 });
+  assert.equal(h.calls.length, 3, '关掉后文 → 只有原本带后文的三段 miss');
+  h.close();
+});
+await t('章级并行：主/并行端点各领一章，章内仍串行，前后文不串章', async () => {
+  const h = await makeTr('web:par/1', null, {
+    chapters: [{ chapterId: 'c1' }, { chapterId: 'c2' }, { chapterId: 'c3' }],
+    byChapter: { c1: ['c1-a', 'c1-b'], c2: ['c2-a', 'c2-b'], c3: ['c3-a', 'c3-b'] },
+    delayChapter: 5, delayCall: 5,
+    workers: [{ id: 'A' }, { id: 'B' }],
+    translate: () => '中文',
+  });
+  h.store.setConfig('workers', [{ id: 'A' }, { id: 'B' }]);
+  const opts = { translatorId: 'gpt', level: 'all', segmentMode: 'sakura', segLength: 1, prevSegLength: 100, prevSegCount: 2, nextSegCount: 0, concurrency: 1, workerId: 'A', secondaryWorkerId: 'B' };
+  await h.run(opts);
+  assert.equal(h.calls.length, 6, '三章 × 两段');
+  assert.equal(h.peak(), 2, '两条 lane 同时在途');
+  const workers = new Set(h.calls.map((c) => c.workerId));
+  assert.deepEqual([...workers].sort(), ['A', 'B'], '两条 lane 各用各的端点');
+  assert.equal(h.uploads.length, 3);
+  assert.deepEqual(h.uploads.map((u) => u.chapterId).sort(), ['c1', 'c2', 'c3']);
+  // 每章首段的请求不含前文对照；章内第二段带本章第一段
+  for (const chapter of ['c1', 'c2', 'c3']) {
+    const mine = h.calls.filter((c) => c.messages[0].content !== undefined && c.messages[c.messages.length - 1].content.includes('#' + 1 + ':' + chapter + '-a'));
+    assert.equal(mine.length, 1, chapter + ' 首段请求唯一');
+    assert.ok(!mine[0].messages[mine[0].messages.length - 1].content.includes('前文原文与译文对照'), chapter + ' 首段无前文');
+    const second = h.calls.find((c) => c.messages[c.messages.length - 1].content.includes('#1:' + chapter + '-b'));
+    assert.ok(second, chapter + ' 第二段有请求');
+    assert.deepEqual(second.messages.slice(1, 3).map((m) => [m.role, m.content]),
+      [['user', chapter + '-a'], ['assistant', '中文']], chapter + ' 章内前文来自本章');
+  }
+  h.close();
+});
+await t('术语表进段缓存键：命中词变化才重译，未命中段仍复用', async () => {
+  const h = await makeTr('web:gl/1', ['アリスが来た', 'こんにちは'], { glossary: { 'アリス': '爱丽丝' }, translate: () => '中文' });
+  const base = { translatorId: 'gpt', level: 'all', segmentMode: 'sakura', segLength: 1, prevSegLength: 100, prevSegCount: 2, nextSegCount: 0, concurrency: 1 };
+  await h.run(base);
+  assert.equal(h.calls.length, 2);
+  assert.ok(h.calls[0].messages[h.calls[0].messages.length - 1].content.includes('アリス => 爱丽丝'));
+
+  h.store.db.prepare('DELETE FROM progress WHERE bookKey = ?').run('web:gl/1');
+  h.calls.length = 0;
+  await h.run(base);
+  assert.equal(h.calls.length, 0, '术语表不变 → 命中缓存');
+
+  h.store.db.prepare('DELETE FROM progress WHERE bookKey = ?').run('web:gl/1');
+  h.calls.length = 0;
+  h.setGlossary({ 'アリス': '艾丽丝' });
+  await h.run(base);
+  assert.equal(h.calls.length, 1, '只有命中术语的那一段 miss');
+  assert.ok(h.calls[0].messages[h.calls[0].messages.length - 1].content.includes('アリス => 艾丽丝'));
+  assert.ok(h.calls[0].messages[h.calls[0].messages.length - 1].content.includes('#1:アリスが来た'));
+  h.close();
 });
 
 console.log('== 管线 sync 档：无爬虫钩子时仍让站点服务端抓源 ==');

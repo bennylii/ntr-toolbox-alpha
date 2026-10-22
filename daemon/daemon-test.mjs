@@ -122,6 +122,18 @@ await t('Sakura 式分段（真实 mock 线格式）：第 2 段起带前段原�
   assert.equal(stats.lastChapterUpload.count, 6, '上传段数仍为原段落数');
 });
 
+console.log('== 术语表进翻译请求（chapter-task.glossary 非空） ==');
+await t('runBook：命中正文的术语以「词 => 译」进入 LLM 请求', async () => {
+  const book = `mock-trans-gloss-${RUN}`;
+  const key = `web:mock/${book}`;
+  store.upsertBook({ key, kind: 'web', providerId: 'mock', novelId: book, origin: MOCK, title: '' });
+  const r = await mkPipeline({ level: 'all', startIndex: 0, endIndex: 1 }).runBook(key);
+  assert.equal(r.stats.uploaded, 1, JSON.stringify(r.stats));
+  const stats = await fetch(`${MOCK}/__stats`).then((res) => res.json());
+  const rec = (stats.translateLog || []).slice(-1)[0];
+  assert.equal(rec.glossaryLines, 1, '术语表行进入请求：' + JSON.stringify(rec));
+});
+
 console.log('== 断点续跑：maxChapters 中途停止 → 再跑只补剩余 ==');
 await t('首个半程：只上传 1 章（停止时后续章不进入）', async () => {
   store.upsertBook({ key: `web:mock/${TRANS_R_BOOK}`, kind: 'web', providerId: 'mock', novelId: TRANS_R_BOOK, origin: MOCK, title: '' });
@@ -1985,6 +1997,9 @@ await t('/workspace 初始：空队列、默认分段/上下文、/ping.pendingW
   assert.equal(st.config.segLength, 1500);
   assert.equal(st.config.segMaxLines, 20, '工作区 Sakura 默认每段最多 20 行');
   assert.equal(st.config.prevSegLength, 3000, '前文预算按原文+译文合计，默认 3000');
+  assert.equal(st.config.prevSegCount, 2, '前文对照最多 2 段');
+  assert.equal(st.config.nextSegCount, 1, '后文参考 1 段');
+  assert.equal(st.config.secondaryWorkerId, '', '并行端点默认关闭');
   assert.equal(st.config.autoImport, true);
   const ping = await fetch(`${C}/ping`).then((r) => r.json());
   assert.equal(ping.pendingWorkspace, false);
@@ -2034,18 +2049,20 @@ await t('手动同步：/workspace/request → /ping.pendingWorkspace=true → �
   ping = await fetch(`${C}/ping`).then((r) => r.json());
   assert.equal(ping.pendingWorkspace, false, '收到快照后清位');
 });
-await t('配置：segLength 最小 100、segMaxLines 1..200、prevSegLength 可为 0、autoImport 开关', async () => {
-  const r = await wsPost('/workspace/config', { segLength: 5, segMaxLines: 0, prevSegLength: -1, autoImport: false });
+await t('配置：segLength 最小 100、segMaxLines 1..200、prevSegLength 可为 0、段数 0..20、autoImport 开关', async () => {
+  const r = await wsPost('/workspace/config', { segLength: 5, segMaxLines: 0, prevSegLength: -1, prevSegCount: -1, nextSegCount: 99, autoImport: false });
   assert.equal(r.status, 200, JSON.stringify(r.data));
   assert.equal(r.data.config.segLength, 100);
   assert.equal(r.data.config.segMaxLines, 1);
   assert.equal(r.data.config.prevSegLength, 0);
+  assert.equal(r.data.config.prevSegCount, 0);
+  assert.equal(r.data.config.nextSegCount, 20);
   assert.equal(r.data.config.autoImport, false);
   const r2 = await wsPost('/workspace/config', { segMaxLines: 9999 });
   assert.equal(r2.data.config.segMaxLines, 200);
   const st = await wsGet();
   assert.equal(st.config.segLength, 100);
-  await wsPost('/workspace/config', { segLength: 1500, segMaxLines: 20, prevSegLength: 3000, autoImport: true });
+  await wsPost('/workspace/config', { segLength: 1500, segMaxLines: 20, prevSegLength: 3000, prevSegCount: 2, nextSegCount: 1, autoImport: true });
 });
 await t('控制面：重试/置顶/置底/删除；运行中删除 400', async () => {
   store.updateWorkspaceJob(WS_TASK, { state: 'failed', error: 'mock fail' });
@@ -2316,6 +2333,7 @@ await t('/ui：端点池 + 翻译/Agent/工作区三个端点下拉；端点编�
   assert.ok(html.includes('id="pool-list"') && html.includes('id="bulk-models"') && html.includes('id="pool-save"'), '端点池区块');
   assert.ok(html.includes('端点池') && !html.includes('翻译器池'), '池的标题改叫端点池');
   assert.ok(html.includes('id="llm-worker"') && html.includes('id="ag-worker"') && html.includes('id="ws-worker"'), '三个端点下拉');
+  assert.ok(html.includes('id="ws-worker2"') && html.includes('id="ws-prevcount"') && html.includes('id="ws-nextcount"'), '工作区并行端点与前后文段数输入');
   assert.ok(!html.includes("mkSel('role'") && !html.includes('用途：'), '端点卡片不再有用途下拉');
   assert.ok(!html.includes('id="pool-tl"') && !html.includes('id="pool-ag"'), '旧的两个池字段集应已删除');
   assert.ok(!html.includes('id="ag-clear"'), '「清空助手池」按钮应已删除');
@@ -2371,6 +2389,28 @@ await t('/workspace：返回端点池与当前选择；工作区端点覆盖可�
     assert.equal(off.data.ok, true, '停用的端点也能测：' + JSON.stringify(off.data));
     const miss = await wsPost('/workspace/test-worker', { id: '不存在' });
     assert.equal(miss.status, 404, String(miss.status));
+    // 并行端点：必须在池里、不同于主端点；启用时把 maxInFlight 1→2
+    store.setConfig('workerOff', {});
+    store.setConfig('llm', { ...(store.getConfig('llm') || {}), workerId: 'ws-t0', maxInFlight: 1 });
+    await wsPost('/workspace/config', { workerId: 'ws-t0' });
+    const same = await wsPost('/workspace/config', { secondaryWorkerId: 'ws-t0' });
+    assert.equal(same.status, 400, '并行端点不能与主端点相同：' + JSON.stringify(same));
+    const ghost2 = await wsPost('/workspace/config', { secondaryWorkerId: '不存在' });
+    assert.equal(ghost2.status, 400, '并行端点必须在池里');
+    const par = await wsPost('/workspace/config', { secondaryWorkerId: 'ws-t1' });
+    assert.equal(par.data.ok, true, JSON.stringify(par.data));
+    assert.equal(par.data.config.secondaryWorkerId, 'ws-t1');
+    assert.deepEqual(par.data.llmAdjusted, { from: 1, to: 2 });
+    assert.equal(store.getConfig('llm').maxInFlight, 2, '并发上限自动提到 2');
+    const st2 = await wsGet();
+    assert.equal(st2.config.secondaryWorkerId, 'ws-t1');
+    await wsPost('/workspace/config', { secondaryWorkerId: '' });
+    assert.equal(wsRunner.getConfig().secondaryWorkerId, '');
+    // 停用并行端点后由 sanitizeSelections 清空
+    await wsPost('/workspace/config', { secondaryWorkerId: 'ws-t1' });
+    store.setConfig('workerOff', { 'ws-t1': true });
+    await wsPost('/workspace/config', { autoImport: true });
+    assert.equal(wsRunner.getConfig().secondaryWorkerId, '', '端点停用后自动清空并行端点');
   } finally {
     store.setConfig('workers', savedPool[0]);
     store.setConfig('workerOff', savedPool[1]);

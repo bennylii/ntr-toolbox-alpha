@@ -2,6 +2,22 @@
 
 All notable changes 按版本记录；版本号跟随油猴脚本 `@version`。
 
+## 未发布（daemon v0.8.0-alpha.4）
+
+本轮只改 daemon 控制台/工作区（油猴脚本 `@version` 仍为 `v0.8.0-alpha.3`，构建流程照旧）。
+
+### daemon：工作区并行端点（章级）+ 前文 2 段/后文 1 段 + 重试清 need-auth + 术语表缓存键
+
+用户实机反馈：① 队列可以维持串行，但一个端点（gemini-pro-low）太慢，希望任务内再加一个同时运行的端点；② 前文对照只要前两段、后一段，不要出现「对照 4 段」；③ 重试后 `need-auth: 401 未授权…` 一直留在进度格；另在确认「术语表在翻译器里是否生效」时发现缓存键缺口。
+
+- **并行端点（章级，队列仍串行）**：运行控制新增 `#ws-worker2`（`config.workspace.secondaryWorkerId`，空 = 不启用）。启用后同一任务的两章由主端点与并行端点各跑一条 lane，共享章节游标；**章内仍严格串行**（Sakura `prevPairs` 每章重置，跨章并行安全），`beforeChapter` 爬虫钩子用 promise 链串行化。任一条 lane 抛错（如 401）时另一条跑完当前章再退出（`Promise.allSettled`），全部收尾后才抛，避免书锁提前释放。保存时校验「必须是启用池里且不同于主端点」，且全局并发上限为 1 时自动提到 2（响应 `llmAdjusted:{from:1,to:2}`，控制台 toast 说明），否则调度器不会真正同时发请求。任务与任务之间、书锁语义完全不变。
+- **前文最多 2 段 + 后文 1 段**：`truncateContextPairs` 新增 `maxCount`——有段数上限时 `prevSegLength` 变为**单段预算**（超预算即停，不借更旧段；不再出现合计 3000 只装得下 1 段的「对照 4 段」问题）；`prevSegCount` 默认 2（0 = 不限段数），`nextSegCount` 默认 1（取本章后续 N 段原文作「【参考下文】」，0 = 关闭）。两个段数都进控制台「分段设置」（0–20），后文进入段缓存键（`|post:…`）。
+- **重试/恢复清掉 need-auth 残留**：`retry`/`retry-all`/`recover` 统一走 `#resetRunState`——`progress.phase='pending'`、清空 `progress.message`/`currentChapter`/`error`，保留 `finished/total` 与 `chapterIndex/segmentIndex`（进度条不倒退，历史日志仍保留当时的 401）。管线进度消息去掉重复的 phase 前缀（`need-auth · 401 未授权：…` 而不是 `need-auth · need-auth: …`）。
+- **术语表对缓存段生效**：新增 `activeGlossaryPairs(glossary, lines)`（提示词与缓存键共用）；段缓存键仅在**本段正文命中术语**时追加 `|gl:<排序后的命中条目>`。术语表改动只让命中词的段重译，未命中段继续命中缓存；不含术语的段与旧键逐字相同。mock 新增非空术语表车道（`mock-trans-gloss*`），daemon-test 端到端断言请求里带 `夏目 => 夏目`（`stats.lastTranslate.glossaryLines`），此前只有提示词单测。
+- **一次性缓存成本**：后文进入缓存键 + 术语命中进入缓存键，升级后已缓存的 Sakura 段首轮会 miss 重译一次（每章最后一段、无术语命中的段除外），不会重复上传已完成章节。
+- **测试**：`translate-test` 35→**40/0**（maxCount 单段预算、后文与缓存键、章级并行峰值 2/主并行端点/章内串行/前后文不串章、术语表缓存键）；`workspace-test` **32/0**（新配置默认与钳制、runBook 透传、retry/retryAll/recover 清残留且保留进度）；`daemon-test` 182→**183/0**（并行端点校验/`llmAdjusted`/`maxInFlight` 落库、`/ui` 新控件、非空术语表端到端）；`tools/.e2e-workspace-gui.js` 45→**52/52**（并行端点下拉与保存、并发上限提示与落库、段数默认 2/1 与改 3/0 后还原）。
+- **文档**：spec-14 增 §3.4「章级并行端点」/§3.5「术语表与段缓存键」、§3.2 段数、§4 配置与重试清残留、§5 控制面、§6 UI、§7.2 任务级并发边界、§8 风险、§9 测试；spec-09 补术语表命中与缓存键；`docs/architecture.md`、`daemon/README.md`、`AGENTS.md`（模块地图 + 三条陷阱）同步。
+
 ## 未发布（v0.8.0-alpha.3-dev）
 
 自 v0.8.0-alpha.2 之后的增量（均已合入 main，未打 tag）：

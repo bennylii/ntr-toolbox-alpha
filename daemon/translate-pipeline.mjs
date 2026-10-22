@@ -8,7 +8,7 @@ import crypto from 'node:crypto';
 import {
   segmentLines, segmentLinesByLength, translateSegment,
   splitEmptyParagraphs, mergeEmptyParagraphs, splitSakuraParagraphs, mergeSakuraParagraphs,
-  collectContextLines, truncateContextPairs,
+  collectContextLines, truncateContextPairs, activeGlossaryPairs,
 } from './translate.mjs';
 import { selectTargets } from './workspace-task.mjs';
 import { LlmScheduler } from './scheduler.mjs';
@@ -91,6 +91,16 @@ export class TranslationPipeline {
     const segLength = Math.max(1, Math.floor(Number(opt.segLength) || 500));
     const segMaxLines = Math.max(0, Math.floor(Number(opt.segMaxLines) || 0));
     const prevSegLength = Math.max(0, Math.floor(Number(opt.prevSegLength) || 0));
+    // 前文对照段数（0 = 不限，只受 prevSegLength 约束）；后文参考段数（0 = 关闭）
+    const prevSegCount = Math.max(0, Math.floor(Number(opt.prevSegCount) || 0));
+    const nextSegCount = Math.max(0, Math.floor(Number(opt.nextSegCount) || 0));
+    // 章级并行端点：同一任务内两章分别由主/并行端点处理（章内仍串行）；失效则退回单 lane
+    const secondaryRaw = String(opt.secondaryWorkerId || '').trim();
+    const secondaryWorkerId = (useSakura && secondaryRaw && secondaryRaw !== workerId
+      && schedulerWorkers.some((w) => w.id === secondaryRaw)) ? secondaryRaw : '';
+    if (secondaryRaw && !secondaryWorkerId && useSakura) {
+      this.log.log(`[llm] 并行端点 ${secondaryRaw} 不可用，章级并行关闭`);
+    }
     const report = (p) => {
       if (typeof progress !== 'function') return;
       try { progress(p); } catch { /* UI 回调异常不能打断翻译 */ }
@@ -171,7 +181,7 @@ export class TranslationPipeline {
         scope: 'plan',
         msg: `计划 ${chaptersTotal} 章（level=${level}${useSakura ? `，sakura 分段 ${segLength} 字/${segMaxLines || '∞'} 行` : ''}；目录共 ${tasks.reduce((n, t) => n + (t.toc || []).length, 0)} 章）`,
       });
-      this.log.log(`[translate] ${book.key}：level=${level}${useSakura ? ` sakura 分段 ${segLength}/${segMaxLines || '∞'}/${prevSegLength}` : ''} 目标 ${targets.length} 章（合计 ${tasks.reduce((n, t) => n + (t.toc || []).length, 0)} 章）`);
+      this.log.log(`[translate] ${book.key}：level=${level}${useSakura ? ` sakura 分段 ${segLength}/${segMaxLines || '∞'}/${prevSegLength}（${prevSegCount}前/${nextSegCount}后）` : ''} 目标 ${targets.length} 章（合计 ${tasks.reduce((n, t) => n + (t.toc || []).length, 0)} 章）`);
 
       // 文本处理链（资源占位符/保留段/替换表/标点；版本参与段缓存键）
       const processor = processorFromStore(this.store, bookKey, opt.processors || {});
@@ -185,19 +195,26 @@ export class TranslationPipeline {
       });
       if (rendered.warnings.length > 0) this.log.log(`[prompt] ${rendered.warnings.join('；')}`);
 
-      const call = (messages) => { requests += 1; return this.scheduler.call(messages, { signal, workerId }); };
+      // 章级并行：每条 lane 绑定一个端点，共享章节游标；章内仍串行（sakura 的 prevPairs 每章重置）。
+      // beforeChapter 可能调外部爬虫（不保证可重入），用 promise 链串行化。
+      let prepChain = Promise.resolve();
+      const withPrepLock = (fn) => {
+        const run = prepChain.then(fn, fn);
+        prepChain = run.then(() => {}, () => {});
+        return run;
+      };
 
-      for (const [chapterIndex, target] of targets.entries()) {
-        if (shouldStop()) break;
+      const processChapter = async (chapterIndex, target, laneWorkerId) => {
         const chapterKey = target.volumeId ? `${target.volumeId}/${target.chapterId}` : target.chapterId;
         const chapterLabel = target.titleJp || target.chapterId;
+        const call = (messages) => { requests += 1; return this.scheduler.call(messages, { signal, workerId: laneWorkerId }); };
 
         // 断点续跑：该章已按同一 glossaryUuid 完成 → 跳过
         const prog = this.store.getProgress(bookKey, chapterKey);
         if (prog && prog.state === 'done' && prog.glossaryUuid === target.glossaryUuid) {
           skipped += 1;
           report({ ...baseProgress(), chapterIndex: chapterIndex + 1, currentChapter: chapterLabel, message: `跳过 ${chapterLabel}（断点已完成）` });
-          continue;
+          return;
         }
 
         try {
@@ -210,7 +227,7 @@ export class TranslationPipeline {
           // 浏览器爬虫：先确保站点已有该章源文；返回 sync=true 时让站点服务端抓源
           let chapterSync = false;
           if (typeof beforeChapter === 'function') {
-            const prep = await beforeChapter({ book, client, target, chapterIndex, chaptersTotal, signal, log: emitLog });
+            const prep = await withPrepLock(() => beforeChapter({ book, client, target, chapterIndex, chaptersTotal, signal, log: emitLog }));
             chapterSync = Boolean(prep && prep.sync === true);
           } else if (opt.syncSource === true) {
             // 没有爬虫钩子时，sync 档仍要站点服务端抓源（旧工作区的 syncSource 语义）
@@ -222,16 +239,18 @@ export class TranslationPipeline {
             this.store.setProgress(bookKey, chapterKey, { glossaryUuid: target.glossaryUuid, state: 'done' });
             skipped += 1;
             report({ ...baseProgress(), chapterIndex: chapterIndex + 1, currentChapter: chapterLabel, message: `跳过 ${chapterLabel}（站点已有当前术语表译文）` });
-            continue;
+            return;
           }
           const paragraphs = dto.paragraphJp || [];
           if (paragraphs.length === 0) {
             skipped += 1;
             report({ ...baseProgress(), chapterIndex: chapterIndex + 1, currentChapter: chapterLabel, message: `跳过 ${chapterLabel}（空章）` });
-            continue;
+            return;
           }
           // 空段预过滤（GPT）/ 空段+<图片> 预过滤（Sakura 旧工作区）；提交前原位回填
           const { filled } = useSakura ? splitSakuraParagraphs(paragraphs) : splitEmptyParagraphs(paragraphs);
+          // 本章术语表（chapter-task 快照）；激活判定与段缓存键共用同一过滤
+          const glossary = (dto.glossary && Object.keys(dto.glossary).length > 0) ? dto.glossary : {};
 
           // 分段 → 逐段翻译（sakura 强制串行；gpt 可并发）
           const segments = useSakura
@@ -262,14 +281,20 @@ export class TranslationPipeline {
               // 参考上文/下文（仅 GPT 模式）：按本章原位收集（LG 的句末标点门槛语义）
               let preceding = [];
               let following = [];
+              let followingSegCount = 0;
               if (!useSakura && (contextBefore > 0 || contextAfter > 0)) {
                 const segStart = segOffsets[index];
                 const got = collectContextLines(filled, { start: segStart, end: segStart + seg.length }, { before: contextBefore, after: contextAfter });
                 preceding = got.preceding.map((line) => processor.pre(line).text);
                 following = got.following.map((line) => processor.pre(line).text);
+              } else if (useSakura && nextSegCount > 0) {
+                // 后文：本章后续 N 段原文（最后一段自然为空），只用于理解语境
+                const rest = segments.slice(index + 1, index + 1 + nextSegCount);
+                followingSegCount = rest.length;
+                following = rest.flat().map((line) => processor.pre(line).text);
               }
-              // Sakura 式关联上下文：前序分段原文+译文成对，从最新分段向前按字符预算整段截断
-              const contextPairs = useSakura ? truncateContextPairs(prevPairs, prevSegLength) : undefined;
+              // Sakura 式关联上下文：前序分段原文+译文成对，从最新分段向前按段数/单段预算整段截断
+              const contextPairs = useSakura ? truncateContextPairs(prevPairs, prevSegLength, prevSegCount) : undefined;
               // 上下文参与段缓存键——但仅在非空时追加，保证「关闭/空上下文」与旧键逐字相同（零缓存流失）
               const ctxKey = (preceding.length > 0 || following.length > 0)
                 ? `|pre:${JSON.stringify(preceding)}|post:${JSON.stringify(following)}`
@@ -277,11 +302,17 @@ export class TranslationPipeline {
               const pairKey = (contextPairs && contextPairs.length > 0)
                 ? `|pairs:${JSON.stringify(contextPairs.map((p) => ({ s: p.source, t: p.translation })))}`
                 : '';
+              // 术语表同样参与缓存键：只有本段正文命中的条目变化才重译（未命中不影响缓存）
+              const activeGlossary = activeGlossaryPairs(glossary, preLines);
+              const glossaryKey = activeGlossary.length > 0
+                ? '|gl:' + JSON.stringify(activeGlossary.slice().sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)))
+                : '';
               const segKey = crypto.createHash('sha1')
-                .update(JSON.stringify(preLines)).update('|').update(processor.version).update(ctxKey).update(pairKey)
+                .update(JSON.stringify(preLines)).update('|').update(processor.version)
+                .update(ctxKey).update(pairKey).update(glossaryKey)
                 .digest('hex');
               const ctxLog = useSakura
-                ? `前文对照 ${contextPairs ? contextPairs.length : 0} 段`
+                ? `前文对照 ${contextPairs ? contextPairs.length : 0} 段 / 下文 ${followingSegCount} 段`
                 : `参考上文 ${preceding.length} 行 / 下文 ${following.length} 行`;
               report({
                 ...baseProgress(),
@@ -310,7 +341,6 @@ export class TranslationPipeline {
                 if (!useSakura && (contextBefore > 0 || contextAfter > 0)) this.log.log(`[translate] ${chapterKey} 段 ${index + 1}/${segments.length}：${ctxLog}（段缓存命中）`);
                 continue;
               }
-              const glossary = (dto.glossary && Object.keys(dto.glossary).length > 0) ? dto.glossary : {};
               let segRetries = 0;
               const rawZh = await translateSegment(preLines, {
                 call,
@@ -345,7 +375,7 @@ export class TranslationPipeline {
             }
           };
           await Promise.all(Array.from({ length: Math.min(concurrency, segments.length) }, () => lane()));
-          if (shouldStop()) break;   // 本轮未跑完 → 不整章上传（已完成的段已缓存，续跑复用）
+          if (shouldStop()) return;   // 本轮未跑完 → 不整章上传（已完成的段已缓存，续跑复用）
 
           const filledZh = zhParts.flat();
           if (filledZh.length !== filled.length) {
@@ -375,7 +405,24 @@ export class TranslationPipeline {
           });
           this.log.log(`[translate] ${chapterKey} 失败：${failures[failures.length - 1].error}`);
         }
-      }
+      };
+
+      // 章级并行：两条 lane 共享章节游标，各绑定一个端点；队列/任务层面仍是串行。
+      const laneWorkers = secondaryWorkerId ? [workerId, secondaryWorkerId] : [workerId];
+      let chapterCursor = 0;
+      const chapterLane = async (laneWorkerId) => {
+        for (;;) {
+          const chapterIndex = chapterCursor;
+          chapterCursor += 1;
+          if (chapterIndex >= targets.length) return;
+          if (shouldStop()) return;
+          await processChapter(chapterIndex, targets[chapterIndex], laneWorkerId);
+        }
+      };
+      const settled = await Promise.allSettled(laneWorkers.map((laneWorkerId) => chapterLane(laneWorkerId)));
+      const rejected = settled.find((r) => r.status === 'rejected');
+      // 401 等整轮错误：等所有 lane 收尾再抛，避免提前 releaseLock 后另一条还在写
+      if (rejected) throw rejected.reason;
 
       const stats = {
         level, translatorId, mode: useSakura ? 'sakura' : 'gpt', targets: targets.length, uploaded: uploads,
@@ -407,7 +454,7 @@ export class TranslationPipeline {
         return { stats: { aborted: true } };
       }
       const state = err && err.code === 'unauthorized' ? 'need-auth' : 'failed';
-      report({ phase: state, message: `${state}: ${(err && err.message) || String(err)}` });
+      report({ phase: state, message: (err && err.message) || String(err) });
       emitLog({ scope: 'run', level: 'error', msg: `${state}: ${(err && err.message) || String(err)}` });
       this.store.finishRun(runId, state, { error: (err && err.message) || String(err) });
       this.store.setBookState(bookKey, state);

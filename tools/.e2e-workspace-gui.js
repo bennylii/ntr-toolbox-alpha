@@ -20,8 +20,8 @@ try {
   check('侧栏有「GPT 工作区」入口', !!nav, nav && nav.textContent);
   nav.click();
   check('工作区页激活', await waitFor(() => $('tab-workspace').classList.contains('active'), 1000));
-  check('页面包含运行控制/队列/镜像/分段设置', !!( $('ws-start') && $('ws-queue') && $('ws-mirror') && $('ws-seglen') && $('ws-seglines') && $('ws-prevlen') && $('ws-autoimport')), null);
-  check('默认分段 1500 字 / 20 行 / 前文预算 3000', await waitFor(() => String($('ws-seglen').value) === '1500' && String($('ws-seglines').value) === '20' && String($('ws-prevlen').value) === '3000', 4000), [$('ws-seglen').value, $('ws-seglines').value, $('ws-prevlen').value]);
+  check('页面包含运行控制/队列/镜像/分段设置（含并行端点与前后文段数）', !!( $('ws-start') && $('ws-queue') && $('ws-mirror') && $('ws-seglen') && $('ws-seglines') && $('ws-prevlen') && $('ws-autoimport') && $('ws-worker2') && $('ws-prevcount') && $('ws-nextcount')), null);
+  check('默认分段 1500 字 / 20 行 / 前文预算 3000 / 前 2 后 1', await waitFor(() => String($('ws-seglen').value) === '1500' && String($('ws-seglines').value) === '20' && String($('ws-prevlen').value) === '3000' && String($('ws-prevcount').value) === '2' && String($('ws-nextcount').value) === '1', 4000), [$('ws-seglen').value, $('ws-seglines').value, $('ws-prevlen').value, $('ws-prevcount').value, $('ws-nextcount').value]);
 
   // 1b) 端点池已并入设置页：工作区页只留跳转按钮
   check('工作区页不再有只读端点折叠块', !$('ws-pool-fold') && !$('ws-pool'), null);
@@ -62,10 +62,14 @@ try {
   $('ws-seglen').value = '600';
   $('ws-seglines').value = '25';
   $('ws-prevlen').value = '0';
+  $('ws-prevcount').value = '3';
+  $('ws-nextcount').value = '0';
   $('ws-config-save').click();
   await sleep(900);
   let cfg = await fetch('/workspace').then((r) => r.json());
-  check('segLength=600 / segMaxLines=25 / prevSegLength=0 已落库', cfg.config.segLength === 600 && cfg.config.segMaxLines === 25 && cfg.config.prevSegLength === 0, cfg.config);
+  check('segLength=600 / segMaxLines=25 / prevSegLength=0 / 前 3 后 0 已落库',
+    cfg.config.segLength === 600 && cfg.config.segMaxLines === 25 && cfg.config.prevSegLength === 0
+    && cfg.config.prevSegCount === 3 && cfg.config.nextSegCount === 0, cfg.config);
 
   // 5) 控制台手动同步：置位 pendingWorkspace → 页面推快照后清位
   $('ws-sync').click();
@@ -144,8 +148,11 @@ try {
   // 7) 端点池只在设置页：卡片有测试与统计；工作区页下拉跟着走
   check('工作区页无端点卡片容器，只有跳设置页的入口', !$('ws-pool') && !!$('ws-pool-manage') && !!$('ws-worker'), null);
   await postJson('/settings', {
-    workers: [{ id: 'gui-w0', model: 'mock-glossary-1', endpoint: 'http://127.0.0.1:8790/v1', key: 'gui-key-1111', concurrency: 1, profile: { id: 'anthropic', values: {} } }],
-    llm: { workerId: 'gui-w0' },
+    workers: [
+      { id: 'gui-w0', model: 'mock-glossary-1', endpoint: 'http://127.0.0.1:8790/v1', key: 'gui-key-1111', concurrency: 1, profile: { id: 'anthropic', values: {} } },
+      { id: 'gui-w1', model: 'mock-glossary-1', endpoint: 'http://127.0.0.1:8790/v1', key: 'gui-key-2222', concurrency: 1, profile: { id: '', values: {} } },
+    ],
+    llm: { workerId: 'gui-w0', maxInFlight: 1 },
     agent: { llm: { workerId: 'gui-w0' } },
   });
   document.querySelector('#side-nav button[data-tab="settings"]').click();
@@ -172,6 +179,21 @@ try {
   }
   check('工作区端点覆盖落库', wsState && wsState.config.workerId === 'gui-w0' && wsState.selection.workspaceOverride === 'gui-w0', wsState && wsState.config);
   check('工作区页显示账号续期状态', /账号续期/.test($('ws-auth-link').textContent), $('ws-auth-link').textContent);
+  // 7b) 并行端点：章级并行（队列仍串行）；启用时并发上限自动 1→2
+  check('并行端点下拉列出另一个端点', await waitFor(() => Array.from($('ws-worker2').options).some((o) => o.value === 'gui-w1'), 4000), Array.from($('ws-worker2').options).map((o) => o.value));
+  $('ws-worker2').value = 'gui-w1';
+  $('ws-worker2').dispatchEvent(new Event('change'));
+  check('启用并行端点提示并发上限已调整', await waitFor(() => $('toast').textContent.includes('并发上限'), 3000), $('toast').textContent);
+  let parState = null;
+  for (let i = 0; i < 25; i += 1) {
+    parState = await fetch('/workspace').then((r) => r.json());
+    if (parState.config.secondaryWorkerId === 'gui-w1') break;
+    await sleep(150);
+  }
+  check('并行端点落库', parState && parState.config.secondaryWorkerId === 'gui-w1', parState && parState.config);
+  const stPar = await fetch('/settings').then((r) => r.json());
+  check('启用并行端点后并发上限从 1 提到 2', stPar.settings.llm.maxInFlight === 2, stPar.settings.llm && stPar.settings.llm.maxInFlight);
+  await postJson('/workspace/config', { secondaryWorkerId: '' });
   await postJson('/settings', { workerOff: { 'gui-w0': false } });
 
   // 8) 清理镜像、写回操作与配置（端点选择随空池一起清空）
@@ -179,7 +201,7 @@ try {
   if (claimed.data && Array.isArray(claimed.data.ops) && claimed.data.ops.length > 0) {
     await postJson('/workspace/ops/ack', { claimId: claimed.data.claimId, results: claimed.data.ops.map((x) => ({ id: x.id, ok: true })) });
   }
-  await postJson('/workspace/config', { workerId: '', segLength: 1500, segMaxLines: 20, prevSegLength: 3000, autoImport: true });
+  await postJson('/workspace/config', { workerId: '', secondaryWorkerId: '', segLength: 1500, segMaxLines: 20, prevSegLength: 3000, prevSegCount: 2, nextSegCount: 1, autoImport: true });
   await postJson('/workspace/snapshot', { readable: false, jobs: [], records: [] });
   await postJson('/settings', { workers: [], workerOff: {} });
   const cleared = await fetch('/settings').then((r) => r.json());

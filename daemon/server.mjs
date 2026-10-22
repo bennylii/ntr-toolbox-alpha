@@ -115,9 +115,13 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
       store.setConfig('agent', { ...cfgAgent, llm: { ...agentLlm, workerId: sel.agent } });
     }
     const ws = store.getConfig('workspace') || {};
-    if ((ws.workerId || '') !== sel.workspaceOverride) {
-      store.setConfig('workspace', { ...ws, workerId: sel.workspaceOverride });
-    }
+    const secondary = String(ws.secondaryWorkerId || '');
+    const secondaryOk = secondary && secondary !== sel.workspace
+      && poolEnabled(store.getConfig('workers'), store.getConfig('workerOff')).some((w) => w.id === secondary);
+    const patch = {};
+    if ((ws.workerId || '') !== sel.workspaceOverride) patch.workerId = sel.workspaceOverride;
+    if (secondary && !secondaryOk) patch.secondaryWorkerId = '';
+    if (Object.keys(patch).length > 0) store.setConfig('workspace', { ...ws, ...patch });
     return sel;
   };
   const applyPool = () => {
@@ -722,17 +726,50 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
       if (req.method === 'POST' && url.pathname === '/workspace/config') {
         if (!workspaceRunner) { send(503, { ok: false, error: '工作区运行器未装配' }); return; }
         const body = await readBody();
+        const enabled = poolEnabled(store.getConfig('workers'), store.getConfig('workerOff'));
         if (body.workerId !== undefined) {
           const id = String(body.workerId || '').trim();
-          if (id && !poolEnabled(store.getConfig('workers'), store.getConfig('workerOff')).some((w) => w.id === id)) {
+          if (id && !enabled.some((w) => w.id === id)) {
             send(400, { ok: false, error: `端点不在池里：${id}` });
             return;
           }
           body.workerId = id;
         }
+        if (body.secondaryWorkerId !== undefined) {
+          const id2 = String(body.secondaryWorkerId || '').trim();
+          if (id2 && !enabled.some((w) => w.id === id2)) {
+            send(400, { ok: false, error: `并行端点不在池里：${id2}` });
+            return;
+          }
+          if (id2) {
+            // 主端点取“保存后”的工作区覆盖；空 = 跟随翻译设置，按当前翻译端点算
+            const wsCfg = store.getConfig('workspace') || {};
+            const primary = resolveSelections({
+              workers: store.getConfig('workers'),
+              off: store.getConfig('workerOff'),
+              llm: llmConfig(),
+              agentLlm: (store.getConfig('agent') || {}).llm || {},
+              workspace: { ...wsCfg, ...(body.workerId !== undefined ? { workerId: body.workerId } : {}) },
+            }).workspace;
+            if (primary && id2 === primary) {
+              send(400, { ok: false, error: `并行端点不能与工作区端点相同：${id2}` });
+              return;
+            }
+          }
+          body.secondaryWorkerId = id2;
+        }
         const config = workspaceRunner.setConfig(body || {});
+        // 章级并行要两个真实在途请求：单线程默认 1 会把两条 lane 串起来，这里提到 2
+        let llmAdjusted = null;
+        const llm = llmConfig();
+        if (config.secondaryWorkerId && Number(llm.maxInFlight) === 1) {
+          const merged = { ...llm, maxInFlight: 2 };
+          store.setConfig('llm', merged);
+          if (scheduler) scheduler.setOptions(schedulerOptionsFrom(merged));
+          llmAdjusted = { from: 1, to: 2 };
+        }
         sanitizeSelections();
-        send(200, { ok: true, config });
+        send(200, { ok: true, config, ...(llmAdjusted ? { llmAdjusted } : {}) });
         return;
       }
       if (req.method === 'POST' && url.pathname === '/workspace/control') {

@@ -339,12 +339,14 @@ const server = http.createServer(async (req, res) => {
       const done = isCtxBook(novelId) ? undefined : state.get(chapterId);
       const paragraphs = paragraphsFor(novelId, chapterId);
       const uploaded = uploadsOf(novelId).get(chapterId);
+      // mock-trans-gloss：非空术语表（正文含 アリス）→ 验证 glossary 真的进了请求
+      const gloss = /mock-trans-gloss/.test(novelId);
       res.end(JSON.stringify({
         paragraphJp: paragraphs,
         // 提交过就回读提交内容（与真站点一致）；没提交但标记为已译时给合成旧译
         oldParagraphZh: uploaded || (done ? paragraphs.map((_, i) => `【已译】第${i + 1}行`) : null),
         glossaryId: TRANS_GLOSSARY_ID,
-        glossary: {},
+        glossary: gloss ? { 'アリス': '爱丽丝' } : {},
         oldGlossaryId: done || null,
         oldGlossary: {},
       }));

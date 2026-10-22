@@ -202,6 +202,14 @@ await t('配置范围钳制；手动同步标志 TTL', () => {
   const cfg = runner.setConfig({ segLength: 1, prevSegLength: -5, autoImport: true });
   assert.equal(cfg.segLength, 100);
   assert.equal(cfg.prevSegLength, 0);
+  const cfg2 = runner.setConfig({ prevSegCount: -1, nextSegCount: 99, secondaryWorkerId: ' B ' });
+  assert.equal(cfg2.prevSegCount, 0);
+  assert.equal(cfg2.nextSegCount, 20);
+  assert.equal(cfg2.secondaryWorkerId, 'B');
+  const defaults = runner.setConfig({ prevSegCount: 2, nextSegCount: 1, secondaryWorkerId: '' });
+  assert.equal(defaults.prevSegCount, 2);
+  assert.equal(defaults.nextSegCount, 1);
+  assert.equal(defaults.secondaryWorkerId, '');
   const at = runner.requestSync();
   assert.equal(runner.pendingSync(), at);
   store.setConfig('workspaceRequest', { at: Date.now() - 6 * 60 * 1000 });
@@ -224,7 +232,7 @@ await t('逐 job 串行；sakura 选项与进度落库', async () => {
     },
   };
   const r = makeRunner(pipeline);
-  r.setConfig({ segLength: 600, prevSegLength: 1200 });
+  r.setConfig({ segLength: 600, prevSegLength: 1200, prevSegCount: 3, nextSegCount: 0, secondaryWorkerId: 'B' });
   r.importSnapshot({
     readable: true,
     jobs: [
@@ -239,6 +247,9 @@ await t('逐 job 串行；sakura 选项与进度落库', async () => {
   assert.equal(calls[0].options.concurrency, 1);
   assert.equal(calls[0].options.segLength, 600);
   assert.equal(calls[0].options.prevSegLength, 1200);
+  assert.equal(calls[0].options.prevSegCount, 3);
+  assert.equal(calls[0].options.nextSegCount, 0);
+  assert.equal(calls[0].options.secondaryWorkerId, 'B');
   assert.equal(calls[0].options.level, 'normal');
   const rows = store.listWorkspaceJobs();
   const doneA = rows.find((x) => x.task === 'web/p/1?level=normal');
@@ -303,8 +314,18 @@ await t('失败章标记 failed + 可重试；retry/置顶/置底/删除', async
 });
 await t('recover：running → pending；运行中删除被拒', () => {
   store.addWorkspaceJob({ task: 'web/p/5', description: 'r', bookKey: 'web:p/5', kind: 'web', state: 'running' });
+  store.updateWorkspaceJob('web/p/5', {
+    currentChapter: '第五章',
+    progress: { phase: 'need-auth', message: 'need-auth: 401 未授权：站点凭据失效，请重新同步凭据', finished: 3, total: 7, at: Date.now() },
+  });
   assert.equal(runner.recover(), 1);
-  assert.equal(store.getWorkspaceJob('web/p/5').state, 'pending');
+  const recovered = store.getWorkspaceJob('web/p/5');
+  assert.equal(recovered.state, 'pending');
+  assert.equal(recovered.currentChapter, '');
+  assert.equal(recovered.progress.message, '', '重启恢复也要清 need-auth 文案');
+  assert.equal(recovered.progress.phase, 'pending');
+  assert.equal(recovered.progress.finished, 3);
+  assert.equal(recovered.progress.total, 7);
   const r = makeRunner({ async runBook() { return { stats: {} }; } });
   r.currentTask = 'web/p/5';
   assert.throws(() => r.delete('web/p/5'), /正在运行/);
@@ -516,9 +537,21 @@ await t('retryAll：failed 与 ignored 一起重置；top = 置顶', () => {
   store.addWorkspaceJob({ task: 'web/ra/keep', state: 'pending', sortOrder: 1 });
   store.addWorkspaceJob({ task: 'web/ra/fail', state: 'failed', sortOrder: 2 });
   store.addWorkspaceJob({ task: 'web/ra/ign', state: 'ignored', sortOrder: 3 });
+  // 401 失败留存：重试必须把进度格的 need-auth 文案清掉，但保留进度计数
+  store.updateWorkspaceJob('web/ra/fail', {
+    currentChapter: '第三章',
+    progress: { phase: 'need-auth', message: 'need-auth: 401 未授权：站点凭据失效，请重新同步凭据', finished: 2, total: 9, at: Date.now() },
+  });
   const n = runner.retryAll();
   assert.equal(n, 2, 'failed + ignored 都重置');
   assert.equal(store.getWorkspaceJob('web/ra/ign').state, 'pending');
+  const retried = store.getWorkspaceJob('web/ra/fail');
+  assert.equal(retried.error, '');
+  assert.equal(retried.currentChapter, '');
+  assert.equal(retried.progress.message, '', 'need-auth 文案已清');
+  assert.equal(retried.progress.phase, 'pending');
+  assert.equal(retried.progress.finished, 2, '进度条不倒退');
+  assert.equal(retried.progress.total, 9);
   const claim = runner.claimOps('claim-retryall');
   const op = claim.find((x) => x.kind === 'retry-all');
   assert.equal(op.payload.top, false);
@@ -534,8 +567,16 @@ await t('retryAll：failed 与 ignored 一起重置；top = 置顶', () => {
   assert.equal(claim2.find((x) => x.kind === 'retry-all').payload.top, true);
   runner.ackOps('claim-retryall2', claim2.map((x) => ({ id: x.id, ok: true })));
   // 单条重试置顶
-  store.updateWorkspaceJob('web/ra/ign', { state: 'failed' });
+  store.updateWorkspaceJob('web/ra/ign', {
+    state: 'failed',
+    currentChapter: '第二章',
+    progress: { phase: 'need-auth', message: 'need-auth: 401 x', finished: 1, total: 4, at: Date.now() },
+  });
   runner.retry('web/ra/ign', { top: true });
+  const single = store.getWorkspaceJob('web/ra/ign');
+  assert.equal(single.progress.message, '');
+  assert.equal(single.currentChapter, '');
+  assert.equal(single.progress.finished, 1);
   assert.equal(runner.state().queue[0].task, 'web/ra/ign');
   const claim3 = runner.claimOps('claim-retry1');
   assert.equal(claim3.find((x) => x.kind === 'retry').payload.top, true);

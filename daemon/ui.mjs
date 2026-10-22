@@ -521,6 +521,7 @@ export const UI_HTML = `<!doctype html>
     <div class="muted" style="margin:0 0 8px">移植旧串行 GPT 工作区：任务来自站点 <code>workspace-gpt</code> 快照，完成记录/操作会写回站点 localStorage；启动前请停掉站点 GPT-pipeline 的 worker，避免同一章被重复上传。</div>
     <fieldset><legend>运行控制</legend>
       <label>工作区端点 <select id="ws-worker" aria-label="工作区端点"></select></label>
+      <label style="margin-left:12px">并行端点 <select id="ws-worker2" aria-label="并行端点"></select></label>
       <div class="muted" id="ws-worker-info" style="margin:4px 0 8px">默认跟随「翻译设置」的端点；选具体端点只覆盖工作区队列，普通「任务」页翻译仍用翻译设置。</div>
       <button class="btn primary" id="ws-start">开始</button>
       <button class="btn" id="ws-pause">暂停</button>
@@ -541,10 +542,12 @@ export const UI_HTML = `<!doctype html>
     <fieldset><legend>分段与关联上下文（旧 Sakura 工作区方式）</legend>
       <label>分段字符数 segLength <input type="number" id="ws-seglen" min="100" max="50000"></label>
       <label>每段最多行数 <input type="number" id="ws-seglines" min="1" max="200"></label>
+      <label>前文对照最多段数 <input type="number" id="ws-prevcount" min="0" max="20"></label>
+      <label>后文参考段数 <input type="number" id="ws-nextcount" min="0" max="20"></label>
       <label>前文预算 prevSegLength <input type="number" id="ws-prevlen" min="0" max="100000"></label>
       <label><input type="checkbox" id="ws-autoimport"> 自动导入站点未完成任务（不会自动开跑）</label>
       <button class="btn" id="ws-config-save">保存</button>
-      <div class="muted" style="margin-top:4px">默认 1500 字 / 20 行，最后一段按剩余行截断；普通「任务」页翻译仍是 1500 字 / 30 行。前文以「原文 + 译文」成对提交，每章重置；前文预算按两者合计整段截断，0 = 关闭。</div>
+      <div class="muted" style="margin-top:4px">默认 1500 字 / 20 行，最后一段按剩余行截断；普通「任务」页翻译仍是 1500 字 / 30 行。前文以「原文 + 译文」成对提交，最多 2 段（0 = 不限段数）、单段预算 3000（0 = 关闭）；后文参考下 1 段原文（0 = 关闭）；每章重置。</div>
     </fieldset>
     <fieldset><legend>任务日志</legend><div id="ws-job-log" class="ws-job-log"></div></fieldset>
     <fieldset><legend>daemon 工作区队列（串行 · FIFO）</legend>
@@ -1162,10 +1165,40 @@ function renderWsWorker(s) {
   el.disabled = pool.length === 0;
   const info = $('ws-worker-info');
   if (info) {
-    info.textContent = override
+    const base = override
       ? '当前覆盖：' + override + '（仅工作区队列；下一个任务生效）'
       : '默认跟随「翻译设置」的端点' + (sel.translate ? '（当前：' + sel.translate + '）' : '') + '；只影响工作区队列。';
+    info.textContent = base + (cfg.secondaryWorkerId ? ' 并行端点 ' + cfg.secondaryWorkerId + ' 按章并行（队列仍一次只跑一个任务）。' : '');
   }
+}
+// 并行端点下拉：空 = 单端点串行；主端点本身不列（服务端也拒绝相同 id）
+let WS_WORKER2_SIG = '';
+function renderWsWorker2(s) {
+  const el = $('ws-worker2');
+  if (!el) return;
+  const pool = (s.pool || []).filter((w) => !w.off);
+  const sel = s.selection || {};
+  const cfg = s.config || {};
+  const primary = sel.workspace || '';
+  const current = cfg.secondaryWorkerId || '';
+  const options = pool.filter((w) => w.id !== primary);
+  const sig = primary + '|' + options.map((w) => w.id + ':' + (w.model || '')).join(',') + '|' + current;
+  if (sig !== WS_WORKER2_SIG) {
+    WS_WORKER2_SIG = sig;
+    el.innerHTML = '';
+    const none = document.createElement('option');
+    none.value = '';
+    none.textContent = '不启用（单端点串行）';
+    el.appendChild(none);
+    options.forEach((w) => {
+      const o = document.createElement('option');
+      o.value = w.id;
+      o.textContent = w.model ? w.id + '（' + w.model + '）' : w.id;
+      el.appendChild(o);
+    });
+    el.value = options.some((w) => w.id === current) ? current : '';
+  }
+  el.disabled = options.length === 0;
 }
 function renderWorkspace(s) {
   const run = $('ws-run-state');
@@ -1173,6 +1206,8 @@ function renderWorkspace(s) {
     const stats = s.stats || {};
     const bits = [s.running ? (s.currentTask ? '运行中：' + s.currentTask : '运行中（等待任务）') : (s.stopping ? '正在停止…' : '空闲（未开跑）')];
     bits.push('待处理 ' + (stats.pending || 0) + ' / 运行 ' + (stats.running || 0) + ' / 失败 ' + (stats.failed || 0) + ' / 完成 ' + (stats.done || 0) + ' / 忽略 ' + (stats.ignored || 0));
+    const parallel = (s.config || {}).secondaryWorkerId;
+    if (s.running && parallel) bits.push('并行：' + parallel + '（章级）');
     if (s.pendingSyncAt) bits.push('已请求站点强推，等待油猴探测（≤5s）');
     run.textContent = bits.join(' · ');
   }
@@ -1200,10 +1235,13 @@ function renderWorkspace(s) {
   if (idle('ws-seglen')) $('ws-seglen').value = cfg.segLength == null ? 1500 : cfg.segLength;
   if (idle('ws-seglines')) $('ws-seglines').value = cfg.segMaxLines == null ? 20 : cfg.segMaxLines;
   if (idle('ws-prevlen')) $('ws-prevlen').value = cfg.prevSegLength == null ? 3000 : cfg.prevSegLength;
+  if (idle('ws-prevcount')) $('ws-prevcount').value = cfg.prevSegCount == null ? 2 : cfg.prevSegCount;
+  if (idle('ws-nextcount')) $('ws-nextcount').value = cfg.nextSegCount == null ? 1 : cfg.nextSegCount;
   if (idle('ws-autoimport')) $('ws-autoimport').checked = cfg.autoImport !== false;
   $('ws-start').disabled = !!s.running || !!s.stopping;
   $('ws-pause').disabled = !s.running;
   renderWsWorker(s);
+  renderWsWorker2(s);
   renderWsCurrent(s);
   renderWsJobLog(s);
   renderWsQueue(s);
@@ -1275,6 +1313,8 @@ async function wsSaveConfig() {
       segLength: Number($('ws-seglen').value),
       segMaxLines: Number($('ws-seglines').value),
       prevSegLength: Number($('ws-prevlen').value),
+      prevSegCount: Number($('ws-prevcount').value),
+      nextSegCount: Number($('ws-nextcount').value),
       autoImport: $('ws-autoimport').checked,
     };
     await post('/workspace/config', config);
@@ -2298,6 +2338,19 @@ $('ws-worker').addEventListener('change', async function () {
     const r = await post('/workspace/config', { workerId: workerId });
     if (r.config && WS) WS.config = r.config;
     toast(workerId ? ('工作区端点已切换：' + workerId + '（下一个任务生效）') : '工作区端点已改为跟随翻译设置');
+    wsRefresh();
+  } catch (e) { toast(e.message, true); }
+});
+$('ws-worker2').addEventListener('change', async function () {
+  try {
+    const secondaryWorkerId = $('ws-worker2').value;
+    const r = await post('/workspace/config', { secondaryWorkerId: secondaryWorkerId });
+    if (r.config && WS) WS.config = r.config;
+    if (r.llmAdjusted) {
+      toast('并行端点已启用：' + secondaryWorkerId + '；已把设置页「并发上限」从 ' + r.llmAdjusted.from + ' 调到 ' + r.llmAdjusted.to + '（否则两个端点不会真正同时请求）');
+    } else {
+      toast(secondaryWorkerId ? ('并行端点已启用：' + secondaryWorkerId + '（章级并行，下一个任务生效）') : '并行端点已关闭（单端点串行）');
+    }
     wsRefresh();
   } catch (e) { toast(e.message, true); }
 });

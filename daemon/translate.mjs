@@ -97,16 +97,21 @@ export function mergeSakuraParagraphs(paragraphs, filledZh) {
 
 // 旧 Sakura 的 prevSegs 窗口：从最新分段向前按“原文+译文”总字符数整段截断。
 // maxChars=0 关闭；整段不切开（与 truncatePrevSegs 的整段语义一致）。
-export function truncateContextPairs(pairs, maxChars = 500) {
+// maxCount>0 时限段数（0 = 不限，保持旧的纯预算语义）：预算改为“单段上限”，
+// 从最新往前最多取 maxCount 段，某段自身超预算即停（不拿更旧的凑数）。
+export function truncateContextPairs(pairs, maxChars = 500, maxCount = 0) {
   const limit = Math.max(0, Math.floor(Number(maxChars) || 0));
+  const count = Math.max(0, Math.floor(Number(maxCount) || 0));
   if (limit === 0 || !Array.isArray(pairs) || pairs.length === 0) return [];
   const out = [];
   let total = 0;
   for (let i = pairs.length - 1; i >= 0; i -= 1) {
+    if (count > 0 && out.length >= count) break;
     const pair = pairs[i];
     if (!pair || !Array.isArray(pair.source) || !Array.isArray(pair.translation)) continue;
     const len = pair.source.join('\n').length + pair.translation.join('\n').length;
-    if (total + len > limit) break;
+    if (count > 0) { if (len > limit) break; }
+    else if (total + len > limit) break;
     total += len;
     out.unshift(pair);
   }
@@ -184,6 +189,13 @@ export function mergeEmptyParagraphs(paragraphs, filledZh) {
 }
 
 // ---- 提示词（镜像 openai-prompt.ts；systemPrompt/thinking 可由模板注入，协议段不可改）----
+// 术语表激活只看正文行命中（上下文不参与，避免把无关术语拉进请求）。
+// 段缓存键复用同一判定：只有命中条目变化才需要重译该段。
+export function activeGlossaryPairs(glossary, lines) {
+  const body = Array.isArray(lines) ? lines : [];
+  return Object.entries(glossary || {}).filter(([jp]) => body.some((line) => String(line).includes(jp)));
+}
+
 // preceding/following（默认 0 行）：已由调用方投影过的相邻段文本，渲染成「参考上文/参考下文」块；
 // 都为空时用户消息与旧实现逐字相同（回归红线，translate-test 钉死）
 export function buildTranslateMessages(lines, glossary, options = {}) {
@@ -225,7 +237,7 @@ export function buildTranslateMessages(lines, glossary, options = {}) {
     following.forEach((line) => parts.push(contextLine(line)));
   }
   // 术语表激活只看正文行命中（上下文不参与，避免把无关术语拉进请求）
-  const pairs = Object.entries(glossary || {}).filter(([jp]) => lines.some((line) => line.includes(jp)));
+  const pairs = activeGlossaryPairs(glossary, lines);
   if (pairs.length > 0) {
     parts.push('翻译的时候参考下面的术语表：');
     for (const [jp, zh] of pairs) parts.push(`${jp} => ${zh}`);

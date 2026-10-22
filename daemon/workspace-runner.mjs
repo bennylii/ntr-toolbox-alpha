@@ -10,8 +10,12 @@ import {
 } from './workspace-task.mjs';
 
 const SYNC_TTL_MS = 5 * 60 * 1000;
-// 工作区 Sakura：1500 字 / 20 行；前段对照预算 3000（至少能装下一段 1500 字原文+译文）
-const DEFAULT_CONFIG = { autoImport: true, segLength: 1500, segMaxLines: 20, prevSegLength: 3000, workerId: '' };
+// 工作区 Sakura：1500 字 / 20 行；前段对照最多 2 段（单段预算 3000）、后文参考 1 段
+const DEFAULT_CONFIG = {
+  autoImport: true, segLength: 1500, segMaxLines: 20,
+  prevSegLength: 3000, prevSegCount: 2, nextSegCount: 1,
+  workerId: '', secondaryWorkerId: '',
+};
 const TERMINAL = new Set(['done', 'ignored']);
 const nowLog = (scope, msg, level = 'info', extra = null) => ({
   at: Date.now(), level, scope, msg: String(msg == null ? '' : msg).slice(0, 500), ...(extra || {}),
@@ -96,8 +100,12 @@ export class WorkspaceRunner {
     if (patch.segLength !== undefined) next.segLength = clampInt(patch.segLength, current.segLength, 100, 50000);
     if (patch.segMaxLines !== undefined) next.segMaxLines = clampInt(patch.segMaxLines, current.segMaxLines, 1, 200);
     if (patch.prevSegLength !== undefined) next.prevSegLength = clampInt(patch.prevSegLength, current.prevSegLength, 0, 100000);
+    if (patch.prevSegCount !== undefined) next.prevSegCount = clampInt(patch.prevSegCount, current.prevSegCount, 0, 20);
+    if (patch.nextSegCount !== undefined) next.nextSegCount = clampInt(patch.nextSegCount, current.nextSegCount, 0, 20);
     // 工作区端点覆盖：空 = 跟随翻译设置；服务端在写入前校验 id 必须存在且未停用
     if (patch.workerId !== undefined) next.workerId = String(patch.workerId || '').trim().slice(0, 200);
+    // 章级并行端点：空 = 单端点串行；服务端校验必须存在、未停用且不同于主端点
+    if (patch.secondaryWorkerId !== undefined) next.secondaryWorkerId = String(patch.secondaryWorkerId || '').trim().slice(0, 200);
     this.store.setConfig('workspace', next);
     return next;
   }
@@ -454,6 +462,10 @@ export class WorkspaceRunner {
           segLength: config.segLength,
           segMaxLines: config.segMaxLines,
           prevSegLength: config.prevSegLength,
+          prevSegCount: config.prevSegCount,
+          nextSegCount: config.nextSegCount,
+          // 章级并行端点（空 = 单 lane）；失效时管线自行退回单 lane
+          ...(config.secondaryWorkerId ? { secondaryWorkerId: config.secondaryWorkerId } : {}),
           concurrency: 1,
           // sync 档：没有爬虫钩子时也让站点服务端抓源（旧工作区的 syncSource 语义）
           syncSource: parsed.syncSource === true,
@@ -581,11 +593,19 @@ export class WorkspaceRunner {
   }
 
   // ---- 队列操作 ----
+  // 重试/恢复时重置运行态：只清本次运行的相位与文案，保留 finished/total（进度条不倒退）
+  #resetRunState(row) {
+    const p = (row && row.progress && typeof row.progress === 'object') ? row.progress : {};
+    return {
+      state: 'pending', error: '', finishedAt: 0, startedAt: 0, currentChapter: '',
+      progress: { ...p, phase: 'pending', message: '', at: Date.now() },
+    };
+  }
   retry(task, { top = false } = {}) {
     const row = this.store.getWorkspaceJob(task);
     if (!row) throw new Error('任务不存在');
     if (row.state === 'running' || row.task === this.currentTask) throw new Error('任务正在运行');
-    this.store.updateWorkspaceJob(task, { state: 'pending', error: '', finishedAt: 0, startedAt: 0 });
+    this.store.updateWorkspaceJob(task, this.#resetRunState(row));
     if (top) {
       const min = this.store.listWorkspaceJobs().reduce((m, j) => Math.min(m, Number(j.sortOrder) || 0), 0);
       this.store.updateWorkspaceJob(task, { sortOrder: min - 1 });
@@ -597,7 +617,7 @@ export class WorkspaceRunner {
     const reset = [];
     for (const row of this.store.listWorkspaceJobs()) {
       if (row.state === 'failed' || row.state === 'ignored') {
-        this.store.updateWorkspaceJob(row.task, { state: 'pending', error: '', finishedAt: 0, startedAt: 0 });
+        this.store.updateWorkspaceJob(row.task, this.#resetRunState(row));
         reset.push(row.task);
       }
     }
@@ -802,9 +822,11 @@ export class WorkspaceRunner {
   }
 
   recover() {
-    const n = this.store.recoverWorkspaceJobs();
-    if (n > 0) this.log.log(`[workspace] 恢复 ${n} 个中断的 running 任务为 pending`);
-    return n;
+    // 崩溃/重启遗留的 running → pending；同时清掉上次运行的相位/文案（need-auth 等不再残留）
+    const rows = this.store.listWorkspaceJobs().filter((r) => r.state === 'running');
+    for (const row of rows) this.store.updateWorkspaceJob(row.task, this.#resetRunState(row));
+    if (rows.length > 0) this.log.log(`[workspace] 恢复 ${rows.length} 个中断的 running 任务为 pending`);
+    return rows.length;
   }
 }
 

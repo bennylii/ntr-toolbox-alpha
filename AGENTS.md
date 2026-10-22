@@ -32,8 +32,8 @@ ui.mjs                         控制台页面（Windows 经典：灰打底（�
 site-client.mjs                站点 API 客户端（5 条契约；Bearer 鉴权；uploadChapter 带 sakuraVersion；传输层重试 3 次——HTTP 状态错误不重试）
 engine.mjs                     从油猴脚本加载 GlossaryEngine（与浏览器同一份实现）
 ---- 管线 ----
-translate-pipeline.mjs / translate.mjs      翻译 worker（toc 档位/分段/#编号协议/行数重试/段缓存/上传；普通 1500 字/30 行，工作区 Sakura 1500 字/20 行）
-workspace-task.mjs / workspace-runner.mjs   串行 GPT 工作区（任务串解析/快照 jobs+records/持久队列/双向 ops/爬虫钩子）
+translate-pipeline.mjs / translate.mjs      翻译 worker（toc 档位/分段/#编号协议/行数重试/段缓存/上传；普通 1500 字/30 行，工作区 Sakura 1500 字/20 行；工作区可配并行端点做章级双 lane）
+workspace-task.mjs / workspace-runner.mjs   串行 GPT 工作区（任务串解析/快照 jobs+records/持久队列/双向 ops/爬虫钩子/章级并行端点）
 ---- 爬虫与账号 ----
 crawler-service.mjs                          外部 auto-novel GPL crawler 动态加载（六源站；direct/browser 传输；不复制源码）
 crawler-writeback.mjs                        源站元数据/章节写回站点（目录仅追加、章节 PUT/POST 分流）
@@ -146,6 +146,9 @@ CDP_PORT=9334 node tools/.run-suite.mjs tools/.e2e-xxx.js "http://127.0.0.1:8789
 - **站点会话键换过**：2026-10 起是 `web-kit:session:v1`（`{token, adminMode}`，无旧键迁移），旧键 `auth-v2` 只作回落。读 token 一律走 `readSiteToken()`（user.js）/ `SITE_SESSION_SOURCES`，**别再写死 `auth-v2`**——写死会让 daemon 拿不到凭据、全线 401。核对结论见 `docs/upstream-sync.md` ①。
 - **旧 GPT 工作区已删除（2026-10 上游 `fd90b2d4`）**：`/workspace/gpt` 重定向到 `/workspace/gpt-pipeline`，`/workspace` 默认重定向到 `/workspace/sakura-pipeline`。GPT 翻译器**只在 `workspace-gpt-pipeline`**，任务队列仍与 `workspace-gpt` 共用；按路径取键一律用 `StorageUtils.keysForPath()`（过渡路径 `/workspace/gpt` 也映射到 pipeline workers）。普通链路只走 `readWorkspaceGptWorkers()`，**别再读 `workspace-gpt.workers`**——那是死数据，唯一入口是「合并旧工作区翻译器」模块。「复制翻译器到 BETA 工作区」「工作区翻译器自动同步」两个模块已删除（`docs/upstream-sync.md` ①②）。
 - **队列 init 的 2.5s 定时器**：初始化后约 2.5 秒会把 `running` 任务改成 `pending`（不受「自动续跑」设置门控），并可能触发 `runLoop()`。测试套件要么在内存里把「自动续跑」置 false 并还原，要么在开头 `await sleep(2800)` 等它先跑完。
+- **工作区章级并行只在任务内**：`config.workspace.secondaryWorkerId` 让同一任务的两章各绑一个端点（lane）并行，**章内仍 `concurrency=1`**（Sakura `prevPairs` 每章重置，跨章才安全）；任务之间仍由队列与书锁串行。改 `translate-pipeline` 的章节循环时别把 `prevPairs` 提到章外，也别让 `beforeChapter` 并发（用 `withPrepLock`）；lane 抛错要 `Promise.allSettled` 等另一条收尾再抛，否则书锁会提前释放。
+- **重试/恢复必须清 `progress.message`**：`retry`/`retry-all`/`recover` 走 `WorkspaceRunner.#resetRunState`，把 phase 归 `pending`、清 message/currentChapter/error，但保留 `finished/total`（进度条不倒退）。只改 `state` 不清 message 会让 `need-auth: 401 …` 一直挂在进度格，看着像重试没生效。
+- **段缓存键必须含「本段激活的术语表」**：`translate-pipeline` 用 `activeGlossaryPairs(glossary, preLines)` 把命中词排序后追加 `|gl:...`（仅非空时）。漏掉它 → 改术语表后旧段仍命中缓存，新译法永远不生效；把整张术语表塞进键 → 任何无关改动都让全库缓存失效。后文同理（`nextSegCount` → `|post:`）。
 - **mock 的 429 会触发引擎冷却**（几秒内不再发请求），想要"失败"请用 `?fail=empty`（不冷却）。
 - **`Q.put()` 不会触发队列面板重绘**：写库后要 `await Q.openPanel(); await sleep(400);` 或 `refreshPanel()` 才能点到新行的按钮。
 - `?run=` 参数防 URL 缓存：同一 mock 用例重复跑时带上 `Date.now()`。
