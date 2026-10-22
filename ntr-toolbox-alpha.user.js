@@ -2283,6 +2283,77 @@
         }
         return btoa(binary);
     };
+    const daemonAddonReady = async (timeoutMs = 5000) => {
+        const w = pageGlobal();
+        if (w.Addon) return w.Addon;
+        if (!document.documentElement.hasAttribute('data-auto-novel-addon')) return null;
+        await new Promise((resolve) => {
+            let done = false;
+            const finish = () => { if (done) return; done = true; clearTimeout(timer); try { w.removeEventListener('auto-novel-addon-ready', finish); } catch (e) { } resolve(); };
+            const timer = setTimeout(finish, Math.max(500, Number(timeoutMs) || 5000));
+            try { w.addEventListener('auto-novel-addon-ready', finish, { once: true }); } catch (e) { finish(); }
+            if (w.Addon) finish();
+        });
+        return w.Addon || null;
+    };
+    const daemonRedirectOf = (source) => {
+        try {
+            if (source && Array.isArray(source.redirectUrls) && source.redirectUrls.length > 0) {
+                return String(source.redirectUrls[source.redirectUrls.length - 1] || '');
+            }
+            if (source && typeof source.redirectUrl === 'string') return source.redirectUrl;
+        } catch (e) { }
+        return '';
+    };
+    const daemonBridgePerform = async (request) => {
+        const addon = await daemonAddonReady(8000);
+        if (!addon) throw new Error('页面未加载 addon（打开 n.novelia.cc 或安装 auto-novel addon）');
+        const headers = request.headers && typeof request.headers === 'object' ? request.headers : {};
+        const init = { method: request.method || 'GET', headers };
+        if (request.bodyB64) {
+            const binary = atob(String(request.bodyB64));
+            const bytes = new Uint8Array(binary.length);
+            for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+            init.body = bytes;
+        }
+        let resp = null;
+        let reqUrl = String(request.url || '');
+        if (request.transport === 'tab') {
+            const provider = String(request.provider || '');
+            if (provider === 'hameln' && typeof addon.cookiesPatch === 'function') {
+                try {
+                    await addon.cookiesPatch({ url: 'https://syosetu.org', patches: { over18: { name: 'over18', domain: 'syosetu.org', value: 'off' } } });
+                    await addon.cookiesPatch({ url: 'https://h.syosetu.org', patches: { over18: { name: 'over18', domain: 'h.syosetu.org', value: 'off' } } });
+                } catch (e) { }
+            }
+            let tabUrl = String(request.tabUrl || '');
+            try { if (!tabUrl) tabUrl = new URL(reqUrl).origin; } catch (e) { tabUrl = reqUrl; }
+            resp = await addon.tabFetch({ tabUrl, forceWaitForLoad: request.forceWaitForLoad === true }, reqUrl, init);
+            // hameln 会经 over18 中转页重定向：跟随 addon 暴露的最终地址，最多 5 跳
+            for (let i = 0; i < 5 && resp && resp.redirected; i += 1) {
+                const next = daemonRedirectOf(resp);
+                if (!next) break;
+                reqUrl = next;
+                let nextBase = '';
+                try { nextBase = new URL(reqUrl).origin; } catch (e) { nextBase = tabUrl; }
+                resp = await addon.tabFetch({ tabUrl: nextBase }, reqUrl, init);
+            }
+        } else {
+            if (typeof addon.fetch !== 'function') throw new Error('addon 不支持 fetch');
+            resp = await addon.fetch(reqUrl, init);
+        }
+        if (!resp) throw new Error('addon 没有返回响应');
+        const outHeaders = {};
+        try { resp.headers.forEach((value, key) => { outHeaders[key] = String(value); }); } catch (e) { }
+        const buf = await resp.arrayBuffer();
+        return {
+            status: Number(resp.status) || 200,
+            statusText: String(resp.statusText || ''),
+            headers: outHeaders,
+            bodyB64: buf && buf.byteLength ? bytesToBase64(new Uint8Array(buf)) : '',
+        };
+    };
+
     // 共用推送：manual（手动点）/ auto（5s tick 自动）同一条路径；silent 时不弹成功/失败通知
     // skipWorkspace：自动同步里凭据与工作区快照分开判脏，避免一次 tick 推两遍
     const daemonPushCredentials = async (cfg, { silent = false, auto = false, skipWorkspace = false } = {}) => {
@@ -9252,6 +9323,7 @@
                     el.textContent = '|在线|';
                     el.classList.add('busy');
                     el.classList.remove('has');
+                    if (ping.browserBridgeActive) this.daemonBridgeEnsure(base);
                     this.daemonAutoSync(mod, {
                         force: ping.pendingAuth === true,
                         forceWorkspace: ping.pendingWorkspace === true,
@@ -9319,6 +9391,63 @@
                 }
             } finally {
                 this._daemonSyncBusy = false;
+            }
+        }
+
+        // addon 抓取通道：长轮询 daemon 的 /browser/next，执行后把响应回填 /browser/result。
+        // 只在 /ping 报告有排队请求时启动；连续 15 次空轮询（约 5 分钟）后退出，下次有请求再拉起。
+        daemonBridgeEnsure(base) {
+            if (this._daemonBridgeRunning) return;
+            this._daemonBridgeRunning = true;
+            this.daemonBridgeLoop(base).catch((e) => {
+                console.warn('[daemon] 浏览器抓取通道结束：', (e && e.message) || e);
+            }).finally(() => { this._daemonBridgeRunning = false; });
+        }
+
+        async daemonBridgeLoop(base) {
+            const addon = await daemonAddonReady(3000);
+            if (!addon) return;
+            try {
+                await fetch(`${base}/browser/hello`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ version: addon.version || '' }),
+                });
+            } catch (e) { return; }
+            let idle = 0;
+            while (idle < 15) {
+                const ctrl = new AbortController();
+                const timer = setTimeout(() => ctrl.abort(), 35000);
+                let res = null;
+                try {
+                    res = await fetch(`${base}/browser/next?wait=20000`, { signal: ctrl.signal });
+                } catch (e) {
+                    break;
+                } finally {
+                    clearTimeout(timer);
+                }
+                if (res.status === 204) { idle += 1; continue; }
+                if (!res.ok) break;
+                let data = null;
+                try { data = await res.json(); } catch (e) { continue; }
+                const request = data && data.request;
+                if (!request || !request.id) continue;
+                idle = 0;
+                let payload = null;
+                try {
+                    payload = { id: request.id, ...(await daemonBridgePerform(request)) };
+                } catch (e) {
+                    payload = { id: request.id, error: String((e && e.message) || e).slice(0, 500) };
+                }
+                try {
+                    await fetch(`${base}/browser/result`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(payload),
+                    });
+                } catch (e) {
+                    break;
+                }
             }
         }
 
