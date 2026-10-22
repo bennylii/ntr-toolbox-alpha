@@ -32,6 +32,7 @@ const { GlossaryPipeline } = await imp('glossary-pipeline.mjs');
 const { CheckPipeline, samplesToTsv } = await imp('check-pipeline.mjs');
 const { parseLgGlossary, planImport, applyImport, toLgGlossary } = await imp('glossary-io.mjs');
 const { parseBookUrl } = await imp('book-url.mjs');
+const { migratePool, poolEnabled, resolveSelections, poolSummary, resolveWorkerId } = await imp('worker-pool.mjs');
 const { collectChapters, buildSourceExport, manifestOf, splitResultLines, verifyImport, alignLgResult, exportBookSource, applyImportReport, createLgImportRunner, createLgReadbackRunner, readImportState } = await imp('lg-align.mjs');
 const { createAgentLlm } = await imp('agent-llm.mjs');
 const { createAgentLoop } = await imp('agent-loop.mjs');
@@ -43,6 +44,10 @@ const { createWorkspaceTools } = await imp('agent-workspace.mjs');
 const { createSkillCatalog } = await imp('agent-skills.mjs');
 const { createAgentEvents } = await imp('agent-events.mjs');
 const { createJobQueue } = await imp('job-queue.mjs');
+const { createWorkspaceRunner } = await imp('workspace-runner.mjs');
+const { BrowserBridge } = await imp('browser-bridge.mjs');
+const { createCrawlerService } = await imp('crawler-service.mjs');
+const { createAuthSession } = await imp('auth-session.mjs');
 const { templateFromStore, DEFAULT_TEMPLATE, PROMPT_SLOTS } = await imp('prompt.mjs');
 const { LlmScheduler } = await imp('scheduler.mjs');
 const { createProxyFetch, normalizeProxyConfig } = await imp('proxy.mjs');
@@ -67,15 +72,50 @@ const DB_PATH = typeof flags.db === 'string' && flags.db !== 'true' ? path.resol
 const store = new Store(DB_PATH);
 const engine = await loadEngine();
 
-function getWorkers() {
-  const workers = store.getConfig('workers');
-  if (!Array.isArray(workers) || workers.length === 0) return [];
-  return workers.map((w, i) => ({ id: w.id || `w${i}`, model: w.model, endpoint: w.endpoint, key: w.key || '' }));
+// 端点池是一次性迁移过来的（旧的「翻译池 + 可选助手池」→ 单池）；config.poolMigrated 守卫保证只跑一次
+if (!store.getConfig('poolMigrated')) {
+  const cfgAgent = store.getConfig('agent') || {};
+  const migrated = migratePool({ workers: store.getConfig('workers'), agentWorkers: cfgAgent.workers });
+  store.setConfig('workers', migrated.workers);
+  store.setConfig('workerOff', migrated.off);
+  store.setConfig('agent', { ...cfgAgent, workers: [] });
+  store.setConfig('poolMigrated', true);
+  const summary = poolSummary(migrated.workers, migrated.off);
+  log.log(`[pool] 端点池已迁移：${summary.total} 个（启用 ${summary.enabled} / 停用 ${summary.off}）`);
 }
+
+// 端点选择：翻译/Agent 各一个，空/失效 = 第一个启用端点；工作区空 = 跟随翻译
+const applySelections = () => {
+  const workers = store.getConfig('workers');
+  const off = store.getConfig('workerOff');
+  const llmCfg = store.getConfig('llm') || {};
+  const cfgAgent = store.getConfig('agent') || {};
+  const agentLlmCfg = cfgAgent.llm || {};
+  const wsCfg = store.getConfig('workspace') || {};
+  const sel = resolveSelections({ workers, off, llm: llmCfg, agentLlm: agentLlmCfg, workspace: wsCfg });
+  if ((llmCfg.workerId || '') !== sel.translate) store.setConfig('llm', { ...llmCfg, workerId: sel.translate });
+  if ((agentLlmCfg.workerId || '') !== sel.agent) {
+    store.setConfig('agent', { ...cfgAgent, llm: { ...agentLlmCfg, workerId: sel.agent } });
+  }
+  if ((wsCfg.workerId || '') !== sel.workspaceOverride) {
+    store.setConfig('workspace', { ...wsCfg, workerId: sel.workspaceOverride });
+  }
+  return sel;
+};
+applySelections();
+
+// 两个调度器都拿全部启用端点；本次用哪个由调用点 workerId 决定（翻译/Agent/工作区可各选一个）
+const getWorkers = () => poolEnabled(store.getConfig('workers'), store.getConfig('workerOff'));
 
 // 出网代理：配置每次请求现读（控制台保存即生效）；站点 API 与两个模型池共用同一份配置
 const getProxy = () => store.getConfig('proxy');
 const proxyFetch = createProxyFetch({ getProxy, log: (m) => log.log(m) });
+
+// 站点账号自动续期（用户名密码 → auth refresh cookie）；access token 仍走 config.token
+const authSession = createAuthSession({ store, fetchImpl: proxyFetch, log });
+// addon 抓取通道 + 附属项目现成爬虫（外部模块可选加载）
+const browserBridge = new BrowserBridge({ log });
+const crawlerService = createCrawlerService({ store, proxyFetch, browserBridge, log, repoRoot });
 
 function makeClient(book) {
   const origin = book.origin || store.getConfig('origin') || 'https://n.novelia.cc';
@@ -85,6 +125,14 @@ function makeClient(book) {
     origin, token: store.getConfig('token') || '', engine, fetchImpl: proxyFetch, retries,
     // 传输层重试可观测（代理链路抖动：ECONNRESET / fetch failed / 超时）；次数在控制台「站点与凭据」可调
     onRetry: (e, n, label) => log.log(`  站点请求失败，重试 ${n}/${retries}：${(e && e.message) || e}（${String(label).slice(0, 80)}）`),
+    // 401 单次刷新重试：只有保存了账号才接管；否则保留原错误
+    onUnauthorized: async () => {
+      if (!authSession.status().configured) return '';
+      try { return await authSession.ensureFresh({ force: true }); } catch (err) {
+        log.error(`[auth] 401 续期失败：${(err && err.message) || err}`);
+        return '';
+      }
+    },
   });
 }
 
@@ -110,8 +158,7 @@ const scheduler = new LlmScheduler({
   },
 });
 
-// 助手/术语池（工具调用模型）：config.agent.workers 非空时独立成池（独立并发/限流，不与翻译互抢并发门）；
-// 空/缺省 = 跟随翻译池（/auth 推送与设置页编辑都会镜像过去）
+// 助手/术语池（工具调用模型）：同一份启用端点，按 Agent 选择点名（独立并发/限流，不与翻译互抢并发门）
 const agentCfg0 = store.getConfig('agent') || {};
 const agentLlmCfg = agentCfg0.llm || {};
 const agentScheduler = new LlmScheduler({
@@ -123,7 +170,7 @@ const agentScheduler = new LlmScheduler({
     transportRetries: pickNum(undefined, agentLlmCfg.transportRetries, 3),
     maxPromptChars: Math.max(1000, pickNum(undefined, agentLlmCfg.maxPromptChars, 12000)),
     strictPrompt: agentLlmCfg.strictPrompt === true,
-    workers: Array.isArray(agentCfg0.workers) && agentCfg0.workers.length > 0 ? agentCfg0.workers : getWorkers(),
+    workers: getWorkers(),
   },
 });
 
@@ -160,6 +207,9 @@ const glossaryPipeline = new GlossaryPipeline({
 
 const checkPipeline = new CheckPipeline({ store, engine, makeClient, log });
 
+// 移植的串行 GPT 工作区（站点快照只读同步；daemon 持久队列；不自动开跑）
+const workspaceRunner = createWorkspaceRunner({ store, pipeline, crawler: crawlerService, log });
+
 // Agent（助手池 = agentScheduler；与翻译池互不抢并发门）
 const lgImportRunner = createLgImportRunner({ store, makeClient, log });
 const lgReadbackRunner = createLgReadbackRunner({ store, makeClient, log });
@@ -175,7 +225,16 @@ const skillCatalog = createSkillCatalog({
   log,
 });
 const readTools = createReadTools({ store, engine, makeClient, log });
-const agentLlm = createAgentLlm({ scheduler: agentScheduler, log });
+const agentLlm = createAgentLlm({
+  scheduler: agentScheduler,
+  log,
+  // 每次调用现读「Agent 端点」选择；端点被删/停用时 resolveWorkerId 自动落到第一个启用端点
+  getWorkerId: () => resolveWorkerId(
+    store.getConfig('workers'),
+    store.getConfig('workerOff'),
+    ((store.getConfig('agent') || {}).llm || {}).workerId,
+  ),
+});
 const agentEvents = createAgentEvents();
 const agentApprovalDefault = flags.auto === true
   ? 'auto'
@@ -523,10 +582,12 @@ switch (command) {
     break;
   }
   case 'translate': {
+    authSession.start();
     await runBooks(flags.book);
     break;
   }
   case 'watch': {
+    authSession.start();
     const intervalMin = Math.max(1, Number(flags.interval) || 30);
     const watchJob = flags.job === 'glossary' ? 'glossary' : 'translate';
     log.log(`watch 模式（job=${watchJob}）：每 ${intervalMin} 分钟一次（Ctrl-C 退出）`);
@@ -548,7 +609,13 @@ switch (command) {
     const cfgServe = store.getConfig('serve') || {};
     const port = Math.max(1, Number(flags.port) || Number(cfgServe.port) || 7331);
     try { fs.writeFileSync(path.join(here, '.serve-port'), String(port), 'utf8'); } catch { }
-    await startServer({ store, pipeline, glossaryPipeline, checkPipeline, scheduler, agentScheduler, queue: jobQueue, makeClient, engine, agentLoop, agentEvents, port, log, lgImportRunner, lgReadbackRunner });
+    workspaceRunner.recover();   // 崩溃/重启遗留的 running → pending（仍需手动点开始）
+    authSession.start();         // 自动续期（配置了用户名密码/refresh 才动作）
+    await startServer({
+      store, pipeline, glossaryPipeline, checkPipeline, scheduler, agentScheduler, queue: jobQueue,
+      makeClient, engine, agentLoop, agentEvents, port, log, lgImportRunner, lgReadbackRunner,
+      workspaceRunner, authSession, crawlerService, browserBridge,
+    });
     log.log('serve 模式：Ctrl-C 退出');
     await new Promise(() => { });
   }
@@ -560,16 +627,29 @@ switch (command) {
       log.log(`  ${b.key}  [${b.state}] ${b.title || ''}  已译章节=${prog.length}`);
     });
     log.log(`open proposals: ${store.listProposals().filter((x) => x.status === 'open').length}`);
-    log.log(`workers: ${getWorkers().length} 个（auth / 油猴同步写入）`);
+    log.log(`workers: ${getWorkers().length} 个启用端点（auth / 油猴同步写入）`);
+    const poolSum = poolSummary(store.getConfig('workers'), store.getConfig('workerOff'));
+    log.log(`端点池: 共 ${poolSum.total} 个（启用 ${poolSum.enabled}${poolSum.off ? ` / 停用 ${poolSum.off}` : ''}）`);
+    const sel = resolveSelections({
+      workers: store.getConfig('workers'),
+      off: store.getConfig('workerOff'),
+      llm: store.getConfig('llm'),
+      agentLlm: (store.getConfig('agent') || {}).llm,
+      workspace: store.getConfig('workspace'),
+    });
+    log.log(`端点选择: 翻译=${sel.translate || '—'} / Agent=${sel.agent || '—'} / 工作区=${sel.workspaceOverride || '跟随翻译'}（生效 ${sel.workspace || '—'}）`);
     const llm = scheduler.stats();
     log.log(`llm: maxInFlight=${llm.maxInFlight} workers=${llm.workers} 请求=${llm.requests} 传输重试=${llm.transportRetries} 在途峰值=${llm.maxObservedInFlight}`);
     const ag = agentScheduler.stats();
-    const agExplicit = (store.getConfig('agent') || {}).workers || [];
-    log.log(`llm(助手/术语池): maxInFlight=${ag.maxInFlight} workers=${ag.workers}${agExplicit.length > 0 ? `（显式 ${agExplicit.length} 个）` : '（跟随翻译池）'} 请求=${ag.requests} 在途峰值=${ag.maxObservedInFlight}`);
+    log.log(`llm(助手/术语池): maxInFlight=${ag.maxInFlight} workers=${ag.workers}（用途含 Agent 的） 请求=${ag.requests} 在途峰值=${ag.maxObservedInFlight}`);
     const u = store.usageTotals();
     log.log(`usage: 轮次=${u.rows} 请求=${u.requests} prompt=${u.promptTokens} completion=${u.completionTokens}`);
     const px = normalizeProxyConfig(getProxy());
     log.log(`proxy: ${px.enabled && px.url ? `已启用 ${px.url}（直连列表 ${px.noProxy}）` : '未启用（全部直连）'}`);
+    const auth = authSession.status();
+    log.log(`auth: ${auth.configured ? `用户 ${auth.username || '—'} / token ${auth.tokenExp ? new Date(auth.tokenExp).toLocaleString() : '无'} / 自动续期 ${auth.autoRefresh ? '开' : '关'}` : '未配置用户名密码'}${auth.lastError ? ` / 最近错误：${auth.lastError}` : ''}`);
+    const crawler = crawlerService.status();
+    log.log(`crawler: ${crawler.loaded ? `已加载 ${crawler.providers.length} 个源站（${crawler.modulePath}）` : '未加载（浏览器爬虫任务将回退站点服务端同步）'} / addon ${crawler.addonConnected ? `已连接 ${crawler.addonVersion || ''}` : '未连接'}`);
     log.log('控制台: node daemon/index.mjs serve 后打开 http://127.0.0.1:7331/ui（设置/规则/提示词/任务都在页面里）');
     break;
   }

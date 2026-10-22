@@ -3,6 +3,7 @@
 // 安全：跨域仅放行 站点域名 与 本机；非白名单 Origin 的写请求/预检一律 403（页面自身同源访问不受影响）。
 // /run 为单队列（FIFO 串行）——同一时刻最多一个 runBook；每次 run 的选项按次传入，不改共享配置。
 import http from 'node:http';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,6 +17,8 @@ import { PRESET_NAMES, presetInfo, readTextPreserveConfig } from './preserve.mjs
 import { VERSION } from './version.mjs';
 import { createProxyFetch, normalizeProxyConfig, assertProxyConfig, curlAvailable } from './proxy.mjs';
 import { resetSummaryIfBeyond } from './agent-session.mjs';
+import { poolView, poolEnabled, resolveSelections, mergeSavedWorkers, mergeAuthWorkers, findWorker } from './worker-pool.mjs';
+import { PROFILES, defaultEndpoint } from './llm-protocol.mjs';
 
 const DAEMON_DIR = path.dirname(fileURLToPath(import.meta.url));
 const UPLOAD_MAX_BYTES = 20 * 1024 * 1024;
@@ -72,7 +75,7 @@ const normalizeContextLines = (raw, field) => {
   return Number.isFinite(n) ? Math.max(0, Math.min(20, n)) : 0;
 };
 
-export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, scheduler, agentScheduler = null, queue, makeClient, engine, agentLoop, agentEvents, port = 7331, log = console, lgImportRunner = null, lgReadbackRunner = null, lgDirs = null }) {
+export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, scheduler, agentScheduler = null, queue, makeClient, engine, agentLoop, agentEvents, port = 7331, log = console, lgImportRunner = null, lgReadbackRunner = null, lgDirs = null, workspaceRunner = null, authSession = null, crawlerService = null, browserBridge = null }) {
   // 单队列（控制面 /run 与 Agent 工具共用；未传入时按本进程管线自建）
   const jobQueue = queue || createJobQueue({
     resolveRunner: (job) => ({ glossary: glossaryPipeline, check: checkPipeline, translate: pipeline }[job]),
@@ -89,8 +92,54 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
     ...(llm.strictPrompt !== undefined ? { strictPrompt: llm.strictPrompt === true } : {}),
   });
 
-  // 助手池显式配置 = config.agent.workers 非空；空/缺省 = 跟随翻译池（/auth 推送镜像过去）
-  const agentPoolExplicit = (cfgAgent) => Array.isArray(cfgAgent && cfgAgent.workers) && cfgAgent.workers.length > 0;
+  // 端点池：单池 + 停用（workerOff）。调度器拿全部启用端点；本次用哪个由 llm/agent/workspace 的 workerId 决定。
+  const poolSnapshot = () => ({
+    workers: store.getConfig('workers'),
+    off: store.getConfig('workerOff'),
+    llm: llmConfig(),
+    agentLlm: (store.getConfig('agent') || {}).llm || {},
+    workspace: store.getConfig('workspace') || {},
+  });
+  const currentSelection = () => {
+    const p = poolSnapshot();
+    return resolveSelections({ workers: p.workers, off: p.off, llm: p.llm, agentLlm: p.agentLlm, workspace: p.workspace });
+  };
+  // 端点被删/停用后把选择落到第一个启用端点；工作区失效则回「跟随翻译设置」
+  const sanitizeSelections = () => {
+    const sel = currentSelection();
+    const llm = llmConfig();
+    if ((llm.workerId || '') !== sel.translate) store.setConfig('llm', { ...llm, workerId: sel.translate });
+    const cfgAgent = store.getConfig('agent') || {};
+    const agentLlm = cfgAgent.llm || {};
+    if ((agentLlm.workerId || '') !== sel.agent) {
+      store.setConfig('agent', { ...cfgAgent, llm: { ...agentLlm, workerId: sel.agent } });
+    }
+    const ws = store.getConfig('workspace') || {};
+    if ((ws.workerId || '') !== sel.workspaceOverride) {
+      store.setConfig('workspace', { ...ws, workerId: sel.workspaceOverride });
+    }
+    return sel;
+  };
+  const applyPool = () => {
+    const p = poolSnapshot();
+    const pool = poolEnabled(p.workers, p.off);
+    if (scheduler) scheduler.setWorkers(pool);
+    if (agentScheduler) agentScheduler.setWorkers(pool);
+    sanitizeSelections();
+  };
+  const protocolOf = (profileId) => (PROFILES.find((p) => p.id === (profileId || '')) || PROFILES[0]).protocol;
+  // 端点池视图（控制台读）：key 掩码 + 协议 + 两个调度器的 per-worker 观测（请求/失败/冷却/最近使用）
+  const poolForWorkspace = () => {
+    const st = scheduler ? scheduler.stats() : null;
+    const ag = agentScheduler ? agentScheduler.stats() : null;
+    return poolView(store.getConfig('workers'), store.getConfig('workerOff')).map((w) => {
+      const pick = (src) => {
+        const b = src && src.byWorker ? src.byWorker[w.id] : null;
+        return b ? { requests: b.requests || 0, failures: b.failures || 0, coolingMs: b.coolingMs || 0, lastAt: b.lastAt || 0 } : null;
+      };
+      return { ...w, key: maskKey(w.key), protocol: protocolOf(w.profile && w.profile.id), translate: pick(st), agent: pick(ag) };
+    });
+  };
 
   // @技能点名：解析文本里的技能；未知名返回错误与可用清单（发送/重发/编辑共用）
   // 查询前重扫技能目录（用户技能可被面板/沙箱运行时增改，对齐 LG「每查询现扫磁盘」）
@@ -101,19 +150,6 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
     const m = agentLoop.skills.mentions(s);
     if (m.unknown.length > 0) return { error: `未知技能：${m.unknown.join('、')}`, knownSkills: agentLoop.skills.list().map((x) => x.name) };
     return { skills: m.skills };
-  };
-
-  // worker 列表合并：GET 永远只回掩码 key；客户端保存时 key 留空（或仍是掩码）= 沿用同 id 既有明文 key
-  const maskMergeWorkers = (incoming, existing) => {
-    const prevById = new Map((existing || []).map((w, i) => [String(w.id || `w${i}`), w]));
-    return (incoming || [])
-      .filter((w) => w && w.endpoint)
-      .map((w, i) => {
-        const id = String(w.id || `w${i}`);
-        const key = String(w.key || '');
-        const prev = prevById.get(id);
-        return { id, model: w.model || '', endpoint: w.endpoint, key: (key === '' || key.includes('…')) ? ((prev && prev.key) || '') : key };
-      });
   };
 
   const serveConfig = () => store.getConfig('serve') || {};
@@ -149,7 +185,10 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
     const allowed = originAllowed(origin, extraOrigins());
     const cors = { ...CORS_BASE, ...(allowed && origin ? { 'Access-Control-Allow-Origin': origin } : (allowed ? { 'Access-Control-Allow-Origin': '*' } : {})) };
     const send = (code, obj) => { res.writeHead(code, { ...cors, 'content-type': 'application/json' }); res.end(JSON.stringify(obj, null, 2)); };
-    const html = (code, text) => { res.writeHead(code, { ...cors, 'content-type': 'text/html; charset=utf-8' }); res.end(text); };
+    const html = (code, text) => {
+      res.writeHead(code, { ...cors, 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+      res.end(text);
+    };
 
     if (!allowed) {
       if (req.method === 'OPTIONS' || req.method === 'POST') { send(403, { ok: false, error: `Origin 不在白名单：${origin}` }); return; }
@@ -169,7 +208,16 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
       }
       if (req.method === 'GET' && url.pathname === '/ping') {
         // pendingAuth：控制台请求了「从站点同步」，等油猴下次探测时推凭据（免凭据接口，别泄露别的）
-        send(200, { ok: true, name: 'ntr-daemon', port, version: VERSION, pendingAuth: Boolean(authRequestFresh()) });
+        // pendingWorkspace：控制台请求了「同步工作区」，油猴即使指纹未变也强推一次 workspace-gpt 快照
+        const wsOps = workspaceRunner ? workspaceRunner.opsStatus() : null;
+        send(200, {
+          ok: true, name: 'ntr-daemon', port, version: VERSION,
+          pendingAuth: Boolean(authRequestFresh()),
+          pendingWorkspace: Boolean(workspaceRunner && workspaceRunner.pendingSync()),
+          pendingWorkspaceOps: wsOps ? Number(wsOps.pending) || 0 : 0,
+          browserBridgeActive: Boolean(browserBridge && browserBridge.pendingCount && browserBridge.pendingCount() > 0),
+          crawler: crawlerService ? crawlerService.status() : null,
+        });
         return;
       }
       if (req.method === 'GET' && url.pathname === '/status') {
@@ -179,6 +227,7 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
         }));
         send(200, {
           ok: true,
+          version: VERSION,
           books,
           runs: store.listRuns(10),
           metrics: store.metricsSummary().slice(-6),
@@ -187,23 +236,30 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
           llmAgent: agentScheduler ? agentScheduler.stats() : null,
           usage: store.usageTotals(),
           lastSync: store.getConfig('lastSync') || null,
+          workspace: workspaceRunner ? {
+            running: workspaceRunner.running,
+            currentTask: workspaceRunner.currentTask,
+            stats: store.workspaceJobStats(),
+          } : null,
           serve: { port, ...serveConfig() },
           proxy: normalizeProxyConfig(store.getConfig('proxy')),
         });
         return;
       }
       if (req.method === 'GET' && url.pathname === '/settings') {
-        const workers = store.getConfig('workers') || [];
         const cfgAgent = store.getConfig('agent') || {};
-        const maskList = (list) => (list || []).map((w, i) => ({ id: w.id || `w${i}`, model: w.model || '', endpoint: w.endpoint || '', key: maskKey(w.key) }));
         send(200, {
           ok: true,
           settings: {
             llm: llmConfig(),
-            agent: { ...cfgAgent, ...(Array.isArray(cfgAgent.workers) ? { workers: maskList(cfgAgent.workers) } : {}) },
+            agent: { ...cfgAgent, workers: undefined },
             origin: store.getConfig('origin') || 'https://n.novelia.cc',
             tokenSet: Boolean(store.getConfig('token')),
-            workers: maskList(workers),
+            workers: poolForWorkspace(),
+            // 当前生效选择：translate/agent 各一个端点，workspace 为工作区覆盖（空 = 跟随翻译）
+            selection: currentSelection(),
+            // 设置页渲染「接口格式 / 思考强度」下拉与默认端点用（形状同 llm-protocol 的 PROFILES）
+            workerProfiles: PROFILES.map((p) => ({ ...p, endpoint: defaultEndpoint(p.id) })),
             lastSync: store.getConfig('lastSync') || null,
             authRequest: authRequestFresh(),
             serve: { port, ...serveConfig() },
@@ -214,6 +270,8 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
               contextAfter: normalizeContextLines(store.getConfig('translate'), 'contextAfter'),
             },
             textPreserve: { ...readTextPreserveConfig(store), presets: presetInfo() },
+            auth: authSession ? authSession.status() : null,
+            crawler: crawlerService ? crawlerService.status() : null,
           },
         });
         return;
@@ -225,28 +283,41 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
           store.setConfig('llm', merged);
           if (scheduler) scheduler.setOptions(schedulerOptionsFrom(merged));
         }
+        // 端点池：workers（整池保存）+ workerOff（工作区页的启用开关只提交单 id 增量；
+        // 整池保存时以本次提交为准，false 才能清掉旧的停用状态）
+        const curOff = store.getConfig('workerOff') || {};
+        let off = curOff;
+        if (body.workerOff && typeof body.workerOff === 'object') {
+          off = Array.isArray(body.workers) ? { ...body.workerOff } : { ...curOff, ...body.workerOff };
+        }
         if (Array.isArray(body.workers)) {
-          const merged = maskMergeWorkers(body.workers, store.getConfig('workers'));
-          store.setConfig('workers', merged);
-          if (scheduler) scheduler.setWorkers(merged);
-          if (agentScheduler && !agentPoolExplicit(store.getConfig('agent'))) agentScheduler.setWorkers(merged);
+          const merged = mergeSavedWorkers({
+            incoming: body.workers,
+            existing: store.getConfig('workers'),
+            off: curOff,
+            workerOff: off,
+          });
+          store.setConfig('workers', merged.workers);
+          off = merged.off;
+        }
+        if (Array.isArray(body.workers) || body.workerOff) {
+          store.setConfig('workerOff', off);
+          applyPool();
         }
         if (body.agent && typeof body.agent === 'object') {
           const cfgAgent = store.getConfig('agent') || {};
-          const incoming = { ...body.agent };
-          if (Array.isArray(incoming.workers)) {
-            incoming.workers = maskMergeWorkers(incoming.workers, cfgAgent.workers);
-            // 空数组 = 回到「跟随翻译池」；非空 = 显式助手池
-            if (agentScheduler) agentScheduler.setWorkers(incoming.workers.length > 0 ? incoming.workers : (store.getConfig('workers') || []));
-          }
+          const incoming = { ...body.agent, workers: undefined };   // 助手池已并入单池，不再单独存
           if (incoming.llm && typeof incoming.llm === 'object') {
             incoming.llm = { ...(cfgAgent.llm || {}), ...incoming.llm };
             if (agentScheduler) agentScheduler.setOptions(schedulerOptionsFrom(incoming.llm));
           }
-          const merged = { ...cfgAgent, ...incoming };
+          const merged = { ...cfgAgent, ...incoming, workers: [] };
           store.setConfig('agent', merged);
           if (agentLoop && agentLoop.setOptions) agentLoop.setOptions(merged);
         }
+        // 选择项（llm.workerId / agent.llm.workerId / workspace.workerId）保存后统一校验；
+        // 端点被删/停用时落到第一个启用端点（工作区回到「跟随翻译」）
+        if (body.llm || body.agent || Array.isArray(body.workers) || body.workerOff) sanitizeSelections();
         if (typeof body.origin === 'string' && body.origin.trim() !== '') store.setConfig('origin', body.origin.trim());
         if (body.serve && typeof body.serve === 'object') {
           const cur = serveConfig();
@@ -468,14 +539,115 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
         send(200, { ok: true, at });
         return;
       }
+      if (req.method === 'GET' && url.pathname === '/auth/status') {
+        send(200, { ok: true, auth: authSession ? authSession.status() : { configured: false } });
+        return;
+      }
+      // 自动续期开关：勾选即保存，不再必须点「保存并登录」
+      if (req.method === 'POST' && url.pathname === '/auth/config') {
+        if (!authSession) { send(503, { ok: false, error: '自动续期未装配' }); return; }
+        const body = await readBody();
+        const auth = authSession.setAutoRefresh(body.autoRefresh === true);
+        send(200, { ok: true, auth });
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/auth/login') {
+        if (!authSession) { send(503, { ok: false, error: '自动续期未装配' }); return; }
+        const body = await readBody();
+        try {
+          const result = await authSession.login({ username: body.username, password: body.password, autoRefresh: body.autoRefresh });
+          send(200, { ok: true, ...result, auth: authSession.status() });
+        } catch (err) {
+          send(400, { ok: false, error: (err && err.message) || String(err), auth: authSession.status() });
+        }
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/auth/refresh') {
+        if (!authSession) { send(503, { ok: false, error: '自动续期未装配' }); return; }
+        await readBody();
+        try {
+          const result = await authSession.refresh({ forceLogin: true });
+          send(200, { ok: true, ...result, auth: authSession.status() });
+        } catch (err) {
+          send(400, { ok: false, error: (err && err.message) || String(err), auth: authSession.status() });
+        }
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/auth/clear') {
+        if (!authSession) { send(503, { ok: false, error: '自动续期未装配' }); return; }
+        await readBody();
+        const result = authSession.clear();
+        send(200, { ok: true, ...result, auth: authSession.status() });
+        return;
+      }
+      if (req.method === 'GET' && url.pathname === '/crawler/status') {
+        send(200, { ok: true, crawler: crawlerService ? crawlerService.status() : { loaded: false }, bridge: browserBridge ? browserBridge.status() : null });
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/crawler/config') {
+        if (!crawlerService) { send(503, { ok: false, error: '爬虫服务未装配' }); return; }
+        const body = await readBody();
+        try {
+          const cfg = await crawlerService.configure({ modulePath: body.modulePath, transport: body.transport });
+          send(200, { ok: true, config: cfg, crawler: crawlerService.status() });
+        } catch (err) {
+          send(400, { ok: false, error: (err && err.message) || String(err), crawler: crawlerService.status() });
+        }
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/crawler/reload') {
+        if (!crawlerService) { send(503, { ok: false, error: '爬虫服务未装配' }); return; }
+        await readBody();
+        try {
+          await crawlerService.reload();
+          send(200, { ok: true, crawler: crawlerService.status() });
+        } catch (err) {
+          send(400, { ok: false, error: (err && err.message) || String(err), crawler: crawlerService.status() });
+        }
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/browser/hello') {
+        if (!browserBridge) { send(503, { ok: false, error: '浏览器通道未装配' }); return; }
+        const body = await readBody();
+        send(200, { ok: true, bridge: browserBridge.hello(body || {}) });
+        return;
+      }
+      if (req.method === 'GET' && url.pathname === '/browser/next') {
+        if (!browserBridge) { send(503, { ok: false, error: '浏览器通道未装配' }); return; }
+        const wait = Math.max(0, Math.min(30000, Math.floor(Number(url.searchParams.get('wait')) || 20000)));
+        const item = await browserBridge.next(wait);
+        if (!item) { res.writeHead(204, cors); res.end(); return; }
+        send(200, { ok: true, request: item });
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/browser/result') {
+        if (!browserBridge) { send(503, { ok: false, error: '浏览器通道未装配' }); return; }
+        const body = await readBody();
+        try {
+          browserBridge.resolve(body || {});
+          send(200, { ok: true });
+        } catch (err) {
+          send(400, { ok: false, error: (err && err.message) || String(err) });
+        }
+        return;
+      }
       if (req.method === 'POST' && url.pathname === '/auth') {
         const body = await readBody();
-        if (body.token) store.setConfig('token', body.token);
-        if (Array.isArray(body.workers)) store.setConfig('workers', body.workers);
+        if (body.token) {
+          if (!authSession || !authSession.acceptPushedToken(body.token)) store.setConfig('token', body.token);
+        }
         if (body.origin) store.setConfig('origin', body.origin);
-        if (scheduler && Array.isArray(body.workers)) scheduler.setWorkers(body.workers);   // 热更新，无需重启
-        // 助手池「跟随翻译池」模式：同步镜像；显式配置过则不被推送覆盖
-        if (agentScheduler && Array.isArray(body.workers) && !agentPoolExplicit(store.getConfig('agent'))) agentScheduler.setWorkers(body.workers);
+        // 站点清单为准（连 profile/concurrency 一起），但停用是 daemon 独有的概念，只按 id 沿用
+        if (Array.isArray(body.workers)) {
+          const merged = mergeAuthWorkers({
+            incoming: body.workers,
+            existing: store.getConfig('workers'),
+            off: store.getConfig('workerOff'),
+          });
+          store.setConfig('workers', merged.workers);
+          store.setConfig('workerOff', merged.off);
+          applyPool();   // 热更新 + 选择项校验，无需重启
+        }
         // 同步来源可观测：只记元数据，不记 token；mode 区分手动点按与油猴自动同步
         store.setConfig('lastSync', {
           at: Date.now(),
@@ -488,6 +660,134 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
         store.setConfig('authRequest', null);   // 推送已到：清掉同步请求标志
         log.log('[auth] 凭据/翻译器配置已更新');
         send(200, { ok: true, workers: Array.isArray(body.workers) ? body.workers.length : undefined });
+        return;
+      }
+      // 翻译器测试（工作区页「测试」按钮）：点名直发一次，停用/池外的也能测
+      if (req.method === 'POST' && url.pathname === '/workspace/test-worker') {
+        const body = await readBody();
+        const w = findWorker(store.getConfig('workers'), body.id);
+        if (!w) { send(404, { ok: false, error: '翻译器不存在' }); return; }
+        const pool = poolSnapshot();
+        const inPool = poolEnabled(pool.workers, pool.off).some((x) => x.id === w.id);
+        const target = (inPool && scheduler) || agentScheduler || scheduler;
+        if (!target) { send(503, { ok: false, error: '调度器未装配' }); return; }
+        const r = await target.testWorker(w, [{ role: 'user', content: 'ping' }]);
+        send(200, {
+          ok: r.ok === true,
+          error: String(r.error || ''),
+          content: String(r.content || '').slice(0, 300),
+          latencyMs: Number(r.latencyMs) || 0,
+          model: w.model,
+          protocol: r.protocol || (PROFILES.find((p) => p.id === w.profile.id) || PROFILES[0]).protocol,
+          workerId: w.id,
+        });
+        return;
+      }
+      // ---- 移植的串行 GPT 工作区（站点快照单向同步 + daemon 持久队列）----
+      if (req.method === 'GET' && url.pathname === '/workspace') {
+        if (!workspaceRunner) { send(503, { ok: false, error: '工作区运行器未装配' }); return; }
+        send(200, {
+          ok: true,
+          ...workspaceRunner.state(),
+          pool: poolForWorkspace(),
+          selection: currentSelection(),
+          auth: authSession ? authSession.status() : null,
+        });
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/workspace/snapshot') {
+        if (!workspaceRunner) { send(503, { ok: false, error: '工作区运行器未装配' }); return; }
+        const declared = Number(req.headers['content-length'] || 0);
+        if (declared > 2 * 1024 * 1024) { send(413, { ok: false, error: '快照过大' }); return; }
+        const body = await readBody();
+        try {
+          const result = workspaceRunner.importSnapshot(body, {
+            origin: body.origin || req.headers.origin || '',
+            page: body.page || '',
+          });
+          send(200, { ok: true, ...result });
+        } catch (err) {
+          send(400, { ok: false, error: (err && err.message) || String(err) });
+        }
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/workspace/request') {
+        if (!workspaceRunner) { send(503, { ok: false, error: '工作区运行器未装配' }); return; }
+        await readBody();
+        const at = workspaceRunner.requestSync();
+        log.log('[workspace] 已请求站点页面强推一次工作区快照');
+        send(200, { ok: true, at });
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/workspace/config') {
+        if (!workspaceRunner) { send(503, { ok: false, error: '工作区运行器未装配' }); return; }
+        const body = await readBody();
+        if (body.workerId !== undefined) {
+          const id = String(body.workerId || '').trim();
+          if (id && !poolEnabled(store.getConfig('workers'), store.getConfig('workerOff')).some((w) => w.id === id)) {
+            send(400, { ok: false, error: `端点不在池里：${id}` });
+            return;
+          }
+          body.workerId = id;
+        }
+        const config = workspaceRunner.setConfig(body || {});
+        sanitizeSelections();
+        send(200, { ok: true, config });
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/workspace/control') {
+        if (!workspaceRunner) { send(503, { ok: false, error: '工作区运行器未装配' }); return; }
+        const body = await readBody();
+        const action = String(body.action || '');
+        const task = String(body.task || '');
+        let result;
+        try {
+          if (action === 'start') result = workspaceRunner.start();
+          else if (action === 'pause') result = workspaceRunner.pause();
+          else if (action === 'retry') result = workspaceRunner.retry(task, { top: body.top === true });
+          else if (action === 'retry-all') result = workspaceRunner.retryAll({ top: body.top === true });
+          else if (action === 'delete') result = workspaceRunner.delete(task);
+          else if (action === 'clear-done') result = workspaceRunner.clearDone();
+          else if (action === 'clear-queue') result = workspaceRunner.clearQueue();
+          else if (action === 'clear-records') result = workspaceRunner.clearRecords();
+          else if (action === 'reorder') result = workspaceRunner.reorder(body.tasks);
+          else if (action === 'move-top') result = workspaceRunner.moveTop(task);
+          else if (action === 'move-bottom') result = workspaceRunner.moveBottom(task);
+          else if (action === 'move-up') result = workspaceRunner.moveUp(task);
+          else if (action === 'move-down') result = workspaceRunner.moveDown(task);
+          else if (action === 'ops-retry') result = { retried: workspaceRunner.retryOps() };
+          else if (action === 'reimport') result = workspaceRunner.reimport();
+          else { send(400, { ok: false, error: `未知动作：${action}` }); return; }
+        } catch (err) {
+          send(400, { ok: false, error: (err && err.message) || String(err) });
+          return;
+        }
+        if (result && result.ok === false) { send(409, { ok: false, ...result }); return; }
+        send(200, { ok: true, result, state: workspaceRunner.state() });
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/workspace/ops/claim') {
+        if (!workspaceRunner) { send(503, { ok: false, error: '工作区运行器未装配' }); return; }
+        const body = await readBody();
+        const claimId = String(body.claimId || crypto.randomUUID());
+        const ops = workspaceRunner.claimOps(claimId, body.limit);
+        send(200, { ok: true, claimId, ops });
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/workspace/ops/ack') {
+        if (!workspaceRunner) { send(503, { ok: false, error: '工作区运行器未装配' }); return; }
+        const body = await readBody();
+        const claimId = String(body.claimId || '');
+        if (!claimId) { send(400, { ok: false, error: '缺少 claimId' }); return; }
+        const result = workspaceRunner.ackOps(claimId, body.results);
+        send(200, { ok: true, ...result, ops: workspaceRunner.opsStatus() });
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/workspace/ops/retry') {
+        if (!workspaceRunner) { send(503, { ok: false, error: '工作区运行器未装配' }); return; }
+        await readBody();
+        const retried = workspaceRunner.retryOps();
+        send(200, { ok: true, retried, ops: workspaceRunner.opsStatus() });
         return;
       }
       if (req.method === 'POST' && url.pathname === '/run') {
