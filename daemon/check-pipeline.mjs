@@ -3,6 +3,7 @@
 // 只读站点数据；报告落 runs.statsJson；--propose 时把样例汇总成一条提案；不自动改站点。
 import { checkAligned, QUALITY_CODES } from './quality.mjs';
 import { effectivePreserveRules } from './preserve.mjs';
+import { acquireBookLock } from './book-lock.mjs';
 
 export function samplesToTsv(samples) {
   const rows = [['code', 'chapter', 'jp', 'zh', 'detail']];
@@ -31,8 +32,7 @@ export class CheckPipeline {
 
   async runBook(bookKey, { signal, options } = {}) {
     const opt = { ...this.options, ...(options || {}) };
-    const holder = `daemon:${process.pid}:check`;
-    if (!this.store.acquireLock(bookKey, holder)) throw new Error('同书已有运行器在跑（锁被占用）');
+    const lock = acquireBookLock({ store: this.store, bookKey, role: 'check', log: this.log });
     const runId = this.store.startRun(bookKey, 'check');
     const t0 = Date.now();
     try {
@@ -112,7 +112,7 @@ export class CheckPipeline {
       this.store.setBookState(bookKey, state);
       throw e;
     } finally {
-      this.store.releaseLock(bookKey, holder);
+      lock.release();
     }
   }
 }

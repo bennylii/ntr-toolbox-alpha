@@ -2,6 +2,41 @@
 
 All notable changes 按版本记录；版本号跟随油猴脚本 `@version`。
 
+## 未发布（daemon + user.js v0.8.0-alpha.7）
+
+用户确认「GPT 工作区放进 daemon」并补充：**daemon 原生导入入口也要能从 n.novelia.cc 的 NTR ToolBox 直接添加**。本版把书锁做可靠、把原生任务做成与站点快照完全隔离的一等队列，并接上控制台/浏览器两个入口。
+
+### 书锁可靠性（`daemon/book-lock.mjs` + `instance-lock.mjs`）
+
+- **唯一 holder**：`daemon:<pid>:<role>:<uuid>`，translate/glossary/check 各自独立；替换旧的共用 `daemon:<pid>`（先结束的任务会误删后者的锁）。
+- **原子获取**：`Store.acquireLock` 改为 `BEGIN IMMEDIATE` 事务内查锁→判断→UPSERT；TTL 从 6 小时降到 **15 分钟**，管线 60 秒心跳续租，`release()` 幂等并按 holder 精确删除。
+- **死进程接管**：解析 holder PID；`ESRCH` 明确退出可立即接管，活进程/无法判断则拒绝。冲突文案带 bookKey、holder、持锁秒数、进程状态与控制台「运行锁」入口。
+- **janitor + 单实例**：serve 启动与每 60 秒清理死进程锁/过期无 PID 锁；`serve` 用 `<dbPath>.serve.lock` 拒绝第二个同库进程（死 PID 旧锁自动接管）。
+- **领取等待**：工作区 `#claimNext` 跳过 `store.isLockActive(bookKey)` 的行；全部 pending 都不可领时 lane 标记 `waitingLock` 并 15 秒重试，可被暂停/新任务/任务完成唤醒。
+- **锁面板**：`GET /workspace` 增 `locks[]`（pid/alive/ageMs/stale/current）；控制台「运行锁」表支持清理与强制清理；控制面新增 `clear-lock`（`force`）与 `clear-dead-locks`。
+
+### daemon 原生任务（`origin='daemon'`）
+
+- **表结构**：`workspace_jobs.origin TEXT DEFAULT 'site'`；旧库启动时 `ALTER TABLE` 补列并回填 `site`。
+- **新增 API**：`POST /workspace/control {action:'add', tasks:[string|{task,description}], top?, source?}`；单批 ≤500，逐条解析，`local/personal*`/未知源站爬虫跳过并返回原因；同批去重、已有任务计 `existing`；部分成功 200，全部不可执行 400。
+- **隔离**：快照 records/jobs 不覆盖原生行、空快照不墓碑、站点排序只重排 site 行（原生保留槽位）；原生任务的 retry/delete/reorder/move/complete/progress 全都不产生 `workspace_ops`，retry-all/clear-*/reorder 的 payload 只含 site 任务。
+- **控制台**：新增「新建 daemon 原生任务」表单（多行 `task | 说明`、通用说明、置顶、结果行）、队列来源标签 `daemon 原生`/`站点`、筛选「仅 Daemon 原生」。
+- **浏览器入口**：`排队GPT v2` 新增「队列目标：站点 / Daemon」（默认站点，旧路径逐字不变；Daemon 只缓冲后批量提交，不写 `workspace-gpt`，文库详情页改拉卷目录、小说详情页缺统计时按整本入队）；新增模块「加入 Daemon 队列」（留空=当前页整本/文库全部卷，或手动多行 `task | 说明`，支持档位/说明/置顶）。两个入口都只入队，不自动开跑；离线/LNA 有明确 toast。
+
+### 测试
+
+- `daemon/workspace-test.mjs` 36→**40/0**：原生 add 批量/去重/不可执行/置顶/origin、快照不覆盖/不墓碑/排序保位、原生任务不产生 ops、书锁唯一 holder/死 PID 接管/心跳/清理。
+- `daemon/translate-test.mjs` 40→**43/0**：唯一 holder 与角色互斥、冲突文案、心跳续租/丢失回调、`runBook` 异常也释放锁。
+- `daemon/daemon-test.mjs` 185→**189/0**：HTTP `add` 批量/重复/400、原生隔离、`locks[]`/`clear-lock`/`clear-dead-locks`、单实例锁（活 PID 拒绝/死 PID 接管/释放）、`/ui` 新表单与锁面板。
+- 新增 `tools/.e2e-daemon-queue-add.js` **19/19**：新模块手动/当前页/说明/档位/置顶、重复 existing、本地跳过、目标 Daemon 不写站点、目标站点旧行为、离线提示；`tools/.e2e-daemon-queue-live.js` **8/8**：真 daemon 7372 + 临时 DB，userjs 直投、origin/pending、不写站点、ops=0、删除清理。
+- `tools/.e2e-workspace-gui.js` 62→**71/71**：原生任务表单/origin 标签/仅 Daemon 筛选/锁面板空态与清理按钮，原 62 项全绿。
+- 回归：`quality-test` 38/0、`engine-test` 98/0、`.e2e-daemon-sync` 52/52、`.e2e-collect-tasks` 16/16。
+
+### 文档/版本
+
+- spec-14 增 §4.1 原生任务/§4.2 书锁、控制面/UI/测试；spec-17 增原生任务不参与双向同步；`docs/architecture.md`、`daemon/README.md`、根 `README.md`、`AGENTS.md`（模块地图 + 五条陷阱）同步。
+- daemon `version.mjs` 与 user.js `@version`/`VERSION` 对齐 `v0.8.0-alpha.7`；`CONFIG_VERSION=23`、localStorage/IndexedDB/DOM id/全局 API 不变。
+
 ## 未发布（daemon v0.8.0-alpha.6）
 
 本轮只改 daemon 控制台工作区队列的展示方式（油猴脚本 `@version` 仍为 `v0.8.0-alpha.3`）。

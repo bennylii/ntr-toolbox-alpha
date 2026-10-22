@@ -639,5 +639,83 @@ await t('syncSource=true 且无 beforeChapter → getChapterTask(sync=true)', as
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+console.log('== 书锁：唯一 holder / 冲突文案 / 心跳 / 管线释放 ==');
+await t('acquireBookLock：每次唯一 holder；同书不同角色互斥；冲突文案带 holder 与清理入口', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const { Store } = await import(pathToFileURL(path.join(here, 'store.mjs')).href);
+  const L = await import(pathToFileURL(path.join(here, 'book-lock.mjs')).href);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ntr-lock-'));
+  const store = new Store(path.join(dir, 'lock.db'));
+  const key = 'web:lock/book';
+  const a = L.acquireBookLock({ store, bookKey: key, role: 'translate' });
+  assert.match(a.holder, new RegExp(`^daemon:${process.pid}:translate:[0-9a-f-]{36}$`));
+  let err = null;
+  try { L.acquireBookLock({ store, bookKey: key, role: 'glossary' }); } catch (e) { err = e; }
+  assert.ok(err, '第二个角色必须被拒绝');
+  assert.equal(err.code, 'lock-conflict');
+  assert.ok(err.message.includes(key), err.message);
+  assert.ok(err.message.includes(a.holder), err.message);
+  assert.ok(err.message.includes('进程仍存活'), err.message);
+  assert.ok(err.message.includes('运行锁'), err.message);
+  assert.equal(store.getLock(key).holder, a.holder, '冲突失败不覆盖原 holder');
+  a.release();
+  a.release();
+  assert.equal(store.getLock(key), null, 'release 幂等');
+  const b = L.acquireBookLock({ store, bookKey: key, role: 'check' });
+  assert.notEqual(b.holder, a.holder, '每次 holder 唯一');
+  assert.equal(L.lockPid(b.holder), process.pid);
+  b.release();
+  store.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+await t('心跳：短 interval 续租；锁被删后触发 onLost 并自停', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const { Store } = await import(pathToFileURL(path.join(here, 'store.mjs')).href);
+  const L = await import(pathToFileURL(path.join(here, 'book-lock.mjs')).href);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ntr-lock-hb-'));
+  const store = new Store(path.join(dir, 'hb.db'));
+  const key = 'web:lock/hb';
+  const holder = L.makeLockHolder('translate');
+  assert.equal(store.acquireLock(key, holder), true);
+  const at0 = store.getLock(key).at;
+  let lost = 0;
+  const stop = L.startLockHeartbeat({ store, bookKey: key, holder, intervalMs: 20, onLost: () => { lost += 1; } });
+  await new Promise((r) => setTimeout(r, 80));
+  assert.ok(store.getLock(key).at >= at0, '心跳刷新 at');
+  store.deleteLock(key);
+  await new Promise((r) => setTimeout(r, 80));
+  assert.ok(lost >= 1, '锁丢失触发 onLost');
+  stop();
+  store.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+await t('TranslationPipeline：锁冲突时不开跑；runBook 异常也会释放锁', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const { Store } = await import(pathToFileURL(path.join(here, 'store.mjs')).href);
+  const { TranslationPipeline } = await import(pathToFileURL(path.join(here, 'translate-pipeline.mjs')).href);
+  const L = await import(pathToFileURL(path.join(here, 'book-lock.mjs')).href);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ntr-lock-pipe-'));
+  const store = new Store(path.join(dir, 'pipe.db'));
+  const key = 'web:lock/pipe';
+  const quiet = { log() { }, error() { } };
+  const pipeline = new TranslationPipeline({
+    store,
+    makeClient: () => ({}),
+    scheduler: { workers: [], takeUsage() { return { requests: 0, promptTokens: 0, completionTokens: 0 }; } },
+    log: quiet,
+    options: { translatorId: 'gpt', level: 'all' },
+  });
+  const held = L.acquireBookLock({ store, bookKey: key, role: 'glossary' });
+  await assert.rejects(pipeline.runBook(key), /锁被占用/);
+  held.release();
+  await assert.rejects(pipeline.runBook(key), /book 不存在/);
+  assert.equal(store.getLock(key), null, '异常路径也释放锁');
+  store.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 console.log(`\n通过 ${pass}，失败 ${fail}`);
 if (fail > 0) process.exit(1);

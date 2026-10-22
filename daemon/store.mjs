@@ -2,6 +2,7 @@
 // 原则：进程内不驻留章节正文（工作区内存问题的正面修复）；进度/段缓存/指标全部落库。
 import { DatabaseSync } from 'node:sqlite';
 import crypto from 'node:crypto';
+import { LOCK_TTL_MS, lockPid, pidAlive } from './book-lock.mjs';
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS books (
@@ -81,6 +82,7 @@ CREATE TABLE IF NOT EXISTS workspace_jobs (
   level TEXT DEFAULT '',
   startIndex INTEGER DEFAULT 0,
   endIndex INTEGER DEFAULT 65535,
+  origin TEXT DEFAULT 'site',
   state TEXT DEFAULT 'pending',
   progressJson TEXT DEFAULT '',
   siteProgressJson TEXT DEFAULT '',
@@ -136,17 +138,25 @@ const workspaceOpRow = (row) => {
 
 const WS_UPDATABLE = new Set([
   'description', 'bookKey', 'kind', 'volumeId', 'level', 'startIndex', 'endIndex',
-  'state', 'siteCreateAt', 'siteFinishAt', 'currentChapter', 'error',
+  'origin', 'state', 'siteCreateAt', 'siteFinishAt', 'currentChapter', 'error',
   'sortOrder', 'startedAt', 'finishedAt',
 ]);
-
-const LOCK_TTL_MS = 6 * 60 * 60 * 1000;   // 锁超过 6 小时视为残留（崩溃遗留），可被接管
 
 export class Store {
   constructor(dbPath) {
     this.db = new DatabaseSync(dbPath);
     this.db.exec('PRAGMA journal_mode = WAL;');
     this.db.exec(SCHEMA);
+    this.#migrate();
+  }
+
+  // 旧库就地补列：existing rows 一律视为站点快照来源
+  #migrate() {
+    const cols = this.db.prepare('PRAGMA table_info(workspace_jobs)').all();
+    if (!cols.some((c) => c.name === 'origin')) {
+      this.db.exec("ALTER TABLE workspace_jobs ADD COLUMN origin TEXT DEFAULT 'site'");
+    }
+    this.db.exec("UPDATE workspace_jobs SET origin = 'site' WHERE origin IS NULL OR origin = ''");
   }
 
   // ---- config（token / workers） ----
@@ -388,13 +398,13 @@ export class Store {
     const now = Date.now();
     const r = this.db.prepare(`
       INSERT OR IGNORE INTO workspace_jobs(
-        task, description, bookKey, kind, volumeId, level, startIndex, endIndex,
+        task, description, bookKey, kind, volumeId, level, startIndex, endIndex, origin,
         state, progressJson, siteProgressJson, siteCreateAt, siteFinishAt,
         currentChapter, error, logJson, sortOrder, createdAt, updatedAt
-      ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       job.task, job.description || '', job.bookKey || '', job.kind || '', job.volumeId || '',
-      job.level || '', job.startIndex || 0, job.endIndex || 65535,
+      job.level || '', job.startIndex || 0, job.endIndex || 65535, job.origin === 'daemon' ? 'daemon' : 'site',
       job.state || 'pending', job.progress ? JSON.stringify(job.progress) : '',
       job.siteProgress ? JSON.stringify(job.siteProgress) : '',
       job.siteCreateAt || 0, job.siteFinishAt || 0, job.currentChapter || '', job.error || '',
@@ -707,18 +717,58 @@ export class Store {
     return bookKey ? this.db.prepare(`${sql} WHERE bookKey = ?`).get(bookKey) : this.db.prepare(sql).get();
   }
 
-  // ---- 锁（同书互斥；崩溃遗留超时自动失效） ----
+  // ---- 锁（同书互斥；唯一 holder + 心跳 + 死进程接管） ----
+  getLock(bookKey) {
+    return this.db.prepare('SELECT bookKey, holder, at FROM locks WHERE bookKey = ?').get(String(bookKey)) || null;
+  }
+  listLocks() {
+    return this.db.prepare('SELECT bookKey, holder, at FROM locks ORDER BY at ASC, bookKey ASC').all();
+  }
+  isLockActive(bookKey, now = Date.now()) {
+    const row = this.getLock(bookKey);
+    if (!row) return false;
+    const pid = lockPid(row.holder);
+    if (pid) return pidAlive(pid) !== false;   // 存活或无法判断都保守视为占用
+    return now - Number(row.at || 0) < LOCK_TTL_MS;
+  }
+  // 原子获取：事务内查锁 → 判断 → UPSERT；死 PID 可立即接管，活 PID 永远拒绝。
   acquireLock(bookKey, holder) {
+    const key = String(bookKey || '');
+    const who = String(holder || '');
+    if (!key || !who) return false;
     const now = Date.now();
-    const row = this.db.prepare('SELECT holder, at FROM locks WHERE bookKey = ?').get(bookKey);
-    if (row && now - row.at < LOCK_TTL_MS && row.holder !== holder) return false;
-    this.db.prepare('INSERT INTO locks(bookKey, holder, at) VALUES(?, ?, ?) ON CONFLICT(bookKey) DO UPDATE SET holder = excluded.holder, at = excluded.at')
-      .run(bookKey, holder, now);
-    return true;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const row = this.db.prepare('SELECT holder, at FROM locks WHERE bookKey = ?').get(key);
+      if (row && row.holder !== who) {
+        const pid = lockPid(row.holder);
+        const alive = pid ? pidAlive(pid) : null;
+        const stale = now - Number(row.at || 0) >= LOCK_TTL_MS;
+        if (alive === true || (alive === null && !stale)) {
+          this.db.exec('COMMIT');
+          return false;
+        }
+      }
+      this.db.prepare('INSERT INTO locks(bookKey, holder, at) VALUES(?, ?, ?) ON CONFLICT(bookKey) DO UPDATE SET holder = excluded.holder, at = excluded.at')
+        .run(key, who, now);
+      this.db.exec('COMMIT');
+      return true;
+    } catch (e) {
+      try { this.db.exec('ROLLBACK'); } catch { /* 事务可能已结束 */ }
+      throw e;
+    }
+  }
+  refreshLock(bookKey, holder) {
+    const r = this.db.prepare('UPDATE locks SET at = ? WHERE bookKey = ? AND holder = ?')
+      .run(Date.now(), String(bookKey), String(holder));
+    return (Number(r.changes) || 0) > 0;
   }
   releaseLock(bookKey, holder) {
     const row = this.db.prepare('SELECT holder FROM locks WHERE bookKey = ?').get(bookKey);
     if (row && row.holder === holder) this.db.prepare('DELETE FROM locks WHERE bookKey = ?').run(bookKey);
+  }
+  deleteLock(bookKey) {
+    return (Number(this.db.prepare('DELETE FROM locks WHERE bookKey = ?').run(String(bookKey)).changes) || 0) > 0;
   }
   // 清理已退出 daemon 进程遗留的锁：只删 holder 里能解析出 PID 且该 PID 明确不存在（ESRCH）的行；
   // 不确定（EPERM/未知错误）时保守保留，避免误删另一个正在运行的 daemon。
@@ -726,13 +776,19 @@ export class Store {
     const rows = this.db.prepare('SELECT bookKey, holder FROM locks').all();
     let removed = 0;
     for (const row of rows) {
-      const m = /^daemon:(\d+)/.exec(String(row.holder || ''));
-      if (!m) continue;
-      const pid = Number(m[1]);
+      const pid = lockPid(row.holder);
       if (!pid || pid === Number(exceptPid)) continue;
-      let alive = true;
-      try { process.kill(pid, 0); } catch (e) { alive = !(e && e.code === 'ESRCH'); }
-      if (alive) continue;
+      if (pidAlive(pid) !== false) continue;
+      removed += Number(this.db.prepare('DELETE FROM locks WHERE bookKey = ? AND holder = ?').run(row.bookKey, row.holder).changes) || 0;
+    }
+    return removed;
+  }
+  // 非 PID holder（测试桩/旧格式）超过 TTL 才清；PID holder 由上面的死进程清理负责。
+  releaseStaleLocks(now = Date.now()) {
+    let removed = 0;
+    for (const row of this.listLocks()) {
+      if (lockPid(row.holder)) continue;
+      if (now - Number(row.at || 0) < LOCK_TTL_MS) continue;
       removed += Number(this.db.prepare('DELETE FROM locks WHERE bookKey = ? AND holder = ?').run(row.bookKey, row.holder).changes) || 0;
     }
     return removed;

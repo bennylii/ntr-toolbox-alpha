@@ -99,6 +99,7 @@
 `workspace_jobs` 表（SQLite，按 job 一行）：
 
 - `task TEXT UNIQUE`、`description`、`bookKey`、`kind`、`volumeId`、`level`、`startIndex`、`endIndex`；
+- `origin`：`site | daemon`（默认 `site`；旧库启动时 `ALTER TABLE` 补列并回填 `site`）。`site` 来自站点快照，`daemon` 是控制台/油猴直投的原生任务；
 - `state`：`pending | running | done | failed | ignored`（`ignored` = 站点删除墓碑/不可执行）；
 - `progressJson`（daemon 进度）、`siteProgressJson`（站点快照进度）、`siteCreateAt/siteFinishAt`、`currentChapter`、`error`、`logJson`（最近 **500** 条结构化日志）、`sortOrder`、各时间戳。
 
@@ -110,7 +111,8 @@
 - **墓碑**：站点快照里消失的非终态任务标 `ignored`，避免下一次同步把它当新任务复活；只有站点 `createAt` 变化（删除后重建）才复活为 `pending`。快照 `truncated=true` 时跳过墓碑整轮（避免把第 501 条之后的任务误判为删除）。**保护区**：`seen jobs ∪ seen records ∪ 有 pending/inflight 写回操作的 task` 不墓碑——刚完成/刚操作的本地行不会被站点快照误杀。
 - **站点已完成**：镜像里 `finishAt`/`progress` 判定完成的任务，若 daemon 行是 `pending/failed/ignored` → 标 `done`（不重复上传）；`running` 行不动。
 - **站点重新入队**：已有行是 `done/failed/ignored` 且快照 `job.createAt > row.siteCreateAt` → 重置 `pending`（清 error/finishedAt，日志体现）。站点点「重试」也会同步回 daemon。
-- **站点排序**：快照未截断时按 `snapshot.jobs` 顺序更新行 `sortOrder`；本地未写回的行排后面。
+- **站点排序**：快照未截断时按 `snapshot.jobs` 顺序更新 **site 行**的 `sortOrder`；daemon 原生行保留它在当前队列中的槽位（只重排 site 行，不把原生任务挤到队尾），本地未写回的 site 行排后面。
+- **原生任务隔离**：`origin='daemon'` 的行不被快照 jobs/records 覆盖状态或描述、不参与墓碑、不因站点排序丢失；`truncated=true` 时整轮排序/墓碑跳过。原生任务只通过 `/workspace/control {action:'add'}` 或控制台表单进入（§4.1）。
 - **执行**：`start(lane)` 起一条或两条 lane 循环，各取 `pending` 最小 `sortOrder,id`（排除同书与另一条 lane 已领）；同一 job 内章节/分段串行。暂停 = abort 当前 lane，当前 job 回 `pending`，已完成章/段由 progress/segcache 续跑；另一条 lane 不受影响。重启时 `running → pending`，运行器默认停止。
 - **失败**：`runBook` 有失败章 → job `failed`（可重试）；`uploaded>0` 的失败不会丢，重试只补未完成章。`stats.aborted` → `pending`。
 - **操作**：
@@ -118,13 +120,33 @@
   - `move-top/move-bottom`、`move-up/move-down`；
   - `clear-queue`（清 pending/failed/ignored，不含 running）、`clear-records`（清 done，即完成记录）；
   - `reorder`（按提交的完整顺序重排 `sortOrder`，写回一条 `reorder` op）。
-  每个操作本地改完即入队一条 `workspace_ops`（§5.2）。
+  每个操作本地改完即入队一条 `workspace_ops`（§5.2）。**原生任务（`origin='daemon'`）的 retry/delete/reorder/move/complete/progress 一律不生成 op**；`retry-all`/`clear-queue`/`clear-records`/`reorder` 的 payload 只包含 site 任务，站点队列不会看到原生任务。
 - **链接**：`state()` 为 web/wenku 任务生成 `url`（web `/novel/{provider}/{id}`、wenku `/wenku/{id}`），local 无链接；UI 任务/项目名渲染为新标签链接。
   origin 由纯函数 `pickSiteOrigin(configOrigin, snapshotOrigin)` 决定：**先取 `config.origin`**（`/auth` 推来的真实站点），其次快照 origin；两者都必须是 http/https 且**主机不是 loopback/私网/`.local`/`.internal`**（`isLocalOrPrivateHost`），否则回退 `https://n.novelia.cc`。这样 live 库里残留的 mock 快照（`http://127.0.0.1:8790`）不会把用户看到的链接指到本地 mock。
 - **执行选项**：`translatorId:'gpt'`、`segmentMode:'sakura'`、`segLength/segMaxLines/prevSegLength/prevSegCount/nextSegCount` 来自配置、`level/startIndex/endIndex/volumeId` 来自任务串、`concurrency:1`；**端点按 lane 固定**：lane 1 用 `config.workspace.workerId`（空值跟随 `config.llm.workerId`，spec-15 §4），lane 2 用 `config.workspace.secondaryWorkerId`；**不向管线传 `secondaryWorkerId`**。
 - **重试/恢复清残留**：`retry`/`retry-all`/`recover`（启动时把 `running` 收成 `pending`）统一重置 `progress.phase='pending'`、清空 `progress.message`/`currentChapter`/`error`，但保留 `progress.finished/total` 与 `chapterIndex/segmentIndex`（进度条不倒退）。`recover` 另外清掉 **pending 行**上残留的 `need-auth` 文案（保留 finished/total；failed 行不动），并清理 holder 为 `daemon:<pid>` 且该 PID 已明确退出（`ESRCH`）的**死进程书锁**；PID 仍存活或无法判断时保守保留。历史日志（`logJson`）保留当时的 401 记录。
 - **书登记**：job 首次运行时按任务串自动 `upsertBook`（web provider/novel，文库 novel）；两 job 并行时先靠领取阶段的同书排除，实际翻译仍由 `TranslationPipeline` 的 `acquireLock` 与 `/run` 互斥。
 - **日志**：`translate-pipeline` 通过 `onLog` 上报结构化事件 `{at, level, scope, msg, chapter, chapterIndex, chapterTotal, segments}`，scope = `run|plan|chapter|segment|cache|retry|crawler|upload`；runner 与 store 都截到最近 500 条，旧字符串日志兼容。不落正文。
+
+### 4.1 daemon 原生任务（`origin='daemon'`）
+
+站点快照不是唯一入口：控制台和 n.novelia.cc 的 NTR ToolBox 都可以直接往 daemon 队列加任务，**不写站点 `workspace-gpt`**。
+
+- **API**：`POST /workspace/control {action:'add', tasks:[string|{task,description}], top?, source?}`。一次最多 500 条；逐条 `parseWorkspaceTask`；`local/personal/personal2`、未知源站爬虫等 `supported=false` 的任务跳过并返回 `{task,reason}`。同批重复 task 去重；已存在的 task 不覆盖（返回 `existing`）。`top` 时整批插到队首，否则按递增 `sortOrder` 追加；写一条 `add` 日志，`source` 只影响日志文案（`userscript/browser` = 浏览器、`console` = 控制台、其它 = API）。
+- **部分成功**：有新增或已存在 → 200 `{result:{added,existing,unsupported,tasks}}`；全部不可执行/空 → 400，`error` 带前三条原因和当前 state。
+- **浏览器入口**：`排队GPT v2` 的「队列目标」默认 `站点`（旧 `workspace-gpt` 路径逐字不变）；选 `Daemon` 时复用同一套任务生成，只把任务缓冲后按 500 条批量提交，不调用 `StorageUtils.addJobs`。文库详情页在 Daemon 目标下改为拉卷目录生成任务，不点站点排队按钮；小说详情页拿不到统计 DOM 时按整本全区间入队。新增「加入 Daemon 队列」模块：任务串留空 = 当前 `/novel/{provider}/{id}`（整本）或 `/wenku/{id}`（全部卷）；也可填多行 `task | 说明`，支持通用说明/档位/置顶。离线与 HTTPS 页面 LNA 拦截都会给出明确 toast。
+- **不自动开跑**：两个入口都只入队，开始仍由端点卡手动触发。
+
+### 4.2 书锁可靠性（跨进程同书互斥）
+
+- **唯一 holder**：`makeLockHolder(role)` → `daemon:<pid>:<role>:<uuid>`，translate / glossary / check 各自独立；同一本书的三种任务真正互斥，先结束的任务不会误删后者的锁。
+- **原子获取**：`Store.acquireLock` 在 `BEGIN IMMEDIATE` 事务内「查锁 → 判断 → UPSERT」，消除跨进程竞态；同 holder 重入只刷新 `at`。
+- **TTL 与心跳**：TTL **15 分钟**；`runBook` 启动 60 秒心跳 `refreshLock(bookKey, holder)`，`finally` 停心跳并按 holder 精确释放（release 幂等）。
+- **死进程接管**：解析 holder 里的 PID；`ESRCH` 明确已退出 → 可立即接管，不必等 TTL；PID 仍存活或无法判断 → 拒绝。冲突错误带 bookKey、holder、持锁秒数、进程状态与「控制台 → GPT 工作区 → 运行锁」提示。
+- **janitor**：`serve` 每 60 秒清理死进程锁 + 无 PID 且超过 TTL 的旧格式锁；启动 `recover()` 也清理一次。
+- **单实例**：`serve` 在创建 Store 前获取 `<dbPath>.serve.lock`（写 PID）；另一个活进程用同一 DB 时拒绝启动，死 PID 旧锁自动接管。CLI/JobQueue 不受此锁限制，仍靠书锁互斥。
+- **领取等待**：工作区 `#claimNext` 在内存同书排除之外再查 `store.isLockActive(bookKey)`，被外部运行器（JobQueue/CLI/另一进程）占用的行跳过；若仍有 pending 但都不可领，lane 进入 `waitingLock`，15 秒重试且可被暂停/新任务/任务完成唤醒，不再直接退出。
+- **锁面板**：`GET /workspace` 返回 `locks[]`（bookKey/holder/pid/alive/ageMs/stale/current）；控制台「运行锁」表可清理（活锁拒绝）或强制清理（显式确认），另有「清理死锁/过期锁」；控制面 `clear-lock`（`force`）/`clear-dead-locks`。
 
 ## 5. 同步协议（双向）
 
@@ -138,13 +160,13 @@
 4. `/ping.pendingWorkspace`（控制台「手动同步工作区」置位，5 分钟 TTL）绕过指纹强推一次，快照到达 daemon 后清位；
 5. 「Daemon 连接」手动按钮 = 凭据 + 工作区快照一起推（force）。
 
-daemon 侧：`POST /workspace/snapshot` 归一化（jobs/records 各 ≤500 条 / 总 ≤1MB，`readable/truncated` 透传），保存站点镜像到 `config.workspaceSnapshot`，清同步标志，再按 §4 对账。`readable=false`（油猴读不到键）只更新镜像，不导入/不墓碑。
+daemon 侧：`POST /workspace/snapshot` 归一化（jobs/records 各 ≤500 条 / 总 ≤1MB，`readable/truncated` 透传），保存站点镜像到 `config.workspaceSnapshot`，清同步标志，再按 §4 对账。`readable=false`（油猴读不到键）只更新镜像，不导入/不墓碑。快照只对账 `origin='site'` 的行；原生任务由 daemon 自己维护（§4.1）。
 
 ### 5.2 daemon → 站点（操作/完成状态下行）
 
 `workspace_ops` 表（第 21 张表）：`id/kind/task/payloadJson/state/claimId/claimedAt/error/createAt/appliedAt`；`state ∈ pending|inflight|applied|failed`。启动时 `purgeWorkspaceOps` 把过期 inflight 回 pending、清理 7 天前 applied/failed。
 
-- **入队**：本地 retry/retry-all/delete/clear-done/clear-queue/clear-records/reorder/move（含 ↑↓）/job 结束（complete/progress/pause）各写一条；`retry-all` 只写一条，不逐任务重复。
+- **入队**：本地 retry/retry-all/delete/clear-done/clear-queue/clear-records/reorder/move（含 ↑↓）/job 结束（complete/progress/pause）各写一条；`retry-all` 只写一条，不逐任务重复。**原生任务不写任何 op**（§4.1），因此站点侧不会收到它不认识的 task。
 - **claim**：油猴看到 `/ping.pendingWorkspaceOps > 0` → `POST /workspace/ops/claim {claimId, limit}`；daemon 在事务里把 pending（或 60 秒租约过期的 inflight）标 inflight 并返回 `{id, kind, task, payload, createAt}`。
 - **应用**：油猴按站点 `useWorkspaceStore` 的语义把这些操作应用到 `workspace-gpt`，最后一次 `StorageUtils._setData`（发合成 StorageEvent，站点 Vue 能感知；不碰 `workspace-gpt-pipeline`）。全部操作幂等：
   - `retry`：记录移回 `jobs`（新 `createAt`），删记录；
@@ -165,18 +187,18 @@ daemon 侧：`POST /workspace/snapshot` 归一化（jobs/records 各 ≤500 条 
 
 | 方法/路径 | 语义 |
 |---|---|
-| `GET /workspace` | 运行器状态/`lanes[]`/当前任务/队列/站点快照/站点记录/配置/统计/上次导入/`ops`/`crawler`/`auth`/`llm.maxInFlight` |
-| `POST /workspace/snapshot` | 浏览器推送站点快照（jobs + records 镜像 + 自动入队） |
+| `GET /workspace` | 运行器状态/`lanes[]`（含 `waitingLock`）/当前任务/队列（含 `origin`）/站点快照/站点记录/配置/统计/上次导入/`ops`/`locks[]`/`crawler`/`auth`/`llm.maxInFlight` |
+| `POST /workspace/snapshot` | 浏览器推送站点快照（jobs + records 镜像 + 自动入队；只对账 site 行） |
 | `POST /workspace/request` | 置「请油猴强推一次」标志 |
 | `POST /workspace/config` | `autoImport`、`segLength`（100–50000）、`segMaxLines`（1–200）、`prevSegLength`（0–100000）、`prevSegCount`（0–20）、`nextSegCount`（0–20）、`workerId`（空 = 跟随翻译设置；非空必须是启用端点，否则 400）、`secondaryWorkerId`（空 = 只有端点 1；非空必须是启用池里的**另一个**端点，否则 400；改 `workerId` 时也按保存后配置校验两者不同；`maxInFlight=1` 时自动提到 2 并返回 `llmAdjusted`） |
-| `POST /workspace/control` | `start/pause/retry/retry-all/delete/clear-done/clear-queue/clear-records/reorder/move-top/move-bottom/move-up/move-down/reimport`；`start/pause` 可带 `lane: 0|1`（不传 = 全部；非法 400）。`start lane=1` 前校验端点 2 已配置且不同于端点 1，否则 409 |
+| `POST /workspace/control` | `start/pause/retry/retry-all/delete/clear-done/clear-queue/clear-records/reorder/move-top/move-bottom/move-up/move-down/reimport`；新增 `add`（`tasks/top/source`，原生任务入队）、`clear-lock`（`task/force`）、`clear-dead-locks`；`start/pause` 可带 `lane: 0|1`（不传 = 全部；非法 400）。`start lane=1` 前校验端点 2 已配置且不同于端点 1，否则 409 |
 | `POST /workspace/ops/claim` | 领取待写回操作（60s 租约） |
 | `POST /workspace/ops/ack` | 回报应用结果（applied/failed） |
 | `POST /workspace/ops/retry` | 把 failed 重置为 pending |
 | `POST /workspace/test-worker` | 对池内指定端点发一句 `ping`（`{id}`）；返回 `{ok,error,content,latencyMs,model,protocol,workerId}`；停用/不在池的也能测；未知 id → 404 `翻译器不存在`（spec-15 §5） |
 | `GET /ping` | 增 `pendingWorkspace`、`pendingWorkspaceOps`（只返回布尔/计数） |
 
-`/workspace` 响应增 `pool`：只读端点清单（`{id, model, endpoint, keyTail, off, protocol, profileLabel, stats}`）与 `selection: {translate, agent, workspace, workspaceOverride}`（spec-15 §5），另增 `auth`（`authSession.status()` 摘要，供工作区页显示账号续期状态）、`lanes[]`（每条 `{index,key,label,running,stopping,currentTask,currentChapter,progress,requests,workerId,startedAt,configured}`）与 `llm.maxInFlight`（UI 提示全局并发门）。
+`/workspace` 响应增 `pool`：只读端点清单（`{id, model, endpoint, keyTail, off, protocol, profileLabel, stats}`）与 `selection: {translate, agent, workspace, workspaceOverride}`（spec-15 §5），另增 `auth`（`authSession.status()` 摘要，供工作区页显示账号续期状态）、`lanes[]`（每条 `{index,key,label,running,stopping,currentTask,currentChapter,progress,requests,workerId,startedAt,waitingLock,configured}`）、`locks[]`（每条 `{bookKey,holder,pid,alive,ageMs,stale,current}`）与 `llm.maxInFlight`（UI 提示全局并发门）。
 
 > 端点**编辑**已统一到设置页（spec-15 §6.1）：工作区页不再渲染只读端点卡片，只保留「工作区端点」下拉与一个「端点池（设置）→」跳转按钮；`/workspace` 的 `pool` 字段保留给下拉与测试接口使用。
 
@@ -193,13 +215,15 @@ daemon 侧：`POST /workspace/snapshot` 归一化（jobs/records 各 ≤500 条 
 - **共享操作行**：重试未完成/清空已完成/手动同步工作区/按最近快照重新导入/「**端点池（设置）→**」跳转/账号续期状态链接（`#ws-auth-link`，点击跳到设置页「站点与凭据 → 账号自动续期」）；下方显示全局运行状态（运行中 N 个任务 + 两条 lane 的任务串）、站点写回计数（待同步/进行中/失败 + 「重试失败写回」）与浏览器爬虫/Addon 通道状态（spec-16）。
 - **分段设置**：`segLength`（默认 1500）、`segMaxLines`（默认 20）、`prevSegLength`（默认 3000）、`prevSegCount`（默认 2，0–20，0 = 不限段数）、`nextSegCount`（默认 1，0–20，0 = 关闭后文）、`autoImport`，说明 20 行打包/最后一段截断/普通翻译仍是 1500×30。
 - **任务日志**：`#ws-job-log` 面板；队列行「日志」把该任务完整 500 条日志显示在这里，轮询保持选择；「关闭」回空态。
+- **新建 daemon 原生任务**（`#ws-add-tasks`）：多行任务串（每行 `task` 或 `task | 说明`）、通用说明 `#ws-add-desc`、`#ws-add-top` 置顶、`#ws-add-submit`、结果行 `#ws-add-info`（`新增 N / 已存在 N / 跳过 N`）。提交 `POST /workspace/control {action:'add',source:'console'}`，不写站点；`local/personal` 会提示不可执行。
 - **daemon 队列**（`#ws-queue`）：
-  - **工具栏**（`.ws-queue-toolbar`）：筛选下拉（`#ws-queue-filter`：待处理+运行+失败（默认）/全部/待处理+运行/失败/已完成/不可执行）、条数信息（`#ws-queue-info`，`共 N 条（全量 M）`）、`清空队列`、`清空完成记录`；不提供上一页/下一页；
+  - **工具栏**（`.ws-queue-toolbar`）：筛选下拉（`#ws-queue-filter`：待处理+运行+失败（默认）/全部/待处理+运行/失败/已完成/不可执行/**仅 Daemon 原生**）、条数信息（`#ws-queue-info`，`共 N 条（全量 M）`）、`清空队列`、`清空完成记录`；不提供上一页/下一页；
   - **全量渲染**：筛选后所有行一次性进表（不分页、不截断）；表体容器固定高度 460px、可横向滚动，操作列 `position: sticky; right: 0`；
   - **签名跳过**：轮询先算队列签名（任务、state、sortOrder、progress、error + 筛选，覆盖全部筛选结果），**内容没变就不重建表格**——live 队列有近 500 行时不会每 1.5s 重建约 4000 个按钮，点击不会被重绘吞掉；
   - **排序**：每行左侧拖拽手柄（`≡`，`draggable=true`）支持 HTML5 拖拽排序（`dragstart` 记 task、`dragover` 高亮目标行、`drop` 按指针 Y 判断插入前/后）；另有 **↑/↓/置顶/置底** 按钮（`title` 说明），运行中的行禁用拖拽与移动；
-  - 行内容：顺序、状态（记录来源标「站点记录」）、任务串/档位/区间/卷、进度条、当前章、错误、**重试/日志/删除**；任务名与项目名是可点击的 n.novelia.cc 链接（新标签，local 无链接；描述为空时用任务串做链接文本）；
+  - 行内容：顺序、状态（记录来源标「站点记录」）、**来源标签（`daemon 原生` / `站点`）**、任务串/档位/区间/卷、进度条、当前章、错误、**重试/日志/删除**；任务名与项目名是可点击的 n.novelia.cc 链接（新标签，local 无链接；描述为空时用任务串做链接文本）；
   - **进度条语义**（对齐旧工作区）：百分比 = `(finished + error) / total`，`total = 0` 时显示 100%。
+- **运行锁**（`#ws-locks`）：显示 bookKey/holder/持锁秒数/进程状态（存活/已退出/无 PID · 超过 TTL · 本进程运行中）；活锁「清理」会被拒绝，另给「强制」按钮（`confirm()` 后 `clear-lock force`）；底部「清理死锁/过期锁」(`clear-dead-locks`)。空态「没有运行中的书锁。」
 - **站点快照（默认折叠）**：`<fieldset id="ws-mirror-fold">` 内用 `<details id="ws-mirror-details">` 包住快照元数据与任务/记录表，默认收起；摘要显示「只读、可能与执行队列暂时不一致」与最近推送时间（`#ws-mirror-age`）。折叠只影响显示，轮询继续更新内部内容，不会重置展开状态。快照元数据含时间/origin/page/workers/记录数/截断/可读性/上次导入统计；每任务显示站点进度、完成时间、导入状态；local/爬虫任务标「不可执行」；下方另有站点完成记录（`uncompletedJobs`）表。
 - 轮询只在页面激活时进行（1.5s），离开停止。内嵌 JS 遵守 `UI_HTML` 模板约束（禁止反斜杠转义；图标 `String.fromCodePoint`）。
 
@@ -246,13 +270,16 @@ daemon 侧：`POST /workspace/snapshot` 归一化（jobs/records 各 ≤500 条 
 - **缓存键变更是一次性成本**：20 行/1500 字、后文进入 `|post:`、术语表进入 `|gl:` 都会让已缓存段首轮 miss 重译一次；不会重复上传已完成章节。
 - **队列里可能有几百行**：UI 按用户要求**不分页**，筛选后全量渲染 + 签名跳过重建；拖拽排序提交的是**当前完整顺序**（不受筛选影响），运行中的任务不参与重排。DOM 规模随队列增长，若将来出现上万行再考虑虚拟滚动。
 - **端点管理只有一处**：工作区页不再有只读端点卡片，端点的编辑/启停/测试/统计统一在设置页（spec-15 §6.1）；工作区页只保留端点**选择**。
+- **原生任务不同步回站点**：`origin='daemon'` 是刻意单向的——站点页面不会看到这些任务，站点 worker 也不会执行它们。需要站点可见时请把「队列目标」切回 `站点`，不要指望快照/写回替原生任务做镜像。
+- **书锁不能防浏览器**：油猴页面不是 daemon 锁的持有者；锁只覆盖 daemon 进程（JobQueue/CLI/工作区/另一个 serve）。浏览器工作区与 daemon 同时跑同一本书仍可能重复上传，必须人工避让。
+- **活进程的锁不会被 janitor 自动清**：holder 的 PID 仍存活时只能人工「强制清理」；这是为了避免误删另一个正常运行的 daemon。心跳/TTL 用来识别死进程与陈旧无 PID 旧格式。
 
 ## 9. 测试
 
-- `daemon/workspace-test.mjs`（**36/0**）：任务串解析、web 区间/档位、文库忽略区间、完成判定、快照 jobs/records 归一化/上限、导入/记录/墓碑/复活/重排、暂停/恢复、重试/↑↓/排序/删除、写回操作 claim/ack/失败重试、链接、配置钳制与旧默认迁移、手动同步 TTL，reorder 顺序/未列出的任务保持原相对顺序、clearQueue/clearRecords、retryAll 覆盖 ignored 与 top、`pickSiteOrigin` 拒绝 loopback/私网、`syncSource` 透传，**+ 两个端点各跑一个 job（两条 lane 同时 running、端点 1 跟随/端点 2 固定、不再向管线传 `secondaryWorkerId`）、单 lane 内串行、暂停只停当前 lane（另一条继续完成）、同 bookKey 不并发、端点 2 未配置时 `start(1)` 拒绝、`claimWorkspaceJob` 条件领取、`recover` 清 pending need-auth + 死进程锁 + 保留当前进程锁、`prevSegCount`(2)/`nextSegCount`(1)/`secondaryWorkerId` 默认与钳制**。
-- `daemon/translate-test.mjs`（**40/0**）：1500 字/20 行/文末截断/超长行、GPT 1500×30 不变、空行与 `<图片>` 过滤回填、成对消息顺序、`prevSegLength` 整段截断、空上下文逐字兼容、管线 sakura 模式（每章重置 + 缓存命中重建上下文）、GPT 模式 `<图片>` 行过滤、管线 `syncSource` → `chapter-task?sync=true`，**+ `truncateContextPairs` maxCount 单段预算语义、`activeGlossaryPairs`、前文 2 段/后文 1 段与缓存键随上下文变化、单 job 单 lane（三章依次执行、峰值 1、固定端点 1，传 `secondaryWorkerId` 也不开第二条 lane）、术语表进缓存键（命中词变化才重译）**。
-- `daemon/daemon-test.mjs`（**185/0**）：`/workspace` 快照/请求/配置（含 `segMaxLines`、`workerId` 覆盖、端点 2 校验与 `maxInFlight 1→2` + `llmAdjusted`、把端点 1 改成端点 2 被 400）/控制面（含 ↑↓、reorder、clear-queue、clear-records、retry-all 含 ignored 与 top、非法 lane 400、端点 2 未配置时 `start lane 1` 409）、records 镜像/导入、写回 claim/ack/retry、`/auth/*`、`/auth/config`、`/crawler/*`、`/browser/*`、站点完成不自动开跑、`/settings` 端点统计、`/ui` 脚本与新标记（两张端点卡/各自启停/无 `ws-confirm`、`ws-mirror-fold/details` 默认收起、无 `ws-pool-fold`）、调度器用量按端点分账、非空术语表端到端请求（`stats.lastTranslate.glossaryLines`）。
-- 浏览器：`tools/.e2e-daemon-sync.js`（52/52；手动 + 自动指纹 + `pendingWorkspace` 强推 + records 快照 + ops 应用/ack/回推 + reorder/clear-queue/clear-records/retry-all(top) + Addon fetch/tab 桥）；`tools/.e2e-workspace-gui.js`（**62/62**；两张端点卡与各自启停、端点 2 未配置禁用/配置后可用并可独立启动、无 `ws-confirm`、站点快照默认折叠与展开/收起；120 行全量渲染/无分页/签名跳过/↑↓ 改顺序/合成拖拽/筛选切换/链接指向 n.novelia.cc/清空队列与记录/设置页端点卡统计与测试/账号块与工作区入口/记录表/日志面板/写回计数/`llmAdjusted` 提示/并发上限落库、段数默认 2/1 与改 3/0）。
+- `daemon/workspace-test.mjs`（**40/0**）：任务串解析、web 区间/档位、文库忽略区间、完成判定、快照 jobs/records 归一化/上限、导入/记录/墓碑/复活/重排、暂停/恢复、重试/↑↓/排序/删除、写回操作 claim/ack/失败重试、链接、配置钳制与旧默认迁移、手动同步 TTL，reorder 顺序/未列出的任务保持原相对顺序、clearQueue/clearRecords、retryAll 覆盖 ignored 与 top、`pickSiteOrigin` 拒绝 loopback/私网、`syncSource` 透传，两个端点各跑一个 job、单 lane 内串行、暂停只停当前 lane、同 bookKey 不并发、端点 2 未配置时 `start(1)` 拒绝、`claimWorkspaceJob` 条件领取、`recover` 清 pending need-auth + 死进程锁 + 保留当前进程锁、`prevSegCount`(2)/`nextSegCount`(1)/`secondaryWorkerId` 默认与钳制，**+ 原生 add 批量/去重/不可执行/置顶/origin、快照不覆盖/不墓碑/排序保位、原生任务不产生 ops、书锁唯一 holder/冲突/死 PID 接管/心跳/清理**。
+- `daemon/translate-test.mjs`（**43/0**）：1500 字/20 行/文末截断/超长行、GPT 1500×30 不变、空行与 `<图片>` 过滤回填、成对消息顺序、`prevSegLength` 整段截断、空上下文逐字兼容、管线 sakura 模式、GPT 模式 `<图片>` 行过滤、`syncSource` → `chapter-task?sync=true`、上下文 maxCount、`activeGlossaryPairs`、前文 2 段/后文 1 段、单 job 单 lane、术语表缓存键，**+ 书锁唯一 holder/冲突文案/心跳丢失/管线异常也释放锁**。
+- `daemon/daemon-test.mjs`（**189/0**）：`/workspace` 快照/请求/配置/控制面、records 镜像/导入、写回 claim/ack/retry、`/auth/*`、`/crawler/*`、`/browser/*`、站点完成不自动开跑、`/settings` 端点统计、`/ui` 脚本与新标记、调度器用量按端点分账、非空术语表端到端，**+ `add` 批量/重复/400、原生快照隔离、`locks[]`/`clear-lock`（force）/`clear-dead-locks`、单实例锁（活 PID 拒绝/死 PID 接管/释放）**。
+- 浏览器：`tools/.e2e-daemon-sync.js`（52/52；手动 + 自动指纹 + `pendingWorkspace` 强推 + records 快照 + ops 应用/ack/回推 + reorder/clear-queue/clear-records/retry-all(top) + Addon fetch/tab 桥）；`tools/.e2e-daemon-queue-add.js`（**19/19**；新模块手动多行/当前页/说明/档位/置顶、重复 existing、本地跳过、队列目标 Daemon 不写 `workspace-gpt`、目标站点旧行为、离线提示）；`tools/.e2e-daemon-queue-live.js`（**8/8**；真 daemon 7372 + 临时 DB：userjs 直投、origin/pending、不写站点、ops 为 0、删除清理）；`tools/.e2e-workspace-gui.js`（**71/71**；两张端点卡与各自启停、快照折叠、120 行全量渲染/无分页、排序/拖拽/筛选/清空/日志、设置页端点卡与账号块，**+ 原生任务表单/origin 标签/仅 Daemon 筛选/锁面板空态与清理按钮**）。
 
 ### 9.1 真机只读验证（2026-10-20，n.novelia.cc）
 

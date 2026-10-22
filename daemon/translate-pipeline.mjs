@@ -15,6 +15,7 @@ import { LlmScheduler } from './scheduler.mjs';
 import { resolveWorkerId } from './worker-pool.mjs';
 import { processorFromStore } from './processors.mjs';
 import { templateFromStore, renderSystemPrompt } from './prompt.mjs';
+import { acquireBookLock } from './book-lock.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -115,8 +116,7 @@ export class TranslationPipeline {
         });
       } catch { /* UI 回调异常不能打断翻译 */ }
     };
-    const holder = `daemon:${process.pid}`;
-    if (!this.store.acquireLock(bookKey, holder)) throw new Error('同书已有运行器在跑（锁被占用）；确认浏览器/其他会话没在跑同一本');
+    const lock = acquireBookLock({ store: this.store, bookKey, role: 'translate', log: this.log });
     const runId = this.store.startRun(bookKey, 'translate');
     const t0 = Date.now();
     let requests = 0;
@@ -444,7 +444,7 @@ export class TranslationPipeline {
     } finally {
       const usage = this.scheduler.takeUsage(workerId);
       if (usage.requests > 0) this.store.addUsage({ bookKey, runId, job: 'translate', ...usage });
-      this.store.releaseLock(bookKey, holder);
+      lock.release();
     }
   }
 }

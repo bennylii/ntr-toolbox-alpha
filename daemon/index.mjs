@@ -33,6 +33,7 @@ const { CheckPipeline, samplesToTsv } = await imp('check-pipeline.mjs');
 const { parseLgGlossary, planImport, applyImport, toLgGlossary } = await imp('glossary-io.mjs');
 const { parseBookUrl } = await imp('book-url.mjs');
 const { migratePool, poolEnabled, resolveSelections, poolSummary, resolveWorkerId } = await imp('worker-pool.mjs');
+const { acquireInstanceLock } = await imp('instance-lock.mjs');
 const { collectChapters, buildSourceExport, manifestOf, splitResultLines, verifyImport, alignLgResult, exportBookSource, applyImportReport, createLgImportRunner, createLgReadbackRunner, readImportState } = await imp('lg-align.mjs');
 const { createAgentLlm } = await imp('agent-llm.mjs');
 const { createAgentLoop } = await imp('agent-loop.mjs');
@@ -69,7 +70,22 @@ for (let i = 1; i < args.length; i += 1) {
 }
 
 const DB_PATH = typeof flags.db === 'string' && flags.db !== 'true' ? path.resolve(flags.db) : path.join(here, 'daemon.db');
+// 单实例只约束 serve：同一 SQLite 不允许两个长驻控制面；CLI/JobQueue 仍靠书锁互斥。
+let serveLock = null;
+if (command === 'serve') {
+  try {
+    serveLock = acquireInstanceLock(DB_PATH);
+  } catch (e) {
+    log.error((e && e.message) || String(e));
+    process.exit(1);
+  }
+}
 const store = new Store(DB_PATH);
+if (serveLock) {
+  process.on('exit', () => {
+    try { serveLock.release(); } catch { /* 退出清理不能抛 */ }
+  });
+}
 const engine = await loadEngine();
 
 // 端点池是一次性迁移过来的（旧的「翻译池 + 可选助手池」→ 单池）；config.poolMigrated 守卫保证只跑一次
@@ -610,6 +626,16 @@ switch (command) {
     const port = Math.max(1, Number(flags.port) || Number(cfgServe.port) || 7331);
     try { fs.writeFileSync(path.join(here, '.serve-port'), String(port), 'utf8'); } catch { }
     workspaceRunner.recover();   // 崩溃/重启遗留的 running → pending（仍需手动点开始）
+    // 运行锁 janitor：每 60s 清理死进程/过期锁；serve 本身有 HTTP 服务保活
+    const lockJanitor = setInterval(() => {
+      try {
+        const n = store.releaseLocksFromDeadProcesses() + store.releaseStaleLocks();
+        if (n > 0) log.log(`[workspace] 运行锁 janitor：清理 ${n} 个死进程/过期锁`);
+      } catch (e) {
+        log.error(`[workspace] 运行锁 janitor 失败：${(e && e.message) || e}`);
+      }
+    }, 60 * 1000);
+    if (lockJanitor.unref) lockJanitor.unref();
     authSession.start();         // 自动续期（配置了用户名密码/refresh 才动作）
     await startServer({
       store, pipeline, glossaryPipeline, checkPipeline, scheduler, agentScheduler, queue: jobQueue,

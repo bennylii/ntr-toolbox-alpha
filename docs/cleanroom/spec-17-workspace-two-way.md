@@ -18,6 +18,7 @@
 - 不写 `workspace-gpt-pipeline`（新并发工作区）；
 - 不同步 `workers`（端点池仍走 `/auth`，spec-11/spec-15）；
 - 不执行 local/personal/personal2 任务，也不把它们的操作写回站点；
+- **不双向同步 daemon 原生任务**（`workspace_jobs.origin='daemon'`）：它们不写 `workspace-gpt`，站点快照也不会覆盖/墓碑它们；需要站点可见时改用「队列目标：站点」；
 - 不做冲突合并：**最后写入为准**，两侧不要同时跑同一队列。
 
 ## 2. 数据模型
@@ -118,8 +119,9 @@ appliedAt INTEGER DEFAULT 0
 - 无行记录：已完成 → `done`；未完成 → `failed`，`progress.fromRecord=true`，可重试；
 - 同一 task 同时出现在 records 与 jobs：以队列为准；记录只是历史，未完成 job 恢复 `pending`；
 - 站点重新入队：已有行是 `done/failed/ignored` 且 `job.createAt > row.siteCreateAt` → 重置 `pending`（重置日志“站点重新入队”）；
-- 站点排序：未截断时按 `snapshot.jobs` 顺序更新 `sortOrder`；本地未写回的行排后面；
-- **墓碑保护**：`seen jobs ∪ seen records ∪ 有 pending/inflight 写回操作的 task` 不墓碑；`failed` 行只要还在站点记录里就保留。避免「刚完成写回、快照还没刷新」被误判删除；
+- 站点排序：未截断时按 `snapshot.jobs` 顺序更新 **site 行**的 `sortOrder`；daemon 原生行保留当前槽位；本地未写回的行排后面；
+- **原生任务隔离**：`origin='daemon'` 的行在 records/jobs 两个循环里直接跳过（`nativeSkipped` 计数），不更新状态/描述，也不参与墓碑与站点排序；
+- **墓碑保护**：`seen jobs ∪ seen records ∪ 有 pending/inflight 写回操作的 task ∪ 全部原生任务` 不墓碑；`failed` 行只要还在站点记录里就保留。避免「刚完成写回、快照还没刷新」被误判删除；
 - `truncated=true` 时跳过整轮墓碑。
 
 ## 6. 控制面
@@ -137,16 +139,18 @@ appliedAt INTEGER DEFAULT 0
 
 ## 7. 边界与风险
 
-- **两侧同时运行**：站点 worker 与 daemon runner 同时跑同一队列会重复上传；开始前必须勾选「已停止站点 GPT-pipeline worker」。无法从 daemon 探测站点 worker。
+- **两侧同时运行**：站点 worker 与 daemon runner 同时跑同一队列会重复上传；站点 worker 默认不运行，启动 daemon 端点前确认站点侧没有手动开跑。无法从 daemon 探测站点 worker。
 - **最后写入为准**：站点队列在 daemon 应用 op 后被站点其它标签页改动，可能被快照覆盖；不做字段级合并。
 - **`retry-all` 的 local 保护**：本地任务不会移回 `jobs`；daemon 也不会为 local 生成操作。
+- **原生任务没有站点副本**：`origin='daemon'` 的任务只活在 daemon，站点队列/记录/墓碑都看不到；所有操作也不产生 `workspace_ops`。
 - **记录无进度**：`progress` 缺失时完成判定为 false（视为未完成），可重试。
 - **`workspace-gpt` 不可读**（隐私模式/键结构异常）：ops 全部标失败，快照 `readable=false` 时 daemon 只更新镜像、不导入/不墓碑。
 - **多标签页**：claimId + 租约避免并发领取；重复应用幂等；ack 丢失可安全重放。
 
 ## 8. 测试
 
-- `daemon/workspace-test.mjs`（32/0）：records 归一化/导入、job 优先、站点重新入队、排序、墓碑保护、写回 claim/ack/失败重试，**+ reorder 顺序、clearQueue/clearRecords、retryAll 含 ignored 与 top**。
-- `daemon/daemon-test.mjs`（182/0）：快照 records、`/workspace/ops/*`、`/ping.pendingWorkspaceOps`、控制面 ↑↓/reorder/clear-queue/clear-records、records 镜像。
+- `daemon/workspace-test.mjs`（40/0）：records 归一化/导入、job 优先、站点重新入队、排序、墓碑保护、写回 claim/ack/失败重试、reorder/clearQueue/clearRecords/retryAll，**+ 原生 add/origin、快照不覆盖/不墓碑/排序保位、原生任务不产生 ops、书锁**。
+- `daemon/daemon-test.mjs`（189/0）：快照 records、`/workspace/ops/*`、`/ping.pendingWorkspaceOps`、控制面、records 镜像，**+ `add`、原生隔离、`locks[]`/`clear-lock`/`clear-dead-locks`、单实例锁**。
 - `tools/.e2e-daemon-sync.js`（52/52）：records 快照、5 类 op 在真实 `workspace-gpt` 上的应用、ack、应用后强推，**+ reorder/clear-queue/clear-records/retry-all(top)**；Addon 桥同套件覆盖。
-- `tools/.e2e-workspace-gui.js`（45/45）：写回计数、↑↓、日志面板、记录表，**+ 分页/筛选/拖拽/清空**。
+- `tools/.e2e-daemon-queue-add.js`（19/19）：`排队GPT v2` 目标 Daemon 不写站点、站点目标旧行为不变、新模块手动/当前页/离线；`tools/.e2e-daemon-queue-live.js`（8/8）：真 daemon + userjs 直投。
+- `tools/.e2e-workspace-gui.js`（71/71）：写回计数、↑↓、日志面板、记录表、分页/筛选/拖拽/清空，**+ 原生表单/origin 标签/仅 Daemon 筛选/锁面板**。

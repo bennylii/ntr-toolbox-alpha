@@ -1,6 +1,7 @@
 // daemon/daemon-test.mjs —— 翻译 worker 冒烟（对 mock：需 PORT=8790 node mock-llm/server.mjs）
 // 覆盖：全管线上传/站点跳过/断点续跑/段缓存复用/控制面
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -2019,6 +2020,7 @@ await t('/workspace 初始：空队列、默认分段/上下文、/ping.pendingW
   assert.equal(st.currentTask, '');
   assert.ok(st.lanes.every((l) => l.running === false && l.currentTask === ''));
   assert.equal(st.lanes[1].configured, false, '端点 2 未配置');
+  assert.deepEqual(st.locks, [], '初始无运行锁');
   assert.equal(typeof st.llm.maxInFlight, 'number', '返回全局并发上限');
   const ping = await fetch(`${C}/ping`).then((r) => r.json());
   assert.equal(ping.pendingWorkspace, false);
@@ -2186,6 +2188,114 @@ await t('控制面：retry-all 覆盖 ignored；top 参数置顶', async () => {
   assert.equal(claim2.data.ops.find((x) => x.kind === 'retry-all').payload.top, true);
   await wsPost('/workspace/ops/ack', { claimId: 'tm-ra-2', results: claim2.data.ops.map((x) => ({ id: x.id, ok: true })) });
 });
+await t('控制面 add：批量/对象/去重/不可执行/重复；origin=daemon', async () => {
+  store.db.exec('DELETE FROM workspace_jobs; DELETE FROM workspace_ops; DELETE FROM locks;');
+  const a = `web/mock/native-a-${RUN}?level=all`;
+  const b = `web/mock/native-b-${RUN}?level=all`;
+  let r = await wsPost('/workspace/control', {
+    action: 'add', source: 'browser',
+    tasks: [{ task: a, description: '原生 A' }, b, `${a}`, { task: 'local/nope', description: '本地' }],
+  });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(r.data.result.added, 2, JSON.stringify(r.data.result));
+  assert.equal(r.data.result.unsupported.length, 1);
+  assert.equal(r.data.result.unsupported[0].task, 'local/nope');
+  const st = await wsGet();
+  const rowA = st.queue.find((x) => x.task === a);
+  assert.equal(rowA.origin, 'daemon');
+  assert.equal(rowA.state, 'pending');
+  assert.equal(rowA.description, '原生 A');
+  assert.ok(rowA.logs.some((x) => String(x.msg).includes('n.novelia.cc')), JSON.stringify(rowA.logs));
+  r = await wsPost('/workspace/control', { action: 'add', tasks: [a] });
+  assert.equal(r.data.result.added, 0);
+  assert.equal(r.data.result.existing, 1);
+  r = await wsPost('/workspace/control', { action: 'add', tasks: ['local/only'] });
+  assert.equal(r.status, 400, JSON.stringify(r.data));
+  assert.ok(String(r.data.error).includes('不可执行'), JSON.stringify(r.data));
+});
+await t('原生任务：快照不覆盖/不墓碑/不产生站点写回', async () => {
+  const native = `web/mock/native-keep-${RUN}?level=all`;
+  const site = `web/mock/native-site-${RUN}?level=all`;
+  await wsPost('/workspace/control', { action: 'add', tasks: [native] });
+  await wsPost('/workspace/snapshot', {
+    readable: true,
+    jobs: [{ task: site, description: 'site', createAt: 40, progress: { finished: 0, total: 2 } }],
+    records: [{ task: native, description: 'site record', createAt: 41, finishAt: 42, progress: { finished: 1, total: 1 } }],
+  });
+  assert.equal(store.getWorkspaceJob(native).state, 'pending', '站点完成记录不能覆盖原生任务');
+  assert.notEqual(store.getWorkspaceJob(native).description, 'site record', '描述也不被快照改');
+  await wsPost('/workspace/snapshot', { readable: true, jobs: [], records: [] });
+  assert.equal(store.getWorkspaceJob(native).state, 'pending', '空快照不墓碑原生任务');
+  assert.equal(store.getWorkspaceJob(site).state, 'ignored');
+  // 站点任务删除写 op；原生任务的所有操作都不写
+  let r = await wsPost('/workspace/control', { action: 'delete', task: site });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.ok((await fetch(`${C}/ping`).then((x) => x.json())).pendingWorkspaceOps >= 1, '站点删除照常写回');
+  store.db.exec('DELETE FROM workspace_ops');
+  r = await wsPost('/workspace/control', { action: 'retry', task: native });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  r = await wsPost('/workspace/control', { action: 'reorder', tasks: [native] });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  let ping = await fetch(`${C}/ping`).then((x) => x.json());
+  assert.equal(ping.pendingWorkspaceOps, 0, '重试/重排不写站点');
+  r = await wsPost('/workspace/control', { action: 'delete', task: native });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal((await fetch(`${C}/ping`).then((x) => x.json())).pendingWorkspaceOps, 0, '删除不写站点');
+  store.db.exec('DELETE FROM workspace_ops');
+});
+await t('书锁 API：/workspace.locks 摘要；clear-lock 需 force；clear-dead-locks 只清死/过期', async () => {
+  const { makeLockHolder } = await imp('book-lock.mjs');
+  store.db.exec('DELETE FROM workspace_jobs; DELETE FROM locks;');
+  const key = `web:mock/lock-${RUN}`;
+  const holder = makeLockHolder('translate');
+  assert.equal(store.acquireLock(key, holder), true);
+  let st = await wsGet();
+  const lock = st.locks.find((x) => x.bookKey === key);
+  assert.ok(lock, JSON.stringify(st.locks));
+  assert.equal(lock.alive, true);
+  assert.equal(lock.current, false);
+  assert.equal(typeof lock.ageMs, 'number');
+  let r = await wsPost('/workspace/control', { action: 'clear-lock', task: key });
+  assert.equal(r.status, 400, '活锁必须 force');
+  assert.ok(String(r.data.error).includes('仍存活'), JSON.stringify(r.data));
+  r = await wsPost('/workspace/control', { action: 'clear-lock', task: key, force: true });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(store.getLock(key), null);
+  // 死 PID 与过期锁
+  const child = spawn(process.execPath, ['-e', 'process.exit(0)']);
+  const deadPid = child.pid;
+  await new Promise((resolve) => child.on('exit', resolve));
+  store.acquireLock(`web:mock/dead-${RUN}`, `daemon:${deadPid}:translate:x`);
+  store.db.prepare('INSERT INTO locks(bookKey, holder, at) VALUES(?, ?, ?)').run(`web:mock/stale-${RUN}`, 'legacy', Date.now() - 16 * 60 * 1000);
+  r = await wsPost('/workspace/control', { action: 'clear-dead-locks' });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.ok(r.data.result.dead >= 1, JSON.stringify(r.data.result));
+  assert.ok(r.data.result.stale >= 1, JSON.stringify(r.data.result));
+  st = await wsGet();
+  assert.equal(st.locks.filter((x) => String(x.bookKey).includes(RUN)).length, 0);
+});
+await t('单实例锁：同库第二次获取被拒；释放后可用；死 PID 旧锁自动接管', async () => {
+  const { acquireInstanceLock, instanceLockPath } = await imp('instance-lock.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ntr-instance-'));
+  const db = path.join(dir, 'instance.db');
+  const lockPath = instanceLockPath(db);
+  const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)']);
+  const dead = spawn(process.execPath, ['-e', 'process.exit(0)']);
+  const deadPid = dead.pid;
+  await new Promise((resolve) => dead.on('exit', resolve));
+  try {
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: child.pid, at: Date.now(), dbPath: db, label: 'other' }));
+    assert.throws(() => acquireInstanceLock(db), /另一个 daemon/);
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: deadPid, at: Date.now(), dbPath: db, label: 'dead' }));
+    const taken = acquireInstanceLock(db);
+    assert.equal(JSON.parse(fs.readFileSync(lockPath, 'utf8')).pid, process.pid);
+    taken.release();
+    assert.equal(fs.existsSync(lockPath), false);
+  } finally {
+    try { child.kill(); } catch { }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
 await t('/workspace 暴露 auth 摘要；/auth/config 立即保存自动续期开关', async () => {
   const st = await wsGet();
   assert.ok(st.auth && st.auth.configured === true, JSON.stringify(st.auth));
@@ -2349,6 +2459,9 @@ await t('/ui：GPT 工作区页与控制按钮存在；内嵌脚本可解析', a
   // 队列工具条：筛选 / 清空 / 全量条数（不再分页）
   assert.ok(html.includes('id="ws-queue-filter"') && html.includes('id="ws-queue-info"'), '队列筛选与条数');
   assert.ok(!html.includes('id="ws-queue-prev"') && !html.includes('id="ws-queue-next"'), '不再有上一页/下一页');
+  assert.ok(html.includes('id="ws-add-tasks"') && html.includes('id="ws-add-submit"') && html.includes('id="ws-add-top"'), 'daemon 原生任务表单');
+  assert.ok(html.includes('<option value="daemon">'), '队列筛选含仅 Daemon 原生');
+  assert.ok(html.includes('id="ws-locks"') && html.includes('id="ws-clear-dead-locks"'), '运行锁面板');
   assert.ok(html.includes('id="ws-clear-queue"') && html.includes('id="ws-clear-records"'), '清空队列/完成记录');
   assert.ok(html.includes('id="ws-mirror-fold"') && html.includes('id="ws-mirror-details"'), '站点快照默认折叠容器');
   const mirrorDetailsTag = (html.match(/<details[^>]*id="ws-mirror-details"[^>]*>/) || [''])[0];

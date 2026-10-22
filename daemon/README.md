@@ -245,17 +245,19 @@ node daemon/index.mjs import-lg --book <key> --txt <LG结果.txt> --manifest <�
 上游 `fd90b2d4` 删掉了旧的串行 GPT 工作区，daemon 在控制台「GPT 工作区」页移植了它的任务语义，并补上旧 Sakura 式的分段与前文上下文。规格：`docs/cleanroom/spec-14-serial-workspace.md`（双向同步另见 `spec-17`）。
 
 - **队列来源（上行）**：油猴每 5s 探测 daemon 时顺带读站点 `workspace-gpt` 原始 JSON（只读，不调用会做迁移写回的 `_getData`），把 `jobs` 与 `uncompletedJobs`（records）一起推；任务/进度/完成记录有变化才 `POST /workspace/snapshot`，控制台「手动同步工作区」走 `/workspace/request` + `/ping.pendingWorkspace` 强制推一次。
+- **daemon 原生任务（不写站点）**：控制台「新建 daemon 原生任务」或 n.novelia.cc 的 NTR ToolBox 都能直接入队：`POST /workspace/control {action:'add', tasks:[...], top, source}`，最多 500 条/批，`local/personal*` 与未知源站爬虫会被跳过并返回原因。原生任务 `origin='daemon'`：不写 `workspace-gpt`、不被站点快照覆盖或墓碑、不参与站点排序、所有操作不产生 `workspace_ops`。油猴「排队GPT v2」的「队列目标」默认 `站点`（旧行为不变），切到 `Daemon` 时只投 daemon；新模块「加入 Daemon 队列」支持当前页整本/文库全部卷和多行 `task | 说明`。两个入口都只入队，不自动开跑。
 - **操作与完成状态（下行）**：daemon 的重试/重试未完成（failed **与 ignored**，可置顶）/↑↓/置顶置底/**拖拽重排**/删除/清空已完成/**清空队列**/**清空完成记录**/任务完成或暂停写进 `workspace_ops`，页面 claim 后按站点 store 语义应用到 `workspace-gpt`，ack 并立即回推。60 秒租约 + 幂等应用，ack 丢失可安全重放；控制台显示待同步/进行中/失败并可「重试失败写回」。**双向写回以最后写入为准，不要同时跑站点 worker 与 daemon。**
 - **自动入队、手动开跑**：快照里的未完成 web/文库任务自动进 daemon 队列（`autoImport` 默认开），但不会自己开跑；两张端点卡各有自己的「开始/暂停」。`local` / `personal*` 只镜像显示，标「不可执行」。
 - **队列 vs 站点快照**：控制台的「daemon 工作区队列」是执行账本（`workspace_jobs`，可重试/排序/删除/看日志）；「站点快照」是浏览器最后一次推送的只读来源（`config.workspaceSnapshot`，默认折叠，可能暂时落后于队列）。两者重叠是正常的：站点未完成任务两边都有，站点删除后队列留 `ignored` 墓碑，daemon 重试后队列领先直到写回并回推快照。
 - **任务串语义**：`web/{p}/{id}?startIndex&endIndex&level`、`wenku/{id}/{vol}/{...}`；`normal/expire/all` 原样，`sync` 表示源文强制同步（有爬虫时生效，见下节），文库忽略区间；完成后按站点快照 `finishAt` 或 `progress.finished>=total` 对账，站上已完成的任务不会在 daemon 里重跑；站点点「重试」使 `createAt` 变新时 daemon 行自动复活为 `pending`。
 - **Sakura 式分段/上下文**：`segLength` 默认 **1500**、`segMaxLines` 默认 **20**（按行原文长度累加，下一行超字数或满 20 行即切段，**最后一段按剩余行截断**，超长行独占一段），空行与 `<图片>` 开头的行先过滤、提交前原位回填；每个前序分段以「原文 `user` + 译文 `assistant`」成对插入当前请求之前：`prevSegCount` 默认 **2** 段（0 = 不限段数），`prevSegLength` 默认 **3000**（有段数上限时是**单段预算**，超预算即停、不借更旧段；0 = 关闭）；`nextSegCount` 默认 **1**，把本章后续 N 段原文作为「【参考下文】」附在当前段之后（0 = 关闭）。上下文**每章重置**；通道仍是 `translatorId='gpt'` 的 `#n:` 协议，不做 Sakura 翻译器/模型探测。普通「任务」页 `/run` 仍是 1500 字/30 行，与工作区互不影响（workspace 强制关闭普通翻译的「参考上文/下文」）。术语表按 `chapter-task` 的同一份快照注入（只保留本段正文命中的词），并且**命中词进入段缓存键**——改术语表只会让命中词的段重译，未命中段继续复用缓存。
-- **双端点与续跑**：共享一条 FIFO 队列，最多**两个 job 同时运行**（每条 lane 一个端点）；单 job 内章/段严格串行（`concurrency=1`），整本书固定用一个端点。同一 `bookKey` 不会同时跑（领取时排除），领取用条件更新 `claimWorkspaceJob` 原子完成。两条 lane 各自开始/暂停：暂停只 abort 当前 lane，当前 job 回 `pending`、另一条继续，未到上传点的章不会上传；已译章靠 `progress`、段靠 `segcache` 续跑，上下文由已完成的段按序重放。重试/恢复会清掉 `progress.message`（`need-auth: 401 …` 不再残留）并清理死进程书锁，但保留 `finished/total`。站点删除的任务留 `ignored` 墓碑，只有 `createAt` 变化才复活；`seen jobs ∪ seen records ∪ 待写回操作` 是墓碑保护区；快照带 `truncated` 或 `readable=false` 时不做墓碑/导入，避免误删。
+- **双端点与续跑**：共享一条 FIFO 队列，最多**两个 job 同时运行**（每条 lane 一个端点）；单 job 内章/段严格串行（`concurrency=1`），整本书固定用一个端点。同一 `bookKey` 不会同时跑（领取时排除），领取用条件更新 `claimWorkspaceJob` 原子完成。两条 lane 各自开始/暂停：暂停只 abort 当前 lane，当前 job 回 `pending`、另一条继续，未到上传点的章不会上传；已译章靠 `progress`、段靠 `segcache` 续跑，上下文由已完成的段按序重放。重试/恢复会清掉 `progress.message`（`need-auth: 401 …` 不再残留）并清理死进程书锁，但保留 `finished/total`。站点删除的任务留 `ignored` 墓碑，只有 `createAt` 变化才复活；`seen jobs ∪ seen records ∪ 待写回操作 ∪ 全部原生任务` 是墓碑保护区；快照带 `truncated` 或 `readable=false` 时不做墓碑/导入，避免误删。
+- **书锁与单实例**：每次 `runBook` 的 holder 唯一（`daemon:<pid>:<role>:<uuid>`，translate/glossary/check 分开），`acquireLock` 用 `BEGIN IMMEDIATE` 原子获取；TTL 15 分钟、60 秒心跳续租，死 PID（ESRCH）立即接管，活 PID 拒绝。`serve` 用 `<dbPath>.serve.lock` 保证同一 DB 只起一个 serve（死 PID 旧锁自动接管），启动与每 60 秒清理死锁/过期无 PID 锁。控制台「运行锁」表可清理（活锁需强制），`/workspace/control` 另有 `clear-lock`/`clear-dead-locks`。领取任务时跳过外部书锁占用的行；全部 pending 都不可领时 lane 标记 `waitingLock` 并 15 秒重试，可被暂停/新任务/完成事件唤醒。
 - **日志与链接**：`translate-pipeline` 通过 `onLog` 上报 `{at,level,scope,msg,chapter,chapterIndex,chapterTotal,segments}`（scope：run/plan/chapter/segment/cache/retry/crawler/upload），runner 保留最近 **500** 条；两张端点卡各自显示当前任务最近 **60** 条（自动滚底），队列行「日志」可看该任务完整日志。任务名/项目名在 web/wenku 时有 n.novelia.cc 链接（新标签），local 无链接。链接 origin 由 `pickSiteOrigin(configOrigin, snapshotOrigin)` 决定：**先取 `config.origin`**（油猴推来的真实站点），其次快照 origin，且**拒绝 loopback/私网/`.local`/`.internal` 主机**，否则回退 `https://n.novelia.cc`——所以库里残留的 mock 快照不会把链接指到 `127.0.0.1`。
-- **队列可读性（几百行也不卡）**：轮询先算队列签名（任务/state/sortOrder/progress/error + 筛选，覆盖全部筛选结果），**没变就不重建表格**；列表**不分页**，筛选后所有行一次性渲染，表体固定高度可横向滚动，操作列吸右。每行有 `≡` **拖拽手柄**（原生 HTML5 DnD）与 ↑/↓/置顶/置底；拖拽提交的是**当前完整顺序**（`POST /workspace/control {action:'reorder'}`），运行中的任务不参与重排。工具栏另有筛选（待处理+运行+失败/全部/待处理+运行/失败/已完成/不可执行）、条数信息、清空队列、清空完成记录。进度条按旧工作区语义算 `(finished+error)/total`（total=0 显示 100%）。
+- **队列可读性（几百行也不卡）**：轮询先算队列签名（任务/state/sortOrder/progress/error + 筛选，覆盖全部筛选结果），**没变就不重建表格**；列表**不分页**，筛选后所有行一次性渲染，表体固定高度可横向滚动，操作列吸右。每行有 `≡` **拖拽手柄**（原生 HTML5 DnD）与 ↑/↓/置顶/置底；拖拽提交的是**当前完整顺序**（`POST /workspace/control {action:'reorder'}`），运行中的任务不参与重排。工具栏另有筛选（待处理+运行+失败/全部/待处理+运行/失败/已完成/不可执行/**仅 Daemon 原生**）、条数信息、清空队列、清空完成记录；行内有 `daemon 原生` / `站点` 来源标签。进度条按旧工作区语义算 `(finished+error)/total`（total=0 显示 100%）。
 - **端点选择**：端点 1 卡的下拉默认「跟随翻译设置」；选具体端点只覆盖本工作区队列（存 `config.workspace.workerId`，改动即生效于下一个任务），普通「任务」页翻译仍用翻译设置。端点 2 卡的下拉（`config.workspace.secondaryWorkerId`，默认「未配置」）只允许选池内另一个启用端点：启用后两个端点各跑一个 job；端点 1/端点 2 相同会被服务端拒绝（改任一侧都按保存后配置合并校验）。保存时若全局「并发上限」为 1 会自动提到 2（toast 说明，否则调度器不会真正同时发请求）。共享操作行的「**端点池（设置）→**」跳转按钮——**端点的编辑/启停/测试/统计统一在设置页**，工作区页不再有只读端点卡。另有「账号续期：未配置/已配置 →」链接，跳到设置页「站点与凭据 → 账号自动续期」。
 - **与旧 auto-novel GPT 工作区的对齐**：P0 已对齐——拖拽排序、任务名链接、队列/记录分表 + 筛选、批量清理、进度条含 error、重试覆盖 failed+ignored 且可置顶、`sync` 档无爬虫时回退服务端抓源、GPT 过滤 `<图片>` 行。明确不做：local/personal 任务执行、站点 pipeline 的整池并发（本实现是共享 FIFO + 两条端点 lane）、旧 Sakura 退化/逐行翻译。逐条清单见 spec-14 §7。
-- **控制面**：`GET /workspace`（含只读 `pool`、`selection`、`auth`、`ops`、`crawler`、`lanes`、`llm.maxInFlight`）、`POST /workspace/snapshot|request|config|control|test-worker`、`POST /workspace/ops/claim|ack|retry`；`/workspace/config` 接受 `segLength/segMaxLines/prevSegLength/prevSegCount/nextSegCount/workerId/secondaryWorkerId`（workerId 空 = 跟随，非空必须是启用端点；secondaryWorkerId 空 = 只有端点 1，非空必须是启用池里的另一个端点，保存时 `maxInFlight=1` 会自动提到 2 并返回 `llmAdjusted`）；`/workspace/control` 动作含 `start/pause/retry/retry-all(top)/delete/clear-done/clear-queue/clear-records/reorder/move-*/reimport`，`start/pause` 可带 `lane:0|1`（不传 = 全部；非法 400；`start lane 1` 未配置端点 2 → 409）。测试：`node daemon/workspace-test.mjs`，`tools/.e2e-workspace-gui.js`，`.e2e-daemon-sync.js`。
+- **控制面**：`GET /workspace`（含只读 `pool`、`selection`、`auth`、`ops`、`locks`、`crawler`、`lanes`、`llm.maxInFlight`）、`POST /workspace/snapshot|request|config|control|test-worker`、`POST /workspace/ops/claim|ack|retry`；`/workspace/config` 接受 `segLength/segMaxLines/prevSegLength/prevSegCount/nextSegCount/workerId/secondaryWorkerId`（workerId 空 = 跟随，非空必须是启用端点；secondaryWorkerId 空 = 只有端点 1，非空必须是启用池里的另一个端点，保存时 `maxInFlight=1` 会自动提到 2 并返回 `llmAdjusted`）；`/workspace/control` 动作含 `start/pause/retry/retry-all(top)/delete/clear-done/clear-queue/clear-records/reorder/move-*/reimport/**add**/**clear-lock**/**clear-dead-locks**`，`start/pause` 可带 `lane:0|1`（不传 = 全部；非法 400；`start lane 1` 未配置端点 2 → 409）。测试：`node daemon/workspace-test.mjs`、`node daemon/translate-test.mjs`、`node daemon/daemon-test.mjs`、`tools/.e2e-daemon-queue-add.js`、`tools/.e2e-daemon-queue-live.js`、`tools/.e2e-workspace-gui.js`、`.e2e-daemon-sync.js`。
 
 ## 浏览器爬虫（任务串带 `useBrowserCrawler=true`）
 
@@ -269,7 +271,7 @@ node daemon/index.mjs import-lg --book <key> --txt <LG结果.txt> --manifest <�
 
 ## 与浏览器工作区的关系
 
-- **不要同时用浏览器工作区与 daemon 跑同一本书**：daemon 有锁，但浏览器侧不感知；移植工作区也遵循这条——启动前先停站点 GPT-pipeline worker（UI 强制勾选确认）；
+- **不要同时用浏览器工作区与 daemon 跑同一本书**：daemon 有锁，但浏览器侧不感知；站点 GPT-pipeline worker 默认不运行，启动 daemon 端点前确认站点侧没有手动开跑（书锁只覆盖 daemon 进程）；
 - 上传契约与站点完全相同：带当前 `glossaryId`、段落数严格一致；术语表更新会让章节变成
   expire，下一次 `translate --level expire` 自动补翻；
 - 失败语义：单章失败记入统计并继续（可在 `status` 的 runs 里看到）；401 → 整轮终止并提示重新同步凭据。
@@ -287,7 +289,7 @@ PORT=8790 node mock-llm/server.mjs     # mock（翻译用例：POST translate-v2
 node daemon/translate-test.mjs          # 纯函数单测（分段/Sakura 上下文/提示词/解析/重试/二分）
 node daemon/protocol-test.mjs           # 三协议纯函数单测（端点归一/请求头/请求体/tools 三形状/响应解析/profile 参数；无需 mock）
 node daemon/pool-test.mjs               # 端点池单测（归一/停用过滤/选择解析/迁移三情形//auth 合并/保存合并；无需 mock）
-node daemon/workspace-test.mjs          # 串行工作区（任务串/区间档位/快照 records/墓碑/ops/runner；临时 DB，无需 mock）
+node daemon/workspace-test.mjs          # 串行工作区（任务串/区间档位/快照 records/墓碑/ops/runner/原生任务隔离/书锁；临时 DB，无需 mock）
 node daemon/crawler-test.mjs            # 浏览器爬虫（假 crawler 模块/加载/传输/目录规则/章节写回/回退；无需 mock）
 node daemon/auth-test.mjs               # 账号续期（加密往返/JWT/cookie/登录刷新/回退/token 优先级；无需 mock）
 node daemon/quality-test.mjs            # 质检纯函数单测（七码 + 批量报告；无需 mock）
@@ -298,7 +300,7 @@ node daemon/lg-align-test.mjs           # LG 译文对齐单测（导出行映�
 node daemon/proxy-test.mjs              # 出网代理单测（配置/直连匹配/绝对形式+CONNECT 回环集成；无需 mock）
 node daemon/agent-test.mjs              # Agent 单测（参数解析/裁剪/会话/压缩/决策/循环/截断重跑；无需 mock）
 node daemon/agent-skills-test.mjs       # 技能目录单测（frontmatter/发现/读取/逃逸；无需 mock）
-MOCK_ORIGIN=http://127.0.0.1:8790 node daemon/daemon-test.mjs   # 冒烟：全管线/跳过/续跑/控制面/调度器/三协议/端点选择与停用/质检/处理链/模板/互通/助手/设置页/LG导入/工作区双向（reorder/clear/retry-top）/爬虫/auth（182 例）
+MOCK_ORIGIN=http://127.0.0.1:8790 node daemon/daemon-test.mjs   # 冒烟：全管线/跳过/续跑/控制面/调度器/三协议/端点选择与停用/质检/处理链/模板/互通/助手/设置页/LG导入/工作区双向（reorder/clear/retry-top/原生 add/locks/单实例）/爬虫/auth（189 例）
 powershell -File daemon/tray.ps1 -TestSpawn -Port 7377          # 托盘冒烟：拉起(临时db)→等就绪→杀掉；-SmokeGui N 只验 GUI 初始化
 # 助手页 e2e（浏览器车道）：mock 在 8790，daemon 在 7355（--db daemon/.tmp-agent-ui.db），见 tools/.e2e-agent-ui.js 头部跑法
 # 助手页会话操作 e2e：mock 在 8790，daemon 在 7358（--db daemon/.tmp-agent-ops.db），见 tools/.e2e-agent-session-ops.js 头部
@@ -306,8 +308,10 @@ powershell -File daemon/tray.ps1 -TestSpawn -Port 7377          # 托盘冒烟�
 #   一把跑完（契约格式 + 站点 mode=jp 格式自动对齐 + 回读校验三段）：CDP_PORT=9335 node tools/cdp.mjs open http://127.0.0.1:7356/ui && node tools/cdp.mjs evalf tools/.e2e-lg-gui.js
 #   真机分阶段（长流程）：window.__LG_GUI_TEST={bookKey,txtPath,expect,limit} + phase=export/open/setfiles/verify-start/verify/apply/await/readback-open/readback，
 #   文件用 CDP 原生塞盘上的真实 txt：node tools/cdp.mjs setfiles "#books-table .proj-card .proj-detail input[type=file]" "<LG译文.txt>"
-# Daemon 连接 e2e：mock 8790 + tools/.run-daemon-stub.mjs（7343：/ping /auth /last /request-auth /request-workspace /reset /seed-ops /browser/*），见 tools/.e2e-daemon-sync.js 头部（52 项，含 records/ops/reorder·clear/retry-top/Addon 桥）
-# GPT 工作区 GUI 烟测：daemon 7371（--db daemon/.ws-gui-test.db 空库），CDP 开 /ui 后 node tools/cdp.mjs evalf tools/.e2e-workspace-gui.js（62 项，含 120 行全量渲染/不分页/链接/↑↓/拖拽/筛选/清空/日志/写回计数/设置页端点卡与账号块）
+# Daemon 连接 e2e：mock 8790 + tools/.run-daemon-stub.mjs（7343：/ping /auth /last /request-auth /request-workspace /workspace/control /reset /seed-ops /browser/*），见 tools/.e2e-daemon-sync.js 头部（52 项，含 records/ops/reorder·clear/retry-top/Addon 桥）
+# 浏览器直投 daemon e2e：同上 stub + mock 8790，node tools/.run-suite.mjs tools/.e2e-daemon-queue-add.js "http://127.0.0.1:8790/novel/mock-src?run=<ts>"（19 项：新模块/队列目标 Daemon/站点旧行为/离线）
+# 真 daemon 直投：node daemon/index.mjs serve --port 7372 --db daemon/.live-add-test.db（空库），再用 ?daemon=7372 跑 tools/.e2e-daemon-queue-live.js（8 项）
+# GPT 工作区 GUI 烟测：daemon 7371（--db daemon/.ws-gui-test.db 空库），CDP 开 /ui 后 node tools/cdp.mjs evalf tools/.e2e-workspace-gui.js（71 项，含 120 行全量渲染/不分页/链接/↑↓/拖拽/筛选/清空/日志/写回计数/设置页端点卡与账号块/原生表单与锁面板）
 # 设置页端点池 GUI 烟测：daemon 7371（同上），CDP 开 /ui#settings 后 evalf tools/.e2e-pool-gui.js（批量添加/profile 联动/默认端点/翻译与 Agent 下拉/保存/掩码）
 # 控制台「从站点同步」按钮 e2e：daemon 7359（--db daemon/.tmp-token-sync.db），见 tools/.e2e-token-sync.js 头部
 ```

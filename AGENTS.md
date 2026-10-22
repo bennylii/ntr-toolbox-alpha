@@ -33,7 +33,8 @@ site-client.mjs                站点 API 客户端（5 条契约；Bearer 鉴�
 engine.mjs                     从油猴脚本加载 GlossaryEngine（与浏览器同一份实现）
 ---- 管线 ----
 translate-pipeline.mjs / translate.mjs      翻译 worker（toc 档位/分段/#编号协议/行数重试/段缓存/上传；普通 1500 字/30 行，工作区 Sakura 1500 字/20 行；单 job 内严格单 lane）
-workspace-task.mjs / workspace-runner.mjs   GPT 工作区（任务串解析/快照 jobs+records/持久队列/双向 ops/爬虫钩子/两条端点 lane 各自启停；同书不并发）
+workspace-task.mjs / workspace-runner.mjs   GPT 工作区（任务串解析/快照 jobs+records/持久队列/双向 ops/原生任务 origin 隔离/爬虫钩子/两条端点 lane 各自启停；同书不并发；外部书锁跳过）
+book-lock.mjs / instance-lock.mjs           书锁 holder（daemon:<pid>:<role>:<uuid>、TTL/心跳/死 PID 接管）与 serve 单实例锁（<dbPath>.serve.lock）
 ---- 爬虫与账号 ----
 crawler-service.mjs                          外部 auto-novel GPL crawler 动态加载（六源站；direct/browser 传输；不复制源码）
 crawler-writeback.mjs                        源站元数据/章节写回站点（目录仅追加、章节 PUT/POST 分流）
@@ -72,8 +73,8 @@ README.md                     使用说明（命令/控制台/托盘/各专项�
 | 改油猴功能 | `ntr-toolbox-alpha.user.js` → `tools/.gen-dev.mjs` → `tools/engine-test.mjs` + 相关 `.e2e-*` |
 | 改 daemon 功能 | `daemon/index.mjs` + 对应模块 → `daemon/daemon-test.mjs`（先起 8790 mock） |
 | 找某个行为的规格 | `docs/cleanroom/spec-01..18` |
-| 改 GPT 工作区（旧 `/workspace/gpt` 移植） | `daemon/workspace-task.mjs` + `workspace-runner.mjs` + `translate-pipeline.mjs`（`segmentMode:'sakura'`）→ `daemon/workspace-test.mjs`；规格 `docs/cleanroom/spec-14`；同步桥在 user.js 的 `readWorkspaceGptSnapshot`/`daemonPushWorkspace`/`daemonApplyWorkspaceOps` |
-| 改工作区双向同步 / 爬虫 / 账号续期 | `daemon/workspace-runner.mjs` + `store.mjs`（ops）+ user.js `applyWorkspaceOp`（spec-17）；`crawler-service.mjs` + `browser-bridge.mjs` + user.js `daemonBridgeLoop`（spec-16）；`auth-session.mjs`（spec-18） |
+| 改 GPT 工作区（旧 `/workspace/gpt` 移植） | `daemon/workspace-task.mjs` + `workspace-runner.mjs` + `translate-pipeline.mjs`（`segmentMode:'sakura'`）→ `daemon/workspace-test.mjs`；规格 `docs/cleanroom/spec-14`；同步桥在 user.js 的 `readWorkspaceGptSnapshot`/`daemonPushWorkspace`/`daemonApplyWorkspaceOps`；原生任务入口在 `moduleQueueGPTV2`/`moduleDaemonQueueAdd`/`daemonAddTasks` |
+| 改工作区双向同步 / 爬虫 / 账号续期 | `daemon/workspace-runner.mjs` + `store.mjs`（ops/origin）+ user.js `applyWorkspaceOp`（spec-17）；`book-lock.mjs` + `instance-lock.mjs`（锁）；`crawler-service.mjs` + `browser-bridge.mjs` + user.js `daemonBridgeLoop`（spec-16）；`auth-session.mjs`（spec-18） |
 | 测控制台 GUI（点击测试/查 UI 行为） | `tools/.e2e-lg-gui.js`（`window.__LG_GUI_TEST` 分阶段：export/open/verify-start/verify/apply/await）+ `tools/cdp.mjs setfiles`（CDP 原生塞真实文件）/`shot`；mock 车道一把跑完，真机跑法与端口见 `daemon/README.md` 车道清单 |
 | 日常使用 / 命令 / 控制台 | `daemon/README.md`；控制台 <http://127.0.0.1:7331/ui>；双击仓库根 `daemon.cmd` 一键启动（`daemon.cmd restart` 换代码），或 `daemon/tray.cmd` 只起托盘 |
 | 查版本 / 发布 | `CHANGELOG.md`；发布流程见下方「交付流程」 |
@@ -169,8 +170,13 @@ CDP_PORT=9334 node tools/.run-suite.mjs tools/.e2e-xxx.js "http://127.0.0.1:8789
 - **站点只能走代理且链路抖动**（墙内直连 ECONNRESET）：`SiteClient` 内建传输层重试（HTTP 状态错误不重试），次数在控制台设置页「站点与凭据 → 站点请求重试」可调 0–8（`config.site.retries`，默认 3，保存即生效）——整本 167 章逐章抓取实测约 1/3 请求首发失败，3 次重试每轮仍剩 2 章左右，8 次基本清零；自己写临时脚本直连站点时要带重试，别用裸 fetch。大文件/长响应（`file?mode=jp` 整本 2MB+、200+ 段大章）失败率更高，跑整本前先看链路（`/proxy/test` 或连打几次 chapter-task 数成功率）。
 - TM 安装/重装对话框落在扩展的 `ask.html`（targets[0]），按钮是 `<input value="更新/重新安装">`——按 **value** 匹配点击；同版本重装按钮文案是「重新安装」。
 - **工作区同步是双向的**：油猴只读 `workspace-gpt` 原始 JSON（别改用会做加载期迁移写回的 `StorageUtils._getData`），上行 `jobs[]` + `uncompletedJobs[]`（records），只带 `task/description/createAt/finishAt/progress`，**绝不带 worker 的 key/endpoint**；daemon 的 retry/retry-all（含 ignored、含 top）/↑↓/reorder/删除/clear-done/clear-queue/clear-records/完成状态经 `workspace_ops` 下发，页面 claim→幂等应用→ack→强推。改操作语义要同时改三处：`workspace-runner.mjs` 入队、user.js `applyWorkspaceOp`、`workspace-test`/`.e2e-daemon-sync`。**不要同时跑站点 GPT-pipeline worker 与 daemon**（最后写入为准，会重复上传）；local/personal 不执行也不写回。
-- **工作区快照 `readable=false` 或 `truncated=true` 时不做导入/墓碑**：前者是油猴解析失败，后者是超过 500 条上限——把它们当完整快照会把现存队列误标 `ignored`。`local/personal/personal2` 只镜像、标「不可执行」，不要塞进执行队列。墓碑保护区 = `seen jobs ∪ seen records ∪ 有 pending/inflight 写回操作的 task`。
-- **工作区只自动入队、不自动开跑**：`autoImport` 只负责把站点未完成任务写进 `workspace_jobs`；`start` 前必须确认站点 GPT-pipeline worker 已停（UI 强制勾选），否则双写同章。
+- **工作区快照 `readable=false` 或 `truncated=true` 时不做导入/墓碑**：前者是油猴解析失败，后者是超过 500 条上限——把它们当完整快照会把现存队列误标 `ignored`。`local/personal/personal2` 只镜像、标「不可执行」，不要塞进执行队列。墓碑保护区 = `seen jobs ∪ seen records ∪ 有 pending/inflight 写回操作的 task ∪ 全部原生任务`。
+- **daemon 原生任务靠 `origin` 隔离，四条路径都不能漏**：`workspace_jobs.origin` = `site|daemon`（旧库启动时自动补列并回填 `site`）。`importSnapshot` 的 records/jobs 循环遇到 `origin='daemon'` 必须 `nativeSkipped++` 后跳过；排序只重排 site 行（原生行保留槽位）；墓碑显式跳过原生行；`#queueOpForRow` 与 retry/delete/reorder/retry-all/clear-* 的 payload 必须过滤掉原生任务。原生任务只从 `/workspace/control {action:'add'}`、控制台表单或油猴入口进入。**别把原生任务写回站点**；需要站点可见时用「队列目标：站点」。
+- **书锁 holder 每次唯一、别退回 `daemon:<pid>`**：`book-lock.mjs` 的 holder 是 `daemon:<pid>:<role>:<uuid>`，translate/glossary/check 各自独立；`Store.acquireLock` 是 `BEGIN IMMEDIATE` 原子事务，TTL 15 分钟 + 60 秒心跳。旧版共用 holder 会让先结束的任务删掉后者的锁，把 6 小时 TTL 当兜底。浏览器/油猴页面**不是** daemon 锁的持有者；锁只覆盖 daemon 进程，别在错误文案里写「确认浏览器没在跑」。
+- **`serve` 单实例锁是 `<dbPath>.serve.lock`**：第二个活进程共用同一 DB 会拒绝启动（PID 死了自动接管）。CLI/JobQueue 不拿这个锁，靠书锁互斥；测试并发 daemon 时记得用不同 `--db`。
+- **工作区 lane 等待锁时不要当成挂死**：`#claimNext` 跳过 `store.isLockActive(bookKey)` 的行；全部 pending 都不可领时 lane 置 `waitingLock`，15 秒重试并可被暂停/新任务/完成唤醒。`workspace-test` 的「同 bookKey 不同时跑」断言的是 `running:true + waitingLock:true`，不是 `running:false`。
+- **`daemon/ui.mjs` 内嵌脚本里拆行必须用 `String.fromCharCode(10)`**：`UI_HTML` 是模板字面量，写 `'\n'` 会被外层吃掉成真换行，整页脚本静默语法错误。原生任务表单解析与其它多行输入都遵守这条；改 UI 后跑 daemon-test 的「内嵌脚本可解析」守卫。
+- **工作区只自动入队、不自动开跑**：`autoImport` 只负责把站点未完成任务写进 `workspace_jobs`；站点点「开始」由用户在两端的端点卡手动触发。站点 GPT-pipeline worker 默认不运行，但书锁不感知浏览器，仍不要同时手动跑两边。
 - 工作区上下文是**每章重置**的「原文 user + 译文 assistant」成对消息；`segLength` 默认 **1500**、`segMaxLines` 默认 **20**、`prevSegLength` 默认 **3000**（预算按原文+译文两边字符数计，0=关闭）；普通翻译仍是 1500 字/30 行。改默认值会改变段缓存键，`translate-test` 有逐字兼容用例。
 - **daemon 自动续期**：daemon 用用户名密码登录 `auth.novelia.cc`，保存的是 **auth 服务的 HttpOnly refresh-token**（不是站点 API cookie）。密码/refresh 用 AES-256-GCM 加密存 `config.auth`，密钥 `daemon/.auth-key`（已 gitignore）。**日志、`/settings`、`/auth/status`、测试夹具绝不出现密码或 refresh token**；页面推送的 token 只有比当前更晚过期才接受（`acceptPushedToken`），否则会覆盖刚刷新的 token。
 - **浏览器爬虫的 GPL 边界**：解析器是外部 `auto-novel/packages/crawler`（GPL-3.0），**只动态加载、不复制进仓库、不加 npm 依赖**；`ky` 从该包自己的 node_modules 解析。加载不到时回退站点服务端 `chapter-task?sync=true`。Addon 桥只允许六源站 + pximg 的 GET/HEAD/POST，**别为调试放开白名单**；页面必须开着 n.novelia.cc 且装 addon，否则 `auto` 走 direct。

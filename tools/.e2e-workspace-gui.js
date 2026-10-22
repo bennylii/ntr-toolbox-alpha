@@ -32,6 +32,8 @@ try {
   check('工作区页不再有只读端点折叠块', !$('ws-pool-fold') && !$('ws-pool'), null);
   check('工作区页有「端点池（设置）→」入口与账号续期入口', !!$('ws-pool-manage') && !!$('ws-auth-link'), null);
   check('队列工具条有筛选/清空/条数信息（无分页）', !!$('ws-queue-filter') && !!$('ws-clear-queue') && !!$('ws-clear-records') && !!$('ws-queue-info'), null);
+  check('有 daemon 原生任务表单与运行锁面板', !!$('ws-add-tasks') && !!$('ws-add-submit') && !!$('ws-add-desc') && !!$('ws-add-top') && !!$('ws-locks') && !!$('ws-clear-dead-locks'), null);
+  check('队列筛选含「仅 Daemon 原生」', Array.from($('ws-queue-filter').options).some((o) => o.value === 'daemon'), Array.from($('ws-queue-filter').options).map((o) => o.value));
 
   // 2) 快照导入（web 未完成 + local 镜像 + 完成记录）→ 轮询渲染
   const snap = await postJson('/workspace/snapshot', {
@@ -76,6 +78,29 @@ try {
   check('运行控制显示写回与爬虫状态', $('ws-ops-info').textContent.includes('站点写回') && $('ws-crawler-info').textContent.includes('浏览器爬虫'), [$('ws-ops-info').textContent, $('ws-crawler-info').textContent]);
   check('设置页有账号自动续期与爬虫配置', !!$('auth-username') && !!$('auth-password') && !!$('auth-login') && !!$('crawler-path') && !!$('crawler-transport'), null);
   check('账号续期块在「站点与凭据」最上面', !!$('auth-block') && $('auth-block').compareDocumentPosition($('set-origin')) === Node.DOCUMENT_POSITION_FOLLOWING, null);
+
+  // 2c) 控制台新建 daemon 原生任务（origin=daemon / 不写站点 / 筛选）
+  const NATIVE = 'web/mock/gui-native?level=all&startIndex=0&endIndex=2';
+  $('ws-add-tasks').value = NATIVE + ' | 控制台原生\nlocal/not-runnable';
+  $('ws-add-desc').value = '';
+  $('ws-add-top').checked = false;
+  $('ws-add-submit').click();
+  check('控制台表单加入原生任务后队列出现 daemon 原生标签', await waitFor(() => $('ws-queue').textContent.includes('控制台原生') && $('ws-queue').textContent.includes('daemon 原生'), 4000), $('ws-queue').textContent.slice(0, 160));
+  check('表单结果行显示新增/跳过', await waitFor(() => /新增 1 \/ 已存在 0 \/ 跳过 1/.test($('ws-add-info').textContent), 2000), $('ws-add-info').textContent);
+  const nativeRow = (await fetch('/workspace').then((r) => r.json())).queue.find((x) => x.task === NATIVE);
+  check('原生任务 origin=daemon、pending', !!nativeRow && nativeRow.origin === 'daemon' && nativeRow.state === 'pending', nativeRow);
+  const nativeState = await fetch('/workspace').then((r) => r.json());
+  check('原生任务不产生站点写回', nativeState.ops.pending === 0, nativeState.ops);
+  check('运行锁面板初始空态', $('ws-locks').textContent.includes('没有运行中的书锁') && $('ws-locks-info').textContent.includes('没有书锁'), [$('ws-locks').textContent, $('ws-locks-info').textContent]);
+  $('ws-clear-dead-locks').click();
+  check('「清理死锁/过期锁」可点击并提示结果', await waitFor(() => $('toast').textContent.includes('已清理死锁/过期锁'), 2000), $('toast').textContent);
+  $('ws-queue-filter').value = 'daemon';
+  $('ws-queue-filter').dispatchEvent(new Event('change'));
+  await sleep(600);
+  check('筛选「仅 Daemon 原生」只显示原生任务', $('ws-queue').textContent.includes('控制台原生') && !$('ws-queue').textContent.includes('GUI 烟测'), $('ws-queue').textContent.slice(0, 160));
+  $('ws-queue-filter').value = 'active';
+  $('ws-queue-filter').dispatchEvent(new Event('change'));
+  await sleep(600);
 
   // 3) 两端点各自启停：队列先留到后面的删除用例，这里只验证按钮契约
   check('两张卡各自有开始/暂停按钮与状态行', !!$('ws-lane-a-state') && !!$('ws-lane-b-state') && !$('ws-start-a').disabled, [$('ws-lane-a-state').textContent, $('ws-lane-b-state').textContent]);

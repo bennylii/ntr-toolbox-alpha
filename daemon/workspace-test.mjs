@@ -370,7 +370,8 @@ await t('同 bookKey 不同时跑：第二条保持 pending，等前一条结束
   assert.equal(started.length, 1, '同书第二条不应并发开始');
   const mid = r.state();
   assert.equal(mid.lanes[0].currentTask, 'web/same/a?level=normal');
-  assert.equal(mid.lanes[1].running, false, '端点 2 无可用任务后退出');
+  assert.equal(mid.lanes[1].running, true, '端点 2 应等待同书任务，而不是直接退出');
+  assert.equal(mid.lanes[1].waitingLock, true, '端点 2 标记为等待锁/队列');
   assert.equal(store.getWorkspaceJob('web/same/a?level=all').state, 'pending');
   releaseFirst();
   assert.equal(await waitUntil(() => started.length === 2 && !r.running, 3000), true, '第二条未串行接上');
@@ -741,6 +742,122 @@ await t('sync 档无爬虫时仍请求站点服务端抓源（syncSource 回退�
   assert.equal(seen[0].syncSource, true, 'syncSource 透传给管线');
   assert.equal(seen[0].level, 'expire', '译文档位仍是 expire');
   store.db.exec('DELETE FROM workspace_jobs');
+});
+
+console.log('== daemon 原生任务（origin=daemon） ==');
+await t('addTasks：批量/去重/不可执行/置顶/origin', () => {
+  store.db.exec('DELETE FROM workspace_jobs; DELETE FROM workspace_ops;');
+  const r = runner.addTasks([
+    { task: 'web/native/a?level=all', description: 'A' },
+    'web/native/b?level=all',
+    'local/vol-1',
+    { task: 'web/native/a?level=all', description: '重复' },
+  ], { source: 'browser' });
+  assert.equal(r.added, 2, JSON.stringify(r));
+  assert.equal(r.existing, 0);
+  assert.equal(r.unsupported.length, 1);
+  assert.equal(r.unsupported[0].task, 'local/vol-1');
+  const a = store.getWorkspaceJob('web/native/a?level=all');
+  assert.equal(a.origin, 'daemon');
+  assert.equal(a.state, 'pending');
+  assert.equal(a.description, 'A');
+  assert.ok(a.logs.some((x) => String(x.msg).includes('n.novelia.cc')), JSON.stringify(a.logs));
+  const again = runner.addTasks(['web/native/a?level=all']);
+  assert.equal(again.added, 0);
+  assert.equal(again.existing, 1);
+  const top = runner.addTasks(['web/native/top?level=all'], { top: true });
+  assert.equal(top.added, 1);
+  assert.equal(runner.state().queue[0].task, 'web/native/top?level=all');
+  store.db.exec('DELETE FROM workspace_jobs; DELETE FROM workspace_ops;');
+});
+await t('原生任务：快照记录不覆盖、不墓碑、不因站点排序丢失', () => {
+  store.db.exec('DELETE FROM workspace_jobs; DELETE FROM workspace_ops;');
+  const native = 'web/native/keep?level=all';
+  runner.addTasks([native], { source: 'browser' });
+  const site = 'web/site/sync?level=all';
+  store.addWorkspaceJob({ task: site, description: 'site', bookKey: 'web:site/sync', kind: 'web', state: 'pending', origin: 'site', sortOrder: 99 });
+  const first = runner.importSnapshot({
+    readable: true,
+    jobs: [{ task: site, description: 'site', createAt: 1, progress: { finished: 0, total: 2, error: 0 } }],
+    records: [{ task: native, description: 'native', createAt: 2, progress: { finished: 1, total: 1 } }],
+  });
+  assert.equal(store.getWorkspaceJob(native).state, 'pending', '站点记录不能把原生任务改成 done');
+  assert.equal(store.getWorkspaceJob(native).origin, 'daemon');
+  assert.equal(first.nativeSkipped >= 1, true, JSON.stringify(first));
+  assert.equal(first.tombstoned, 0);
+  // 空快照也不能把原生任务墓碑掉
+  const second = runner.importSnapshot({ readable: true, jobs: [], records: [] });
+  assert.equal(store.getWorkspaceJob(native).state, 'pending');
+  assert.equal(second.tombstoned, 1, '只墓碑 site 任务');
+  assert.equal(store.getWorkspaceJob(site).state, 'ignored');
+  store.db.exec('DELETE FROM workspace_jobs; DELETE FROM workspace_ops;');
+});
+await t('原生任务完成/重试/删除不产生站点写回操作', async () => {
+  store.db.exec('DELETE FROM workspace_jobs; DELETE FROM workspace_ops;');
+  const task = 'web/native/run?level=all';
+  runner.addTasks([task], { source: 'browser' });
+  const r2 = makeRunner({
+    async runBook() { return { stats: { uploaded: 1, skipped: 0, failed: 0, targets: 1 } }; },
+  });
+  await r2.start();
+  await waitUntil(() => !r2.running, 3000);
+  assert.equal(store.getWorkspaceJob(task).state, 'done');
+  assert.equal(store.workspaceOpsStatus().pending, 0, '完成不写 complete op');
+  r2.retry(task, { top: true });
+  r2.reorder(r2.state().queue.map((x) => x.task));
+  r2.delete(task);
+  assert.equal(store.workspaceOpsStatus().pending, 0, '重试/重排/删除都不写 op');
+  store.db.exec('DELETE FROM workspace_jobs; DELETE FROM workspace_ops;');
+});
+await t('书锁：唯一 holder/原子冲突/死 PID 接管/心跳/清理', async () => {
+  const L = await import(pathToFileURL(path.join(here, 'book-lock.mjs')).href);
+  store.db.exec('DELETE FROM locks');
+  const h1 = L.makeLockHolder('translate');
+  const h2 = L.makeLockHolder('glossary');
+  assert.notEqual(h1, h2);
+  assert.ok(h1.startsWith(`daemon:${process.pid}:translate:`), h1);
+  assert.equal(L.lockPid(h1), process.pid);
+  assert.equal(store.acquireLock('book:lock/one', h1), true);
+  assert.equal(store.acquireLock('book:lock/one', h2), false, '活 holder 互斥');
+  assert.equal(store.isLockActive('book:lock/one'), true);
+  assert.equal(store.refreshLock('book:lock/one', h1), true);
+  assert.equal(store.refreshLock('book:lock/one', h2), false);
+  assert.equal(store.acquireLock('book:lock/one', h1), true, '同 holder 重入刷新');
+  // 死 PID 立即接管（无需等 TTL）
+  const child = spawnSync(process.execPath, ['-e', 'process.exit(0)']);
+  const deadPid = child.pid;
+  const deadHolder = `daemon:${deadPid}:translate:dead`;
+  store.db.prepare('INSERT INTO locks(bookKey, holder, at) VALUES(?, ?, ?)').run('book:lock/dead', deadHolder, Date.now());
+  assert.equal(store.acquireLock('book:lock/dead', h2), true, '死进程锁立即接管');
+  assert.equal(store.getLock('book:lock/dead').holder, h2);
+  // 活进程锁不能被抢
+  const aliveHolder = `daemon:${process.pid}:check:alive`;
+  assert.equal(store.acquireLock('book:lock/alive', aliveHolder), true);
+  assert.equal(store.acquireLock('book:lock/alive', h2), false);
+  // 心跳续租
+  const hbHolder = L.makeLockHolder('translate');
+  assert.equal(store.acquireLock('book:lock/hb', hbHolder), true);
+  const before = store.getLock('book:lock/hb').at;
+  let lost = false;
+  const stop = L.startLockHeartbeat({ store, bookKey: 'book:lock/hb', holder: hbHolder, intervalMs: 20, onLost: () => { lost = true; } });
+  await sleep(70);
+  stop();
+  assert.ok(store.getLock('book:lock/hb').at >= before);
+  assert.equal(lost, false);
+  // 清理：死进程 + 过期无 PID；活锁保留
+  store.db.prepare('INSERT INTO locks(bookKey, holder, at) VALUES(?, ?, ?)').run('book:lock/dead2', `daemon:${deadPid}:translate:dead2`, Date.now());
+  store.db.prepare('INSERT INTO locks(bookKey, holder, at) VALUES(?, ?, ?)').run('book:lock/stale', 'legacy-holder', Date.now() - L.LOCK_TTL_MS - 1000);
+  const cleared = runner.clearDeadLocks();
+  assert.equal(cleared.dead, 1, JSON.stringify(cleared));
+  assert.equal(cleared.stale, 1, JSON.stringify(cleared));
+  assert.equal(store.getLock('book:lock/dead2'), null);
+  assert.equal(store.getLock('book:lock/alive') !== null, true, '活锁保留');
+  assert.equal(store.getLock('book:lock/stale'), null);
+  // 清理活锁必须 force；本进程运行的 lane 拒绝
+  assert.equal(store.acquireLock('book:lock/force', aliveHolder), true);
+  assert.throws(() => runner.clearLock('book:lock/force'), /仍存活/);
+  assert.equal(runner.clearLock('book:lock/force', { force: true }).removed, 1);
+  store.db.exec('DELETE FROM locks');
 });
 
 store.close();

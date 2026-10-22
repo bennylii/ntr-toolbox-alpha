@@ -6,6 +6,7 @@
 import crypto from 'node:crypto';
 import { LlmScheduler } from './scheduler.mjs';
 import { resolveWorkerId } from './worker-pool.mjs';
+import { acquireBookLock } from './book-lock.mjs';
 
 export class GlossaryPipeline {
   constructor({ store, engine, workers, scheduler, makeClient, log = console, options = {} }) {
@@ -49,8 +50,7 @@ export class GlossaryPipeline {
     const workerId = selectedWorkerId && schedulerWorkers.some((w) => w.id === selectedWorkerId)
       ? selectedWorkerId
       : (schedulerWorkers[0] ? schedulerWorkers[0].id : '');
-    const holder = `daemon:${process.pid}`;
-    if (!this.store.acquireLock(bookKey, holder)) throw new Error('同书已有运行器在跑（锁被占用）；确认油猴队列没在跑同一本');
+    const lock = acquireBookLock({ store: this.store, bookKey, role: 'glossary', log: this.log });
     const runId = this.store.startRun(bookKey, 'glossary');
     const t0 = Date.now();
     let requests = 0;
@@ -210,7 +210,7 @@ export class GlossaryPipeline {
     } finally {
       const usage = this.scheduler.takeUsage();
       if (usage.requests > 0) this.store.addUsage({ bookKey, runId, job: 'glossary', ...usage });
-      this.store.releaseLock(bookKey, holder);
+      lock.release();
     }
   }
 }

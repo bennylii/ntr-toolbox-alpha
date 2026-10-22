@@ -518,7 +518,7 @@ export const UI_HTML = `<!doctype html>
   </div>
 
   <div class="page" id="tab-workspace" data-title="GPT 工作区">
-    <div class="muted" style="margin:0 0 8px">任务来自站点 <code>workspace-gpt</code> 快照，完成记录/操作会写回站点 localStorage。两个端点各跑一个任务（最多 2 个同时运行）；任务内章/段严格串行；同一本书不会同时被两个端点执行；暂停只停当前端点，未到上传点的章不会上传。</div>
+    <div class="muted" style="margin:0 0 8px">任务来自站点 <code>workspace-gpt</code> 快照，也可以在下方新建 daemon 原生任务，或从 n.novelia.cc 的 NTR ToolBox「排队GPT v2 / 加入 Daemon 队列」直投本机 daemon。原生任务只进 daemon 队列，不写站点。两个端点各跑一个任务（最多 2 个同时运行）；任务内章/段严格串行；同一本书不会同时被两个端点执行；暂停只停当前端点，未到上传点的章不会上传。</div>
     <div style="display:flex;gap:8px;flex-wrap:wrap">
       <fieldset id="ws-lane-a" style="flex:1;min-width:340px">
         <legend>端点 1 · 主端点</legend>
@@ -567,6 +567,14 @@ export const UI_HTML = `<!doctype html>
       <div class="muted" style="margin-top:4px">默认 1500 字 / 20 行，最后一段按剩余行截断；普通「任务」页翻译仍是 1500 字 / 30 行。前文以「原文 + 译文」成对提交，最多 2 段（0 = 不限段数）、单段预算 3000（0 = 关闭）；后文参考下 1 段原文（0 = 关闭）；每章重置。</div>
     </fieldset>
     <fieldset><legend>任务日志</legend><div id="ws-job-log" class="ws-job-log"></div></fieldset>
+    <fieldset><legend>新建 daemon 原生任务（不写站点）</legend>
+      <label>任务串（每行一个；可写 <code>task | 说明</code>）<textarea id="ws-add-tasks" rows="3" placeholder="web/syosetu/n123?level=all&amp;startIndex=0&amp;endIndex=65536&#10;wenku/123/v1 | 第一卷"></textarea></label>
+      <label>通用说明（可选） <input type="text" id="ws-add-desc" size="30"></label>
+      <label><input type="checkbox" id="ws-add-top"> 置顶</label>
+      <button class="btn" id="ws-add-submit">加入队列</button>
+      <span class="muted" id="ws-add-info"></span>
+      <div class="muted" style="margin-top:4px">原生任务只进 daemon 队列，不写 <code>workspace-gpt</code>；不会自动开跑。local/personal 任务不可执行。</div>
+    </fieldset>
     <fieldset><legend>daemon 工作区队列（共享 FIFO · 最多 2 个运行）</legend>
       <div class="ws-queue-toolbar">
         <label>筛选 <select id="ws-queue-filter" aria-label="队列筛选">
@@ -576,12 +584,19 @@ export const UI_HTML = `<!doctype html>
           <option value="failed">失败</option>
           <option value="done">已完成</option>
           <option value="ignored">不可执行</option>
+          <option value="daemon">仅 Daemon 原生</option>
         </select></label>
         <button class="btn ghost" id="ws-clear-queue" title="删除待处理/失败/不可执行的任务（运行中不动）">清空队列</button>
         <button class="btn ghost" id="ws-clear-records" title="删除已完成的记录">清空完成记录</button>
         <span class="muted" id="ws-queue-info"></span>
       </div>
       <div class="ws-table-wrap"><div id="ws-queue"></div></div>
+    </fieldset>
+    <fieldset><legend>运行锁（同书互斥）</legend>
+      <div class="muted" id="ws-locks-info"></div>
+      <div id="ws-locks" style="margin-top:4px"></div>
+      <div style="margin-top:6px"><button class="btn ghost" id="ws-clear-dead-locks" title="只清理 PID 已退出的锁与无 PID 且超过 TTL 的锁">清理死锁/过期锁</button></div>
+      <div class="muted" style="margin-top:4px">锁由 translate/glossary/check 共用；活进程的锁需要「强制清理」才会删除。</div>
     </fieldset>
     <fieldset id="ws-mirror-fold">
       <legend>站点快照（workspace-gpt）</legend>
@@ -1046,13 +1061,14 @@ const wsFilterMatch = (row, filter) => {
   if (filter === 'failed') return st === 'failed';
   if (filter === 'done') return st === 'done';
   if (filter === 'ignored') return st === 'ignored';
+  if (filter === 'daemon') return row.origin === 'daemon';
   return true;
 };
 function wsQueueSignature(rows, filter) {
   let sig = filter + '|' + rows.length + '|';
   for (const r of rows) {
     const p = r.progress || r.siteProgress || {};
-    sig += r.task + ':' + r.state + ':' + (r.sortOrder || 0) + ':' + (p.finished || 0) + '/' + (p.total || 0) + '/' + (p.error || 0) +
+    sig += r.task + ':' + r.state + ':' + (r.origin || '') + ':' + (r.sortOrder || 0) + ':' + (p.finished || 0) + '/' + (p.total || 0) + '/' + (p.error || 0) +
       ':' + (r.error || '') + ':' + (r.currentChapter || '') + '|';
   }
   return sig;
@@ -1069,7 +1085,7 @@ function renderWsQueue(s) {
   if (info) info.textContent = '共 ' + rows.length + ' 条（全量 ' + all.length + '）';
   if (rows.length === 0) {
     WS_QUEUE_SIG = '';
-    box.innerHTML = '<span class="muted">' + (all.length ? '当前筛选下没有任务。' : '队列为空：等站点快照自动导入，或点「按最近快照重新导入」。') + '</span>';
+    box.innerHTML = '<span class="muted">' + (all.length ? '当前筛选下没有任务。' : '队列为空：等站点快照自动导入、在上方新建 daemon 原生任务，或从 n.novelia.cc 的 NTR ToolBox 加入。') + '</span>';
     return;
   }
   // 内容没变就不重建表格：几百行时 1.5s 轮询整表重绘会吞掉点击
@@ -1081,7 +1097,7 @@ function renderWsQueue(s) {
   const body = rows.map(function (row) {
     const running = row.state === 'running';
     const p = row.progress || row.siteProgress || {};
-    const tags = [row.kind, row.level, row.volumeId ? '卷 ' + row.volumeId : '', row.kind === 'web' ? '区间 [' + row.startIndex + ',' + row.endIndex + ')' : '', row.fromRecord ? '站点记录' : ''].filter(Boolean).join(' · ');
+    const tags = [row.origin === 'daemon' ? 'daemon 原生' : '站点', row.kind, row.level, row.volumeId ? '卷 ' + row.volumeId : '', row.kind === 'web' ? '区间 [' + row.startIndex + ',' + row.endIndex + ')' : '', row.fromRecord ? '站点记录' : ''].filter(Boolean).join(' · ');
     let actions = '<button class="btn ghost" title="上移一行" data-ws-act="move-up" data-task="' + esc(row.task) + '"' + (running ? ' disabled' : '') + '>↑</button>' +
       '<button class="btn ghost" title="下移一行" data-ws-act="move-down" data-task="' + esc(row.task) + '"' + (running ? ' disabled' : '') + '>↓</button>' +
       '<button class="btn ghost" title="移到队首" data-ws-act="move-top" data-task="' + esc(row.task) + '"' + (running ? ' disabled' : '') + '>置顶</button>' +
@@ -1144,7 +1160,7 @@ function renderWsMirror(s) {
     '站点记录/已完成 ' + (snap.uncompletedCount || 0) + '（快照 ' + (snap.records || 0) + '）',
     snap.truncated ? '已截断（仅前 500 条）' : '',
     snap.readable ? '' : '不可读（只更新镜像，不做导入/墓碑）',
-    li.at ? '上次导入：新增 ' + (li.imported || 0) + ' / 更新 ' + (li.updated || 0) + ' / 复活 ' + (li.revived || 0) + ' / 站点已完成 ' + (li.finished || 0) + ' / 墓碑 ' + (li.tombstoned || 0) + ' / 不可执行 ' + (li.unsupported || 0) : '',
+    li.at ? '上次导入：新增 ' + (li.imported || 0) + ' / 更新 ' + (li.updated || 0) + ' / 复活 ' + (li.revived || 0) + ' / 站点已完成 ' + (li.finished || 0) + ' / 墓碑 ' + (li.tombstoned || 0) + ' / 不可执行 ' + (li.unsupported || 0) + ' / 原生保留 ' + (li.nativeSkipped || 0) : '',
   ].filter(Boolean);
   info.textContent = bits.join(' · ');
   const jobs = s.siteJobs || [];
@@ -1225,6 +1241,27 @@ function renderWsWorker(s, laneIndex) {
     info.textContent = bits.join(' ');
   }
 }
+function renderWsLocks(s) {
+  const box = $('ws-locks');
+  if (!box) return;
+  const locks = Array.isArray(s.locks) ? s.locks : [];
+  const info = $('ws-locks-info');
+  if (info) info.textContent = locks.length ? ('当前 ' + locks.length + ' 个书锁') : '当前没有书锁。';
+  if (locks.length === 0) {
+    box.innerHTML = '<span class="muted">没有运行中的书锁。</span>';
+    return;
+  }
+  const body = locks.map(function (lock) {
+    const alive = lock.alive === true ? '进程存活' : (lock.alive === false ? '进程已退出' : '无 PID');
+    const tags = [alive, lock.stale ? '超过 TTL' : '', lock.current ? '本进程运行中' : ''].filter(Boolean).join(' · ');
+    const actions = '<button class="btn ghost" data-ws-act="clear-lock" data-task="' + esc(lock.bookKey) + '">清理</button>' +
+      (lock.alive === true && !lock.current
+        ? '<button class="btn danger" data-ws-act="clear-lock" data-force="1" data-task="' + esc(lock.bookKey) + '" title="持有进程仍存活，确认卡死再强制清理">强制</button>'
+        : '');
+    return '<tr><td>' + esc(lock.bookKey) + '</td><td class="muted">' + esc(lock.holder) + '</td><td>' + Math.round((Number(lock.ageMs) || 0) / 1000) + 's</td><td>' + esc(tags) + '</td><td class="ws-act-cell"><div class="ws-actions">' + actions + '</div></td></tr>';
+  }).join('');
+  box.innerHTML = '<table><tr><th>书</th><th>holder</th><th style="width:80px">持锁</th><th style="width:180px">状态</th><th style="width:130px">操作</th></tr>' + body + '</table>';
+}
 function renderWorkspace(s) {
   const run = $('ws-run-state');
   if (run) {
@@ -1271,11 +1308,13 @@ function renderWorkspace(s) {
   renderWsLaneCard(s, 1);
   renderWsJobLog(s);
   renderWsQueue(s);
+  renderWsLocks(s);
   renderWsMirror(s);
   renderWsAuthLink(s);
 }
 async function wsAction(action, task, opts) {
   const top = !!(opts && opts.top);
+  const force = !!(opts && opts.force);
   const lane = opts && Number.isInteger(opts.lane) ? opts.lane : null;
   if (action === 'logs') {
     WS_LOG_TASK = task || '';
@@ -1304,6 +1343,7 @@ async function wsAction(action, task, opts) {
   try {
     const body = { action: action, task: task || '', top: top };
     if (lane !== null) body.lane = lane;
+    if (force) body.force = true;
     const r = await post('/workspace/control', body);
     if (r.state) { WS = r.state; renderWorkspace(r.state); } else { wsRefresh(); }
     const done = {
@@ -1320,6 +1360,8 @@ async function wsAction(action, task, opts) {
       'move-bottom': '已置底',
       'move-up': '已上移',
       'move-down': '已下移',
+      'clear-lock': force ? '已强制清理书锁' : '已清理书锁',
+      'clear-dead-locks': '已清理死锁/过期锁',
     }[action];
     if (done) toast(done);
   } catch (e) {
@@ -2440,6 +2482,43 @@ $('ws-queue-filter').addEventListener('change', function () {
 });
 $('ws-clear-queue').addEventListener('click', function () { wsAction('clear-queue'); });
 $('ws-clear-records').addEventListener('click', function () { wsAction('clear-records'); });
+$('ws-add-submit').addEventListener('click', async function () {
+  const raw = ($('ws-add-tasks') && $('ws-add-tasks').value) || '';
+  const common = (($('ws-add-desc') && $('ws-add-desc').value) || '').trim();
+  const lines = raw.split(String.fromCharCode(10));
+  const tasks = [];
+  for (const line of lines) {
+    const text = line.trim();
+    if (!text) continue;
+    const at = text.indexOf(' | ');
+    const task = at >= 0 ? text.slice(0, at).trim() : text;
+    const description = at >= 0 ? text.slice(at + 3).trim() : common;
+    if (task) tasks.push({ task: task, description: description });
+  }
+  if (tasks.length === 0) { toast('填一个任务串（每行一个）', true); return; }
+  try {
+    const r = await post('/workspace/control', { action: 'add', tasks: tasks, top: $('ws-add-top').checked, source: 'console' });
+    const result = r.result || {};
+    const unsupported = Array.isArray(result.unsupported) ? result.unsupported : [];
+    const info = $('ws-add-info');
+    if (info) info.textContent = '新增 ' + (result.added || 0) + ' / 已存在 ' + (result.existing || 0) + ' / 跳过 ' + unsupported.length;
+    if (unsupported.length > 0) {
+      toast('部分任务不可执行：' + unsupported.slice(0, 2).map(function (x) { return x.task + '（' + x.reason + '）'; }).join('；'), true);
+    } else {
+      toast('已加入 daemon 队列：新增 ' + (result.added || 0) + '，已存在 ' + (result.existing || 0));
+      $('ws-add-tasks').value = '';
+    }
+    if (r.state) { WS = r.state; renderWorkspace(r.state); } else { wsRefresh(); }
+  } catch (e) { toast(e.message, true); }
+});
+$('ws-clear-dead-locks').addEventListener('click', function () { wsAction('clear-dead-locks'); });
+$('ws-locks').addEventListener('click', function (ev) {
+  const btn = ev.target && ev.target.closest ? ev.target.closest('button[data-ws-act]') : null;
+  if (!btn) return;
+  const force = btn.dataset.force === '1';
+  if (force && !confirm('强制清理存活进程持有的书锁？可能造成同一本书被两个运行器同时改写。')) return;
+  wsAction(btn.dataset.wsAct, btn.dataset.task, { force: force });
+});
 $('ws-job-log').addEventListener('click', function (ev) {
   const btn = ev.target && ev.target.closest ? ev.target.closest('button[data-ws-act]') : null;
   if (!btn) return;

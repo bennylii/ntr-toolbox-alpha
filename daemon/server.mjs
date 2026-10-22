@@ -834,12 +834,22 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
           else if (action === 'move-down') result = workspaceRunner.moveDown(task);
           else if (action === 'ops-retry') result = { retried: workspaceRunner.retryOps() };
           else if (action === 'reimport') result = workspaceRunner.reimport();
+          else if (action === 'add') result = workspaceRunner.addTasks(body.tasks !== undefined ? body.tasks : body.task, { top: body.top === true, source: String(body.source || 'api') });
+          else if (action === 'clear-lock') result = workspaceRunner.clearLock(task, { force: body.force === true });
+          else if (action === 'clear-dead-locks') result = workspaceRunner.clearDeadLocks();
           else { send(400, { ok: false, error: `未知动作：${action}` }); return; }
         } catch (err) {
           send(400, { ok: false, error: (err && err.message) || String(err) });
           return;
         }
         if (result && result.ok === false) { send(409, { ok: false, ...result }); return; }
+        if (action === 'add' && result && result.added === 0 && result.existing === 0) {
+          const reason = result.unsupported && result.unsupported.length > 0
+            ? `没有可执行任务：${result.unsupported.slice(0, 3).map((x) => `${x.task}（${x.reason}）`).join('；')}`
+            : '没有任务（tasks 为空）';
+          send(400, { ok: false, error: reason, result, state: workspaceRunner.state() });
+          return;
+        }
         send(200, { ok: true, result, state: workspaceRunner.state() });
         return;
       }
