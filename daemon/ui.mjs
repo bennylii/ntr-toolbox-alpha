@@ -528,7 +528,7 @@ export const UI_HTML = `<!doctype html>
       <button class="btn ghost" id="ws-retry-all" title="Ctrl/Cmd + 点击 = 置顶重试">重试未完成</button>
       <button class="btn ghost" id="ws-clear-done">清空已完成</button>
       <button class="btn" id="ws-sync">手动同步工作区</button>
-      <button class="btn ghost" id="ws-reimport">按最近镜像重新导入</button>
+      <button class="btn ghost" id="ws-reimport">按最近快照重新导入</button>
       <label style="margin-left:10px"><input type="checkbox" id="ws-confirm"> 已停止站点 GPT-pipeline worker（启动前必须勾选）</label>
       <div class="muted" id="ws-run-state" style="margin-top:4px"></div>
       <div class="muted" id="ws-ops-info" style="margin-top:2px"></div>
@@ -568,7 +568,14 @@ export const UI_HTML = `<!doctype html>
       </div>
       <div class="ws-table-wrap"><div id="ws-queue"></div></div>
     </fieldset>
-    <fieldset><legend>站点镜像（workspace-gpt · 读写双向）</legend><div class="muted" id="ws-mirror-info"></div><div id="ws-mirror"></div></fieldset>
+    <fieldset id="ws-mirror-fold">
+      <legend>站点快照（workspace-gpt）</legend>
+      <details id="ws-mirror-details">
+        <summary class="muted" style="cursor:pointer">展开查看最近一次站点推送的原始快照（只读；可能与上方执行队列暂时不一致）<span id="ws-mirror-age"></span></summary>
+        <div class="muted" id="ws-mirror-info" style="margin-top:6px"></div>
+        <div id="ws-mirror"></div>
+      </details>
+    </fieldset>
   </div>
 
   <div class="page" id="tab-settings" data-title="设置">
@@ -1033,7 +1040,7 @@ function renderWsQueue(s) {
   if (next) next.disabled = WS_QUEUE_PAGE >= pages - 1;
   if (rows.length === 0) {
     WS_QUEUE_SIG = '';
-    box.innerHTML = '<span class="muted">' + (all.length ? '当前筛选下没有任务。' : '队列为空：等站点快照自动导入，或点「按最近镜像重新导入」。') + '</span>';
+    box.innerHTML = '<span class="muted">' + (all.length ? '当前筛选下没有任务。' : '队列为空：等站点快照自动导入，或点「按最近快照重新导入」。') + '</span>';
     return;
   }
   // 内容没变就不重建表格：498 行时 1.5s 轮询整表重绘会吞掉点击
@@ -1090,13 +1097,15 @@ async function wsDropReorder(dragTask, targetTask, after) {
 function renderWsMirror(s) {
   const info = $('ws-mirror-info');
   const box = $('ws-mirror');
+  const age = $('ws-mirror-age');
+  const snap = s.snapshot;
+  if (age) age.textContent = snap ? ' · 最近推送 ' + new Date(snap.at).toLocaleString() : ' · 尚未收到';
   if (!info || !box) return;
-  if (!s.snapshot) {
+  if (!snap) {
     info.textContent = '还没有收到站点快照：打开 n.novelia.cc 页面并保持油猴「Daemon 连接 → 自动同步」开启，或点上方「手动同步工作区」。';
     box.innerHTML = '';
     return;
   }
-  const snap = s.snapshot;
   const li = s.lastImport || {};
   const bits = [
     '快照 ' + new Date(snap.at).toLocaleString(),
@@ -1284,7 +1293,7 @@ async function wsAction(action, task, opts) {
       'clear-done': '已清空已完成任务',
       'clear-queue': '已清空队列（运行中的任务保留）',
       'clear-records': '已清空完成记录',
-      reimport: '已按最近镜像重新导入',
+      reimport: '已按最近快照重新导入',
       retry: top ? '已重置为待处理并置顶' : '已重置为待处理',
       delete: '已删除',
       'move-top': '已置顶',

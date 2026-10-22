@@ -17,6 +17,7 @@ All notable changes 按版本记录；版本号跟随油猴脚本 `@version`。
 - **一次性缓存成本**：后文进入缓存键 + 术语命中进入缓存键，升级后已缓存的 Sakura 段首轮会 miss 重译一次（每章最后一段、无术语命中的段除外），不会重复上传已完成章节。
 - **测试**：`translate-test` 35→**40/0**（maxCount 单段预算、后文与缓存键、章级并行峰值 2/主并行端点/章内串行/前后文不串章、术语表缓存键）；`workspace-test` **32/0**（新配置默认与钳制、runBook 透传、retry/retryAll/recover 清残留且保留进度）；`daemon-test` 182→**183/0**（并行端点校验/`llmAdjusted`/`maxInFlight` 落库、`/ui` 新控件、非空术语表端到端）；`tools/.e2e-workspace-gui.js` 45→**52/52**（并行端点下拉与保存、并发上限提示与落库、段数默认 2/1 与改 3/0 后还原）。
 - **文档**：spec-14 增 §3.4「章级并行端点」/§3.5「术语表与段缓存键」、§3.2 段数、§4 配置与重试清残留、§5 控制面、§6 UI、§7.2 任务级并发边界、§8 风险、§9 测试；spec-09 补术语表命中与缓存键；`docs/architecture.md`、`daemon/README.md`、`AGENTS.md`（模块地图 + 三条陷阱）同步。
+- **界面：站点快照默认折叠（队列为主视图）**：「站点镜像（workspace-gpt · 读写双向）」改称「站点快照（workspace-gpt）」，收进默认收起的 `<details id="ws-mirror-details">`；摘要显示最近推送时间与「只读、可能与执行队列暂时不一致」；1.5s 轮询不重置展开状态。按钮/空态/ toast 的「按最近镜像重新导入」统一改为「按最近快照重新导入」。不改后端 API、`workspace_jobs`、`config.workspaceSnapshot` 或 `#ws-mirror` 标识。
 
 ## 未发布（v0.8.0-alpha.3-dev）
 

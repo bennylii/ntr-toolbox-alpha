@@ -21,6 +21,9 @@ try {
   nav.click();
   check('工作区页激活', await waitFor(() => $('tab-workspace').classList.contains('active'), 1000));
   check('页面包含运行控制/队列/镜像/分段设置（含并行端点与前后文段数）', !!( $('ws-start') && $('ws-queue') && $('ws-mirror') && $('ws-seglen') && $('ws-seglines') && $('ws-prevlen') && $('ws-autoimport') && $('ws-worker2') && $('ws-prevcount') && $('ws-nextcount')), null);
+  const mirrorDetails = $('ws-mirror-details');
+  check('站点快照默认折叠', !!mirrorDetails && mirrorDetails.open === false, mirrorDetails && mirrorDetails.open);
+  check('站点快照标题/只读说明', !!$('ws-mirror-fold') && $('ws-mirror-fold').textContent.includes('站点快照') && $('ws-mirror-fold').textContent.includes('只读'), $('ws-mirror-fold') && $('ws-mirror-fold').textContent.slice(0, 120));
   check('默认分段 1500 字 / 20 行 / 前文预算 3000 / 前 2 后 1', await waitFor(() => String($('ws-seglen').value) === '1500' && String($('ws-seglines').value) === '20' && String($('ws-prevlen').value) === '3000' && String($('ws-prevcount').value) === '2' && String($('ws-nextcount').value) === '1', 4000), [$('ws-seglen').value, $('ws-seglines').value, $('ws-prevlen').value, $('ws-prevcount').value, $('ws-nextcount').value]);
 
   // 1b) 端点池已并入设置页：工作区页只留跳转按钮
@@ -42,9 +45,15 @@ try {
     ],
   });
   check('快照导入：web 入队、local 仅镜像、记录计数', snap.status === 200 && snap.data.unsupported === 1 && (snap.data.records === 2 || snap.data.updated >= 2), snap.data);
+  if (mirrorDetails) mirrorDetails.querySelector('summary').click();
+  check('点击 summary 展开站点快照', await waitFor(() => mirrorDetails.open === true, 1000), mirrorDetails && mirrorDetails.open);
+  check('快照摘要显示最近推送时间', await waitFor(() => $('ws-mirror-age') && $('ws-mirror-age').textContent.includes('最近推送'), 4000), $('ws-mirror-age') && $('ws-mirror-age').textContent);
   check('队列轮询渲染出 web 任务', await waitFor(() => $('ws-queue').textContent.includes('GUI 烟测') && $('ws-queue').textContent.includes('pending'), 4000), $('ws-queue').textContent.slice(0, 120));
   check('站点镜像显示 local「不可执行」', await waitFor(() => $('ws-mirror').textContent.includes('不可执行') && $('ws-mirror').textContent.includes('local/v1'), 4000), $('ws-mirror').textContent.slice(0, 160));
   check('站点镜像渲染完成记录表', await waitFor(() => $('ws-mirror').textContent.includes('uncompletedJobs') && $('ws-mirror').textContent.includes('GUI 记录'), 4000), $('ws-mirror').textContent.slice(0, 200));
+  if (mirrorDetails) mirrorDetails.querySelector('summary').click();
+  await sleep(200);
+  check('再次点击收起站点快照', mirrorDetails.open === false, mirrorDetails && mirrorDetails.open);
   const taskLink = document.querySelector('#ws-queue a[href*="/novel/mock/gui-ws"]');
   check('任务名是 n.novelia.cc 链接且新标签打开', !!taskLink && taskLink.target === '_blank' && taskLink.textContent.includes('GUI 烟测'), taskLink && taskLink.outerHTML);
   check('local 任务不生成链接', !$('ws-mirror').querySelector('a[href*="local/v1"]'), null);
