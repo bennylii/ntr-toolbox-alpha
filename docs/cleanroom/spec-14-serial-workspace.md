@@ -150,6 +150,23 @@
 - **浏览器入口**：`排队GPT v2` 的「队列目标」默认 `站点`（旧 `workspace-gpt` 路径逐字不变）；选 `Daemon` 时复用同一套任务生成，只把任务缓冲后按 500 条批量提交，不调用 `StorageUtils.addJobs`。文库详情页在 Daemon 目标下改为拉卷目录生成任务，不点站点排队按钮；小说详情页拿不到统计 DOM 时按整本全区间入队。新增「加入 Daemon 队列」模块：任务串留空 = 当前 `/novel/{provider}/{id}`（整本）或 `/wenku/{id}`（全部卷）；也可填多行 `task | 说明`，支持通用说明/档位/置顶。离线与 HTTPS 页面 LNA 拦截都会给出明确 toast。
 - **不自动开跑**：两个入口都只入队，开始仍由端点卡手动触发。
 
+#### 4.1.1 油猴文库直投 daemon 的契约（2026-10-23 记录）
+
+两个入口生成同一种任务串（站点契约，一字不差）：
+
+```text
+wenku/{系列ID}/{卷ID}?level={normal|expire|all}&forceMetadata=false&startIndex=0&endIndex=65536
+web{path}?level={normal|expire|all}&forceMetadata=false&startIndex={from}&endIndex={to}
+```
+
+- **档位映射**：油猴设置里的「模式/档位」= 常规→`normal`（只翻无译文章）、过期→`expire`（无译文或 `glossaryUuid` 已变）、重翻→`all`（全部重翻）。UI 没有「全部」这个选项，`all` 对应「重翻」。
+- **卷清单来源**：`GET /api/wenku/{id}` 的 `volumeJp[].volumeId`，失败重试 3 次（间隔 1s），仍失败则该书一条不加（弹错误提示，其余书继续）。文库串的 `0..65536` 区间只是格式对齐站点，daemon 解析 wenku 时**忽略区间整卷执行**（§3「目录时效」）。
+- **提交路径**：`daemonAddTasks`（user.js）→ 先 `/ping` 探活（不可达 → `offline` + LNA 提示）→ 每 500 条一批 → `POST /workspace/control {action:'add', tasks, top, source:'userscript'}` → 汇总 `{added, existing, unsupported}` 并 toast「新增 N / 已存在 M / 跳过 K（前 3 条原因）」。`top:true` 时**各批倒序提交**（否则后一批会插到前一批之前）；15s 超时；HTTP 非 2xx、非 JSON、缺 `ok:true`、缺 `result` 一律按失败。
+- **「本页/全部卷」语义**：`/wenku` 列表页 = 当前 DOM 内全部 `a[href^="/wenku/"]` 的书（`TaskUtils.wenkuIds()`，**不自动翻页**；DOM 未加载完就少抓），每本书的**每一卷一条任务**（一本书 N 卷 = N 条；无卷的书不加）；`/wenku/{id}` 详情页 = 该本全部卷。唯一例外是文库收藏页 `/favorite/wenku`：`排队GPT v2` 白名单按 `pathname.includes('/wenku')` 命中，走专门分支按 `pageSize=72` 循环翻完整个收藏夹。
+- **判重**：daemon 按**任务串一字不差**判已有（包括 `origin=site` 的站点行也计入 `existing`，**不会**转成原生任务或改状态）；同书同卷但档位不同（`normal` vs `expire`）→ 字符串不同 → 视为新任务再加入。`normalizeAddInput` 另有每批 500 上限、批内去重、`task` 截 2000 字、`description` 截 300 字。
+- **原生任务语义**：`origin='daemon'`——不写 `workspace-gpt`、不产生 `workspace_ops`、站点 worker 不执行、快照导入 `nativeSkipped` 跳过、不墓碑/不参与站点排序；站点侧的重试/删除不联动，只在控制台操作。
+- **与「队列目标=站点」的分叉**：站点目标时文库详情页借站点自己的按钮（先按模式点一遍、再点「排队GPT」）→ 任务进 `workspace-gpt` 由站点 worker 执行，daemon 之后经快照导入（`origin=site`）参与双向同步；Daemon 目标时不点站点按钮，直接抓卷直投。
+
 ### 4.2 书锁可靠性（跨进程同书互斥）
 
 - **唯一 holder**：`makeLockHolder(role)` → `daemon:<pid>:<role>:<uuid>`，translate / glossary / check 各自独立；同一本书的三种任务真正互斥，先结束的任务不会误删后者的锁。
