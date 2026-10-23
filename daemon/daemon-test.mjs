@@ -2213,6 +2213,52 @@ await t('控制面 add：批量/对象/去重/不可执行/重复；origin=daemo
   assert.equal(r.status, 400, JSON.stringify(r.data));
   assert.ok(String(r.data.error).includes('不可执行'), JSON.stringify(r.data));
 });
+await t('控制面 add：top 精确顺序 / 单数 task / 空任务 400 / 混合结果', async () => {
+  store.db.exec('DELETE FROM workspace_jobs; DELETE FROM workspace_ops; DELETE FROM locks;');
+  const a = `web/mock/top-a-${RUN}?level=all`;
+  const b = `web/mock/top-b-${RUN}?level=all`;
+  const c = `web/mock/top-c-${RUN}?level=all`;
+  let r = await wsPost('/workspace/control', { action: 'add', tasks: [a, b, c], top: true, source: 'console' });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(r.data.result.added, 3, JSON.stringify(r.data.result));
+  assert.deepEqual((await wsGet()).queue.slice(0, 3).map((x) => x.task), [a, b, c]);
+
+  store.db.exec('DELETE FROM workspace_jobs; DELETE FROM workspace_ops;');
+  r = await wsPost('/workspace/control', { action: 'add', task: a });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(r.data.result.added, 1);
+
+  r = await wsPost('/workspace/control', { action: 'add', tasks: [] });
+  assert.equal(r.status, 400, JSON.stringify(r.data));
+  assert.match(String(r.data.error), /没有任务/);
+  r = await wsPost('/workspace/control', { action: 'add', tasks: null });
+  assert.equal(r.status, 400, JSON.stringify(r.data));
+  assert.equal((await wsGet()).queue.length, 1, '空请求不能改动队列');
+
+  r = await wsPost('/workspace/control', { action: 'add', tasks: [a, 'local/nope'] });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(r.data.result.added, 0);
+  assert.equal(r.data.result.existing, 1);
+  assert.equal(r.data.result.unsupported.length, 1);
+  store.db.exec('DELETE FROM workspace_jobs; DELETE FROM workspace_ops;');
+});
+await t('控制面 clear-done：site/native 都删，只写 site 的 clear-done op', async () => {
+  store.db.exec('DELETE FROM workspace_jobs; DELETE FROM workspace_ops; DELETE FROM locks;');
+  const site = `web/mock/done-site-${RUN}?level=all`;
+  const native = `web/mock/done-native-${RUN}?level=all`;
+  store.addWorkspaceJob({ task: site, bookKey: 'web:mock/done-site', kind: 'web', origin: 'site', state: 'done', sortOrder: 1 });
+  wsRunner.addTasks([native]);
+  store.updateWorkspaceJob(native, { state: 'done' });
+  const r = await wsPost('/workspace/control', { action: 'clear-done' });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(r.data.result, 2);
+  const st = await wsGet();
+  assert.equal(st.queue.some((x) => x.task === site || x.task === native), false);
+  const ops = store.db.prepare('SELECT kind, task, payloadJson FROM workspace_ops').all();
+  assert.equal(ops.length, 1, JSON.stringify(ops));
+  assert.equal(ops[0].kind, 'clear-done');
+  store.db.exec('DELETE FROM workspace_ops');
+});
 await t('原生任务：快照不覆盖/不墓碑/不产生站点写回', async () => {
   const native = `web/mock/native-keep-${RUN}?level=all`;
   const site = `web/mock/native-site-${RUN}?level=all`;
@@ -2273,6 +2319,62 @@ await t('书锁 API：/workspace.locks 摘要；clear-lock 需 force；clear-dea
   assert.ok(r.data.result.stale >= 1, JSON.stringify(r.data.result));
   st = await wsGet();
   assert.equal(st.locks.filter((x) => String(x.bookKey).includes(RUN)).length, 0);
+});
+await t('/workspace.locks 填充态：alive/dead/无 PID/过期/current；clear-lock 边界', async () => {
+  store.db.exec('DELETE FROM workspace_jobs; DELETE FROM locks;');
+  const dead = spawn(process.execPath, ['-e', 'process.exit(0)']);
+  const deadPid = dead.pid;
+  await new Promise((resolve) => dead.on('exit', resolve));
+  const liveKey = `web:mock/live-lock-${RUN}`;
+  const deadKey = `web:mock/dead-lock-${RUN}`;
+  const freshKey = `web:mock/fresh-lock-${RUN}`;
+  const staleKey = `web:mock/stale-lock-${RUN}`;
+  const currentKey = `web:mock/current-lock-${RUN}`;
+  store.acquireLock(liveKey, `daemon:${process.pid}:translate:live`);
+  store.acquireLock(deadKey, `daemon:${deadPid}:translate:dead`);
+  store.db.prepare('INSERT INTO locks(bookKey, holder, at) VALUES(?, ?, ?)').run(freshKey, 'legacy-fresh', Date.now() - 1000);
+  store.db.prepare('INSERT INTO locks(bookKey, holder, at) VALUES(?, ?, ?)').run(staleKey, 'legacy-stale', Date.now() - 16 * 60 * 1000);
+  store.acquireLock(currentKey, `daemon:${process.pid}:translate:cur`);
+  wsRunner.lanes[0].running = true;
+  wsRunner.lanes[0].currentBookKey = currentKey;
+  try {
+    const st = await wsGet();
+    const byKey = new Map(st.locks.map((x) => [x.bookKey, x]));
+    assert.equal(byKey.get(liveKey).alive, true);
+    assert.equal(byKey.get(liveKey).current, false);
+    assert.equal(byKey.get(liveKey).stale, false);
+    assert.equal(byKey.get(deadKey).alive, false);
+    assert.equal(byKey.get(freshKey).alive, null);
+    assert.equal(byKey.get(freshKey).stale, false);
+    assert.equal(byKey.get(staleKey).alive, null);
+    assert.equal(byKey.get(staleKey).stale, true);
+    assert.equal(byKey.get(currentKey).current, true);
+    assert.equal(typeof byKey.get(liveKey).ageMs, 'number');
+  } finally {
+    wsRunner.lanes[0].running = false;
+    wsRunner.lanes[0].currentBookKey = '';
+  }
+
+  let r = await wsPost('/workspace/control', { action: 'clear-lock', task: `web:mock/none-${RUN}` });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(r.data.result.removed, 0);
+  r = await wsPost('/workspace/control', { action: 'clear-lock', task: deadKey });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(store.getLock(deadKey), null, '死 PID 无需 force');
+  r = await wsPost('/workspace/control', { action: 'clear-lock', task: liveKey });
+  assert.equal(r.status, 400, JSON.stringify(r.data));
+  r = await wsPost('/workspace/control', { action: 'clear-lock', task: liveKey, force: true });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(store.getLock(liveKey), null);
+
+  r = await wsPost('/workspace/control', { action: 'clear-dead-locks' });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(r.data.result.dead, 0);
+  assert.equal(r.data.result.stale, 1, JSON.stringify(r.data.result));
+  assert.notEqual(store.getLock(freshKey), null, '新鲜无 PID 锁保留');
+  r = await wsPost('/workspace/control', { action: 'clear-dead-locks' });
+  assert.equal(r.data.result.removed, 0, '干净库返回全 0');
+  store.db.exec('DELETE FROM locks');
 });
 await t('单实例锁：同库第二次获取被拒；释放后可用；死 PID 旧锁自动接管', async () => {
   const { acquireInstanceLock, instanceLockPath } = await imp('instance-lock.mjs');
@@ -2460,6 +2562,9 @@ await t('/ui：GPT 工作区页与控制按钮存在；内嵌脚本可解析', a
   assert.ok(html.includes('id="ws-queue-filter"') && html.includes('id="ws-queue-info"'), '队列筛选与条数');
   assert.ok(!html.includes('id="ws-queue-prev"') && !html.includes('id="ws-queue-next"'), '不再有上一页/下一页');
   assert.ok(html.includes('id="ws-add-tasks"') && html.includes('id="ws-add-submit"') && html.includes('id="ws-add-top"'), 'daemon 原生任务表单');
+  assert.ok(html.includes('data-force="1"') && html.includes('data-ws-act="clear-lock"'), '运行锁强制清理按钮');
+  assert.ok(html.includes("'daemon 原生'") && html.includes("'站点'"), '队列来源标签');
+  assert.ok(html.includes('从 n.novelia.cc 的 NTR ToolBox'), '页面提示浏览器入口');
   assert.ok(html.includes('<option value="daemon">'), '队列筛选含仅 Daemon 原生');
   assert.ok(html.includes('id="ws-locks"') && html.includes('id="ws-clear-dead-locks"'), '运行锁面板');
   assert.ok(html.includes('id="ws-clear-queue"') && html.includes('id="ws-clear-records"'), '清空队列/完成记录');

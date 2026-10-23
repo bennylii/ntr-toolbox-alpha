@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NTR Toolbox Alpha
 // @namespace    https://github.com/bennylii
-// @version      v0.8.0-alpha.7
+// @version      v0.8.0-alpha.8
 // @author       bennylii
 // @description  ToolBox for novel translation sites, with an AI glossary pipeline (alpha)
 // @match        https://books.fishhawk.top/*
@@ -21,7 +21,7 @@
     window._NTRToolBoxInstance = true;
 
     const CONFIG_VERSION = 23;
-    const VERSION = 'v0.8.0-alpha.7';
+    const VERSION = 'v0.8.0-alpha.8';
     const CONFIG_STORAGE_KEY = 'NTR_ToolBox_Config';
     const IS_MOBILE = /Mobi|Android/i.test(navigator.userAgent);
     const domainAllowed = (location.hostname === 'books.fishhawk.top' || location.hostname === 'books1.fishhawk.top' || location.hostname === 'n.novelia.cc');
@@ -2054,8 +2054,11 @@
             err.code = 'offline';
             throw err;
         }
-        for (let offset = 0; offset < list.length; offset += 500) {
-            const chunk = list.slice(offset, offset + 500);
+        const chunks = [];
+        for (let offset = 0; offset < list.length; offset += 500) chunks.push(list.slice(offset, offset + 500));
+        // 置顶按批提交时后一批会插到前一批之前；倒序提交才能保持整批的输入顺序
+        if (top === true) chunks.reverse();
+        for (const chunk of chunks) {
             const ctrl = new AbortController();
             const timer = setTimeout(() => ctrl.abort(), 15000);
             try {
@@ -2065,9 +2068,13 @@
                     body: JSON.stringify({ action: 'add', tasks: chunk, top: top === true, source }),
                     signal: ctrl.signal,
                 });
-                const data = await res.json().catch(() => ({}));
-                if (!res.ok || data.ok === false) throw new Error(data.error || `HTTP ${res.status}`);
-                const r = data.result || {};
+                const text = await res.text();
+                let data = null;
+                if (text) { try { data = JSON.parse(text); } catch { data = null; } }
+                if (!res.ok) throw new Error((data && data.error) || `daemon 返回异常（HTTP ${res.status}）`);
+                if (!data || data.ok !== true) throw new Error((data && data.error) || 'daemon 返回无法解析的响应');
+                if (!data.result || typeof data.result !== 'object') throw new Error('daemon 返回缺少 result');
+                const r = data.result;
                 result.added += Number(r.added) || 0;
                 result.existing += Number(r.existing) || 0;
                 if (Array.isArray(r.unsupported)) result.unsupported.push(...r.unsupported);

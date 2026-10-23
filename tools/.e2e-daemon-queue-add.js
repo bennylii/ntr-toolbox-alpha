@@ -18,7 +18,11 @@ mo.observe(document.body, { childList: true, subtree: true });
 const STUB = 'http://127.0.0.1:7343';
 const setSetting = (mod, name, value) => { const s = mod.settings.find((x) => x.name === name); if (s) s.value = value; return s; };
 const settingValue = (mod, name) => ((mod.settings.find((x) => x.name === name) || {}).value);
-const stubReset = () => fetch(STUB + '/reset', { method: 'POST' });
+const stubReset = (opts) => fetch(STUB + '/reset', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify(opts || {}),
+});
 const stubLast = () => fetch(STUB + '/last').then((r) => r.json());
 
 try {
@@ -40,6 +44,7 @@ try {
   const origTarget = qMod ? settingValue(qMod, '队列目标') : '';
   const origGpt = localStorage.getItem('workspace-gpt');
   const origTitle = document.title;
+  const origPath = location.pathname + location.search + location.hash;
   if (daemonMod) setSetting(daemonMod, 'Daemon 地址', STUB);
   check('Daemon 地址设置可写到 stub', daemonMod && settingValue(daemonMod, 'Daemon 地址') === STUB);
 
@@ -115,7 +120,177 @@ try {
   last = await stubLast();
   check('队列目标 站点：不发 /workspace/control add', last.__addCount === 0, last.__addCount);
 
-  // 6) 离线：明确提示 daemon 不可达
+  // 6) 解析边界：CRLF / 空行 / 多竖线 / 无空格竖线 / 重复行
+  await stubReset();
+  toastTexts.length = 0;
+  setSetting(addMod, '任务串（留空=当前页）', [
+    '  ',
+    'web/mock/parse-1?level=all | 说明一 | 尾巴',
+    '',
+    'web/mock/parse-2?level=all|无空格',
+    'web/mock/parse-3?level=all',
+    'web/mock/parse-1?level=all | 重复说明',
+    '  ',
+  ].join('\r\n'));
+  setSetting(addMod, '说明', '通用');
+  setSetting(addMod, '档位', '常规');
+  await addMod.run(addMod);
+  await sleep(300);
+  last = await stubLast();
+  const parseTasks = last.__lastAdd.body.tasks || [];
+  const p1 = parseTasks.find((x) => x.task === 'web/mock/parse-1?level=all');
+  const p2 = parseTasks.find((x) => x.task === 'web/mock/parse-2?level=all|无空格');
+  const p3 = parseTasks.find((x) => x.task === 'web/mock/parse-3?level=all');
+  check('解析：CRLF/空行/首尾空白正常，重复行交 daemon 去重', parseTasks.length === 4 && last.__nativeTasks.length === 3 && p1 && p2 && p3,
+    { sent: parseTasks.map((x) => x.task), queued: last.__nativeTasks });
+  check('解析：多个竖线只拆第一个，说明保留后续内容', p1 && p1.description === '说明一 | 尾巴', p1);
+  check('解析：无空格竖线不拆（按原任务串发送）', p2 && p2.description === '通用', p2);
+  check('解析：重复行首次说明生效', p1 && p1.description !== '重复说明', p1);
+
+  // 7) 纯空白 textarea = 当前页；说明为空时回落到 document.title
+  await stubReset();
+  history.replaceState({}, '', '/novel/mock/provider/real-id');
+  setSetting(addMod, '任务串（留空=当前页）', '   \r\n  ');
+  setSetting(addMod, '说明', '');
+  document.title = '当前页标题';
+  await addMod.run(addMod);
+  await sleep(300);
+  last = await stubLast();
+  const realPage = (last.__lastAdd.body.tasks || [])[0] || {};
+  check('纯空白输入按当前页处理', /^web\/mock\/provider\/real-id\?level=normal/.test(realPage.task), realPage.task);
+  check('说明为空时回落到 document.title', realPage.description === '当前页标题', realPage.description);
+
+  // 8) 文库详情：留空拉卷目录；排队GPT 目标 Daemon 同样拉卷且不写站点
+  await stubReset();
+  history.replaceState({}, '', '/wenku/mock-src');
+  setSetting(addMod, '任务串（留空=当前页）', '');
+  setSetting(addMod, '说明', '文库说明');
+  await addMod.run(addMod);
+  await sleep(300);
+  last = await stubLast();
+  const wenkuTask = (last.__lastAdd.body.tasks || [])[0] || {};
+  check('文库详情当前页：按卷目录生成 wenku 任务', /^wenku\/mock-src\/v1\?level=normal/.test(wenkuTask.task), wenkuTask.task);
+  check('文库任务使用通用说明', wenkuTask.description === '文库说明', wenkuTask.description);
+
+  await stubReset();
+  localStorage.removeItem('workspace-gpt');
+  setSetting(qMod, '队列目标', 'Daemon');
+  setSetting(qMod, '模式', '常规');
+  await qMod.run(qMod);
+  await sleep(400);
+  last = await stubLast();
+  check('排队GPT 文库详情目标 Daemon：只发 daemon add', last.__addCount === 1 && /^wenku\/mock-src\/v1\?/.test(((last.__lastAdd.body.tasks || [])[0] || {}).task || ''),
+    last.__lastAdd);
+  check('排队GPT 文库详情目标 Daemon：不写 workspace-gpt', localStorage.getItem('workspace-gpt') === null, localStorage.getItem('workspace-gpt'));
+
+  // 9) 文库列表页：多个 /wenku/{id} 链接逐个拉卷
+  await stubReset();
+  history.replaceState({}, '', '/wenku');
+  const lisA = document.createElement('a'); lisA.href = '/wenku/mock-src'; lisA.textContent = 'A';
+  const lisB = document.createElement('a'); lisB.href = '/wenku/mock-boost'; lisB.textContent = 'B';
+  document.body.appendChild(lisA); document.body.appendChild(lisB);
+  setSetting(addMod, '任务串（留空=当前页）', '');
+  setSetting(addMod, '说明', '');
+  await addMod.run(addMod);
+  await sleep(600);
+  last = await stubLast();
+  const listTasks = (last.__lastAdd.body.tasks || []).map((x) => x.task);
+  check('文库列表页：每个链接都生成卷任务', listTasks.some((t) => /^wenku\/mock-src\/v1\?/.test(t)) && listTasks.some((t) => /^wenku\/mock-boost\/vb1\?/.test(t)), listTasks);
+  lisA.remove(); lisB.remove();
+
+  // 10) 排队GPT 详情页无统计：Daemon 目标按整本全区间入队
+  await stubReset();
+  history.replaceState({}, '', '/novel/mock/provider/no-stats');
+  document.querySelectorAll('span.n-text').forEach((el) => {
+    if (/总计 \d+/.test(el.textContent)) el.remove();
+  });
+  document.title = '无统计小说';
+  setSetting(qMod, '队列目标', 'Daemon');
+  await qMod.run(qMod);
+  await sleep(300);
+  last = await stubLast();
+  const noStats = (last.__lastAdd.body.tasks || [])[0] || {};
+  check('排队GPT 无统计时 Daemon 按整本区间入队', /^web\/mock\/provider\/no-stats\?level=normal&forceMetadata=false&startIndex=0&endIndex=65536$/.test(noStats.task), noStats.task);
+  check('排队GPT 无统计时说明用标题', noStats.description === '无统计小说', noStats.description);
+
+  // 11) 不可执行：部分跳过有 warning；全部跳过 400 且没有假成功
+  await stubReset();
+  toastTexts.length = 0;
+  setSetting(addMod, '任务串（留空=当前页）', [
+    'local/a', 'personal/b', 'personal2/c', 'web/mock/ok?level=all',
+  ].join('\n'));
+  setSetting(addMod, '说明', '');
+  await addMod.run(addMod);
+  await sleep(300);
+  last = await stubLast();
+  check('部分不可执行：新增 1 / 跳过 3', last.__lastAdd.result.added === 1 && last.__lastAdd.result.unsupported.length === 3,
+    last.__lastAdd.result);
+  check('跳过 warning 展示前三条原因', toastTexts.some((t) => /Daemon 跳过/.test(t) && /local\/a/.test(t) && /personal\/b/.test(t) && /personal2\/c/.test(t)), toastTexts);
+
+  await stubReset();
+  toastTexts.length = 0;
+  setSetting(addMod, '任务串（留空=当前页）', 'local/only\npersonal/only');
+  await addMod.run(addMod);
+  await sleep(300);
+  last = await stubLast();
+  check('全部不可执行：返回错误提示', toastTexts.some((t) => /加入 Daemon 队列失败/.test(t) && /没有可执行任务/.test(t)), toastTexts);
+  check('全部不可执行：不出现成功提示、队列不变', !toastTexts.some((t) => /已加入 Daemon 队列/.test(t)) && last.__nativeTasks.length === 0, last.__nativeTasks);
+
+  // 12) 网络/协议失败：500 / 200 非法 JSON / ok:false 都不能当成功
+  const expectFailure = async (behavior, label, pattern) => {
+    await stubReset({ addBehavior: behavior });
+    toastTexts.length = 0;
+    setSetting(addMod, '任务串（留空=当前页）', 'web/mock/error?level=all');
+    await addMod.run(addMod);
+    await sleep(300);
+    check(label, toastTexts.some((t) => /加入 Daemon 队列失败/.test(t) && pattern.test(t)) &&
+      !toastTexts.some((t) => /已加入 Daemon 队列/.test(t)), toastTexts);
+  };
+  await expectFailure({ status: 500, body: { ok: false, error: 'stub-500' } }, 'HTTP 500：显示错误', /stub-500/);
+  await expectFailure({ raw: '<html>not json</html>', status: 200 }, '200 非法 JSON：显示解析错误', /无法解析/);
+  await expectFailure({ okFalse: true, error: 'stub-ok-false' }, '200 ok:false：显示错误', /stub-ok-false/);
+
+  // 13) 分批：501 条两次请求；top 倒序提交但最终队列顺序与输入一致
+  const batch = Array.from({ length: 501 }, (_, i) => `web/mock/chunk-${i}?level=all`);
+  await stubReset();
+  toastTexts.length = 0;
+  setSetting(addMod, '任务串（留空=当前页）', batch.join('\n'));
+  setSetting(addMod, '说明', '');
+  setSetting(addMod, '置顶', false);
+  await addMod.run(addMod);
+  await sleep(500);
+  last = await stubLast();
+  check('501 条分两批提交（500 + 1）', last.__addAttempts === 2 && last.__addBodies[0].body.tasks.length === 500 && last.__addBodies[1].body.tasks.length === 1,
+    last.__addBodies.map((x) => x.body.tasks.length));
+  check('分批结果计数汇总', toastTexts.some((t) => /新增 501 个/.test(t)) && last.__nativeTasks.length === 501, toastTexts);
+  check('top=false：最终顺序与输入一致', last.__nativeTasks[0] === batch[0] && last.__nativeTasks[500] === batch[500], last.__nativeTasks.slice(0, 2).concat(last.__nativeTasks.slice(-2)));
+
+  await stubReset();
+  toastTexts.length = 0;
+  setSetting(addMod, '置顶', true);
+  await addMod.run(addMod);
+  await sleep(500);
+  last = await stubLast();
+  check('top=true：首批是最后 1 条（倒序分批）', last.__addBodies[0].body.tasks.length === 1 && last.__addBodies[1].body.tasks.length === 500,
+    last.__addBodies.map((x) => x.body.tasks.length));
+  check('top=true：最终队列顺序仍与输入一致', last.__nativeTasks.length === 501 && last.__nativeTasks[0] === batch[0] && last.__nativeTasks[500] === batch[500],
+    last.__nativeTasks.slice(0, 2).concat(last.__nativeTasks.slice(-2)));
+
+  // 14) Daemon 地址容忍尾部斜杠
+  await stubReset();
+  setSetting(daemonMod, 'Daemon 地址', STUB + '/');
+  setSetting(addMod, '任务串（留空=当前页）', 'web/mock/slash?level=all');
+  setSetting(addMod, '置顶', false);
+  await addMod.run(addMod);
+  await sleep(300);
+  check('Daemon 地址尾部斜杠被归一化', (await stubLast()).__lastAdd.result.added === 1, (await stubLast()).__lastAdd);
+
+  // 恢复页面路径 / 地址，离线用例依赖原来的 mock 页
+  history.replaceState({}, '', '/novel/mock-src');
+  setSetting(daemonMod, 'Daemon 地址', STUB);
+  setSetting(addMod, '档位', '常规');
+
+  // 15) 离线：明确提示 daemon 不可达
   await stubReset();
   toastTexts.length = 0;
   setSetting(daemonMod, 'Daemon 地址', 'http://127.0.0.1:7999');
@@ -144,6 +319,7 @@ try {
     if (daemonMod) setSetting(daemonMod, 'Daemon 地址', origAddr);
     if (origGpt === null) localStorage.removeItem('workspace-gpt'); else localStorage.setItem('workspace-gpt', origGpt);
     document.title = origTitle;
+    history.replaceState({}, '', origPath);
     document.querySelectorAll('span.n-text').forEach((el) => {
       if (el.textContent === '总计 10 / 百度 0 / 有道 0 / GPT 0 / Sakura 0') el.remove();
     });

@@ -102,6 +102,88 @@ try {
   $('ws-queue-filter').dispatchEvent(new Event('change'));
   await sleep(600);
 
+  // 2d) 原生表单边界：空提交 / 多竖线 / 重复 / 全部不可执行 / 置顶顺序
+  $('ws-add-tasks').value = '';
+  $('ws-add-submit').click();
+  check('原生表单空提交给出提示', await waitFor(() => $('toast').textContent.includes('填一个任务串'), 1500), $('toast').textContent);
+
+  const NATIVE2 = 'web/mock/gui-native-2?level=all&startIndex=0&endIndex=2';
+  $('ws-add-tasks').value = NATIVE2 + ' | 第一说明 | 尾巴\n' + NATIVE2 + ' | 重复说明\nlocal/x';
+  $('ws-add-desc').value = '通用说明';
+  $('ws-add-top').checked = false;
+  $('ws-add-submit').click();
+  check('原生表单多竖线只拆第一个、批内去重', await waitFor(() => /新增 1 \/ 已存在 0 \/ 跳过 1/.test($('ws-add-info').textContent), 2500), $('ws-add-info').textContent);
+  let native2Row = (await fetch('/workspace').then((r) => r.json())).queue.find((x) => x.task === NATIVE2);
+  check('原生表单说明保留后续竖线内容', !!native2Row && native2Row.description === '第一说明 | 尾巴', native2Row && native2Row.description);
+  check('批内重复只落一行', (await fetch('/workspace').then((r) => r.json())).queue.filter((x) => x.task === NATIVE2).length === 1, null);
+
+  $('ws-add-submit').click();
+  check('重复提交计已存在、不新增', await waitFor(() => /新增 0 \/ 已存在 1 \/ 跳过 1/.test($('ws-add-info').textContent), 2500), $('ws-add-info').textContent);
+
+  const beforeUnsupported = (await fetch('/workspace').then((r) => r.json())).queue.length;
+  $('ws-add-tasks').value = 'local/a\npersonal/b\npersonal2/c';
+  $('ws-add-submit').click();
+  check('全部不可执行时显示错误且队列不变', await waitFor(() => /没有可执行任务/.test($('toast').textContent), 2500)
+    && (await fetch('/workspace').then((r) => r.json())).queue.length === beforeUnsupported, $('toast').textContent);
+
+  const TOP1 = 'web/mock/gui-top-1?level=all&startIndex=0&endIndex=1';
+  const TOP2 = 'web/mock/gui-top-2?level=all&startIndex=0&endIndex=1';
+  $('ws-add-tasks').value = TOP1 + '\n' + TOP2;
+  $('ws-add-desc').value = '';
+  $('ws-add-top').checked = true;
+  $('ws-add-submit').click();
+  check('原生表单置顶后任务出现在队首', await waitFor(async () => {
+    const q = (await fetch('/workspace').then((r) => r.json())).queue.map((x) => x.task);
+    return q[0] === TOP1 && q[1] === TOP2;
+  }, 3000), (await fetch('/workspace').then((r) => r.json())).queue.slice(0, 3).map((x) => x.task));
+  $('ws-add-top').checked = false;
+
+  const siteTagRow = document.querySelector('#ws-queue tr[data-ws-task="' + TASK + '"]');
+  check('站点任务行显示「站点」标签', !!siteTagRow && siteTagRow.textContent.includes('站点') && !siteTagRow.textContent.includes('daemon 原生'),
+    siteTagRow && siteTagRow.textContent.slice(0, 100));
+
+  // 2e) 锁面板填充态（直接调用页面渲染函数，避免依赖真实进程锁）
+  const realRenderState = await fetch('/workspace').then((r) => r.json());
+  renderWsLocks({ locks: [
+    { bookKey: 'web:mock/live-lock', holder: 'daemon:12345:translate:live', pid: 12345, alive: true, ageMs: 61000, stale: false, current: false },
+    { bookKey: 'web:mock/dead-lock', holder: 'daemon:999999:translate:dead', pid: 999999, alive: false, ageMs: 1000, stale: false, current: false },
+    { bookKey: 'web:mock/nopid-lock', holder: 'legacy-holder', pid: 0, alive: null, ageMs: 16 * 60 * 1000, stale: true, current: false },
+    { bookKey: 'web:mock/current-lock', holder: 'daemon:12345:translate:cur', pid: 12345, alive: true, ageMs: 2000, stale: false, current: true },
+  ] });
+  const lockText = $('ws-locks').textContent;
+  check('锁面板渲染存活/已退出/无 PID/TTL/本进程标签', lockText.includes('进程存活') && lockText.includes('进程已退出')
+    && lockText.includes('无 PID') && lockText.includes('超过 TTL') && lockText.includes('本进程运行中'), lockText.slice(0, 220));
+  const forceBtn = document.querySelector('#ws-locks button[data-force="1"]');
+  check('只有存活且非当前任务显示强制清理', !!forceBtn && forceBtn.dataset.task === 'web:mock/live-lock'
+    && document.querySelectorAll('#ws-locks button[data-force="1"]').length === 1, forceBtn && forceBtn.dataset.task);
+  const realConfirm = window.confirm;
+  const realFetch = window.fetch;
+  let asked = 0;
+  let captured = null;
+  try {
+    window.confirm = () => { asked += 1; return false; };
+    if (forceBtn) forceBtn.click();
+    await sleep(200);
+    check('强制清理取消后不发请求', asked === 1 && captured === null, { asked, captured });
+    window.confirm = () => true;
+    window.fetch = (input, init) => {
+      if (String(input).includes('/workspace/control') && init && init.method === 'POST') {
+        captured = JSON.parse(init.body);
+        return Promise.resolve(new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } }));
+      }
+      return realFetch.apply(this, arguments);
+    };
+    const forceBtn2 = document.querySelector('#ws-locks button[data-force="1"]');
+    if (forceBtn2) forceBtn2.click();
+    await sleep(300);
+    check('强制清理确认后带 force=true 提交', !!captured && captured.action === 'clear-lock' && captured.force === true && captured.task === 'web:mock/live-lock', captured);
+  } finally {
+    window.confirm = realConfirm;
+    window.fetch = realFetch;
+  }
+  renderWsLocks(realRenderState);
+  check('锁面板恢复真实空态', $('ws-locks').textContent.includes('没有运行中的书锁') || $('ws-locks').textContent.includes('当前没有书锁') || $('ws-locks-info').textContent.includes('没有书锁'), $('ws-locks').textContent.slice(0, 80));
+
   // 3) 两端点各自启停：队列先留到后面的删除用例，这里只验证按钮契约
   check('两张卡各自有开始/暂停按钮与状态行', !!$('ws-lane-a-state') && !!$('ws-lane-b-state') && !$('ws-start-a').disabled, [$('ws-lane-a-state').textContent, $('ws-lane-b-state').textContent]);
 
@@ -136,16 +218,16 @@ try {
     && !!document.querySelector('#ws-queue button[data-ws-act="logs"]')
     && !!document.querySelector('#ws-queue button[data-ws-act="delete"]'), null);
   check('队列行有拖拽手柄', !!document.querySelector('#ws-queue .ws-drag[data-ws-drag]'), null);
-  const logsBtn = document.querySelector('#ws-queue button[data-ws-act="logs"]');
-  logsBtn.click();
-  check('点「日志」打开任务日志面板', await waitFor(() => $('ws-job-log').textContent.includes(TASK), 1500), $('ws-job-log').textContent.slice(0, 120));
+  const logsBtn = document.querySelector('#ws-queue tr[data-ws-task="' + TASK + '"] button[data-ws-act="logs"]');
+  if (logsBtn) logsBtn.click();
+  check('点「日志」打开任务日志面板', await waitFor(() => $('ws-job-log').textContent.includes(TASK), 1500), $('ws-job-log').textContent.slice(0, 160));
   const closeLog = document.querySelector('#ws-job-log button[data-ws-act="close-log"]');
   check('日志面板有关闭按钮', !!closeLog, null);
   if (closeLog) closeLog.click();
   await sleep(300);
   check('关闭后回到空态提示', $('ws-job-log').textContent.includes('点队列行的「日志」'), $('ws-job-log').textContent.slice(0, 80));
   // 轮询会重绘队列：每次操作前重新取按钮，避免点到已脱离 DOM 的旧节点
-  const freshMove = document.querySelector('#ws-queue button[data-ws-act="move-bottom"]');
+  const freshMove = document.querySelector('#ws-queue tr[data-ws-task="' + TASK + '"] button[data-ws-act="move-bottom"]');
   check('重绘后仍能取到置底按钮', !!freshMove, null);
   if (freshMove) freshMove.click();
   await sleep(800);
@@ -175,7 +257,11 @@ try {
   } else {
     check('拖拽后顺序改变', false, '队列行不足两行');
   }
-  // 6c) 筛选：切到「已完成」看不到 pending 任务
+  // 6c) 筛选：已完成 / 失败 / 全部
+  $('ws-queue-filter').value = 'failed';
+  $('ws-queue-filter').dispatchEvent(new Event('change'));
+  await sleep(600);
+  check('筛选「失败」显示站点记录任务、不显示 pending', $('ws-queue').textContent.includes('GUI 记录') && !$('ws-queue').textContent.includes('GUI 烟测'), $('ws-queue').textContent.slice(0, 120));
   $('ws-queue-filter').value = 'done';
   $('ws-queue-filter').dispatchEvent(new Event('change'));
   await sleep(600);
@@ -184,13 +270,32 @@ try {
   $('ws-queue-filter').value = 'all';
   $('ws-queue-filter').dispatchEvent(new Event('change'));
   await sleep(600);
-  for (let i = 0; i < 6; i += 1) {
+  for (let i = 0; i < 20; i += 1) {
     const delBtn = document.querySelector('#ws-queue button[data-ws-act="delete"]');
     if (!delBtn) break;
     delBtn.click();
-    await sleep(800);
+    await sleep(700);
   }
   check('删除后队列清空', await waitFor(() => $('ws-queue').textContent.includes('队列为空'), 4000), $('ws-queue').textContent.slice(0, 80));
+  // 6d) 墓碑行 → 「忽略」筛选
+  const IGN = 'web/mock/gui-ignored?level=all&startIndex=0&endIndex=1';
+  await postJson('/workspace/snapshot', {
+    readable: true,
+    jobs: [{ task: IGN, description: '墓碑候选', createAt: 1, progress: { finished: 0, total: 1 } }],
+    records: [],
+  });
+  await sleep(700);
+  await postJson('/workspace/snapshot', { readable: true, jobs: [], records: [] });
+  await sleep(700);
+  wsRefresh();
+  await sleep(900);
+  $('ws-queue-filter').value = 'ignored';
+  $('ws-queue-filter').dispatchEvent(new Event('change'));
+  check('筛选「忽略」显示墓碑任务', await waitFor(() => $('ws-queue').textContent.includes('墓碑候选') && $('ws-queue').textContent.includes('ignored'), 3000), $('ws-queue').textContent.slice(0, 120));
+  await postJson('/workspace/control', { action: 'delete', task: IGN });
+  $('ws-queue-filter').value = 'all';
+  $('ws-queue-filter').dispatchEvent(new Event('change'));
+  await sleep(600);
   $('ws-start-a').click();
   check('端点 1 可独立启动（空队列立即回到空闲）', await waitFor(() => $('toast').textContent.includes('端点 1 已开始'), 2000), $('toast').textContent);
 

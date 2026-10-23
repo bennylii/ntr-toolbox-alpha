@@ -228,10 +228,10 @@ SCAN（分块缓存）→ EXTRACT（爬楼式轮次收敛）→ VERIFY（证据�
 |---|---|---|
 | 用户脚本引擎 | `tools/engine-test.mjs` | mock 8788 |
 | 油猴页面流 | `tools/.e2e-*.js`（inject）+ `tools/.run-suite.mjs` | mock 8788/8790 + CDP 车道 |
-| daemon 纯函数 | quality / translate / **protocol** / **pool** / workspace / **crawler** / **auth** / processors / prompt / glossary-io / lg-align / agent / agent-skills `-test.mjs` | 无 |
+| daemon 纯函数 | quality / translate / **protocol** / **pool** / workspace / **locks** / **crawler** / **auth** / processors / prompt / glossary-io / lg-align / agent / agent-skills `-test.mjs` | 无 |
 | daemon 代理 | `daemon/proxy-test.mjs`（本地回环测试代理 + 自签证书 fixture；含 curl 兜底：回落成功 / 开关关闭 / noRetry 不触发 / curl 走代理） | 无 |
-| daemon 冒烟 | `daemon/daemon-test.mjs`（**189 例**：管线/调度/三协议/端点选择与停用/质检/Agent/会话操作/工作区（双 lane/records/ops/↑↓/reorder/clear-queue/clear-records/retry-all top/**原生 add/隔离/locks/单实例锁**）/浏览器爬虫/auth 续期（含 401 刷新重发与 `/auth/config`）/Addon 桥空响应/LG 导入（含站点 mode=jp 自动对齐）/站点请求重试/连接/术语表 400 幂等/401 分类/托盘端口） | mock 8790 |
-| 浏览器 e2e | `.e2e-agent-ui.js`（助手页）、`.e2e-agent-session-ops.js`（会话操作）、`.e2e-lg-gui.js`（导入 GUI：mock 车道一把 51 项；真机分阶段 `__LG_GUI_TEST` + `cdp setfiles` 真实文件）、`.e2e-daemon-sync.js`（连接/自动同步、工作区 records/ops/reorder/clear/Addon 桥，52 项）、`.e2e-daemon-queue-add.js`（新模块/队列目标 Daemon/离线，19 项）、`.e2e-daemon-queue-live.js`（真 daemon 7372 + userjs 直投，8 项）、`.e2e-workspace-gui.js`（GPT 工作区控制台烟测：两张端点卡/各自启停/快照折叠/120 行全量渲染/无分页/签名跳过/链接/↑↓/拖拽/筛选/清空/日志/写回计数/设置页端点统计与测试/账号块/**原生表单/锁面板**，71 项）、`.e2e-pool-gui.js`（设置页端点池：批量添加/profile 联动/默认端点/翻译与 Agent 下拉/保存/掩码）、`.e2e-workspace-backup.js`（工作区备份 + pipeline 双仓/jobOnly）、`.e2e-workspace-migrate.js`（旧仓翻译器迁移） | mock 8790 + stub 7343 + CDP 车道 |
+| daemon 冒烟 | `daemon/daemon-test.mjs`（**192 例**：管线/调度/三协议/端点选择与停用/质检/Agent/会话操作/工作区（双 lane/records/ops/↑↓/reorder/clear-queue/clear-records/retry-all top/**原生 add/top 顺序/隔离/locks 填充态/单实例锁**）/浏览器爬虫/auth 续期（含 401 刷新重发与 `/auth/config`）/Addon 桥空响应/LG 导入（含站点 mode=jp 自动对齐）/站点请求重试/连接/术语表 400 幂等/401 分类/托盘端口） | mock 8790 |
+| 浏览器 e2e | `.e2e-agent-ui.js`（助手页）、`.e2e-agent-session-ops.js`（会话操作）、`.e2e-lg-gui.js`（导入 GUI：mock 车道一把 51 项；真机分阶段 `__LG_GUI_TEST` + `cdp setfiles` 真实文件）、`.e2e-daemon-sync.js`（连接/自动同步、工作区 records/ops/reorder/clear/Addon 桥，52 项）、`.e2e-daemon-queue-add.js`（新模块/队列目标 Daemon/解析边界/错误协议/501 分批与 top/当前页与文库/离线，45 项）、`.e2e-daemon-queue-live.js`（真 daemon 7372 + userjs 直投，12 项）、`.e2e-workspace-gui.js`（GPT 工作区控制台烟测：两张端点卡/各自启停/快照折叠/120 行全量渲染/无分页/签名跳过/链接/↑↓/拖拽/失败·完成·忽略筛选/清空/日志/写回计数/设置页端点统计与测试/账号块/**原生表单边界/锁面板填充态与强制清理**，86 项）、`.e2e-pool-gui.js`（设置页端点池：批量添加/profile 联动/默认端点/翻译与 Agent 下拉/保存/掩码）、`.e2e-workspace-backup.js`（工作区备份 + pipeline 双仓/jobOnly）、`.e2e-workspace-migrate.js`（旧仓翻译器迁移） | mock 8790 + stub 7343 + CDP 车道 |
 | 真机 | TM 重装（sha256 整文件比对）→ 实站全流程 | 测试 profile + LNA 旗标 |
 
 ## 8. 版本与发布

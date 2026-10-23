@@ -18,7 +18,10 @@ let ackCount = 0;
 let ackResults = [];
 let lastAdd = {};                 // 最近一次 /workspace/control action=add 的请求与响应
 let addCount = 0;
-const nativeTasks = new Set();    // action=add 已入队的任务（重复请求计 existing）
+let addAttempts = 0;
+let addBehavior = null;           // 测试注入：{status, body, raw, okFalse, delayMs, onAttempt, once}
+let addBodies = [];
+let nativeTasks = [];             // action=add 已入队的任务（顺序即 daemon 队列；重复请求计 existing）
 let bridgeOnline = false;
 let bridgeVersion = '';
 let bridgeQueue = [];
@@ -85,10 +88,33 @@ http.createServer(async (req, res) => {
     const body = await readJson(req);
     const action = String(body.action || '');
     if (action === 'add') {
+      addAttempts += 1;
+      addBodies.push({ at: Date.now(), body });
+      const behavior = addBehavior && (!addBehavior.onAttempt || addBehavior.onAttempt === addAttempts)
+        ? addBehavior
+        : null;
+      if (behavior) {
+        if (behavior.delayMs) await new Promise((r) => setTimeout(r, Math.max(0, Number(behavior.delayMs) || 0)));
+        if (behavior.once !== false) addBehavior = null;
+        if (behavior.raw !== undefined) {
+          res.writeHead(Number(behavior.status) || 200, { ...headers, 'content-type': 'application/json' });
+          res.end(String(behavior.raw));
+          return;
+        }
+        if (behavior.okFalse) {
+          json(res, Number(behavior.status) || 200, { ok: false, error: String(behavior.error || 'stub 失败') }, headers);
+          return;
+        }
+        if (behavior.status) {
+          json(res, Number(behavior.status), behavior.body || { ok: false, error: `stub HTTP ${behavior.status}` }, headers);
+          return;
+        }
+      }
       const raw = body.tasks !== undefined ? body.tasks : body.task;
       const list = Array.isArray(raw) ? raw : (raw == null ? [] : [raw]);
       const seen = new Set();
       const unsupported = [];
+      const accepted = [];
       let added = 0;
       let existing = 0;
       for (const item of list) {
@@ -96,16 +122,25 @@ http.createServer(async (req, res) => {
         if (!task || seen.has(task)) continue;
         seen.add(task);
         if (/^(local|personal2?)\//.test(task)) {
-          unsupported.push({ task, reason: '本地/私人任务不可执行' });
-        } else if (nativeTasks.has(task)) {
+          unsupported.push({ task, reason: '浏览器本地小说（IndexedDB），daemon 不可执行' });
+        } else if (nativeTasks.includes(task)) {
           existing += 1;
         } else {
-          nativeTasks.add(task);
+          accepted.push(task);
           added += 1;
         }
       }
+      if (body.top === true) nativeTasks = accepted.concat(nativeTasks);
+      else nativeTasks = nativeTasks.concat(accepted);
       lastAdd = { at: Date.now(), body, result: { added, existing, unsupported } };
       addCount += 1;
+      if (added === 0 && existing === 0) {
+        const reason = unsupported.length > 0
+          ? `没有可执行任务：${unsupported.slice(0, 3).map((x) => `${x.task}（${x.reason}）`).join('；')}`
+          : '没有任务（tasks 为空）';
+        json(res, 400, { ok: false, error: reason, result: lastAdd.result }, headers);
+        return;
+      }
       json(res, 200, { ok: true, result: lastAdd.result }, headers);
       return;
     }
@@ -211,14 +246,19 @@ http.createServer(async (req, res) => {
       __bridgeResults: bridgeResults,
       __lastAdd: lastAdd,
       __addCount: addCount,
+      __addAttempts: addAttempts,
+      __addBodies: addBodies,
+      __nativeTasks: nativeTasks,
     }, headers);
     return;
   }
   if (req.method === 'POST' && url.pathname === '/reset') {
+    const body = await readJson(req);
     last = {}; authCount = 0; pendingAuth = false;
     lastWorkspace = {}; workspaceCount = 0; pendingWorkspace = false;
     ops = []; nextOpId = 1; ackCount = 0; ackResults = [];
-    lastAdd = {}; addCount = 0; nativeTasks.clear();
+    lastAdd = {}; addCount = 0; addAttempts = 0; addBodies = []; nativeTasks = [];
+    addBehavior = body.addBehavior || null;
     bridgeOnline = false; bridgeVersion = ''; bridgeQueue = []; bridgeResults = [];
     res.writeHead(200, { ...headers, 'content-type': 'application/json' });
     res.end('{"ok":true}');

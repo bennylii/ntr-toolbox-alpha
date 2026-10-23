@@ -2,6 +2,26 @@
 
 All notable changes 按版本记录；版本号跟随油猴脚本 `@version`。
 
+## 未发布（daemon + user.js v0.8.0-alpha.8）
+
+本轮只做测试补强与测试驱动的三处小修复，不改变队列/锁的接口与数据模型。
+
+### 新增/扩充测试
+
+- 新增 `daemon/locks-test.mjs` **18/0**：holder/PID/冲突文案、心跳丢失与异常、Store 锁 TTL/清理/错 holder、单实例锁（畸形文件/死 PID/真实子进程竞争）、旧库 `origin` 迁移幂等。
+- `daemon/workspace-test.mjs` 40→**52/0**：addTasks 500 上限/截断/来源日志/重复添加、截断快照不重排不墓碑、native 槽位精确保留、记录状态机与复活规则、混合 origin 的 retry-all/clear-*/reorder/complete 写回过滤、外部书锁 waitingLock 唤醒、多连接原子领取。
+- `daemon/daemon-test.mjs` 189→**192/0**：HTTP add 的 top 顺序/单数 task/空任务 400、clear-done、locks 填充态（alive/dead/无 PID/过期/current）与 clear-lock 边界、UI 强制清理/来源标签断言。
+- `tools/.e2e-daemon-queue-add.js` 19→**45/45**：CRLF/空行/多竖线/无空格竖线、纯空白按当前页、真实 `/novel/{provider}/{id}`、文库详情/列表卷任务、无统计整本、部分/全部不可执行、500/非法 JSON/ok:false、501 条分批与 top 倒序提交、地址尾斜杠。
+- `tools/.e2e-daemon-queue-live.js` 8→**12/12**：真实 daemon 当前页/文库解析、重复添加、多任务置顶顺序、finally 清理。
+- `tools/.e2e-workspace-gui.js` 71→**86/86**：原生表单空提交/多竖线/重复/全部不可执行/置顶、站点标签、失败/已完成/忽略筛选、锁面板填充态与强制清理确认/取消。
+- stub 增加可注入的 500/非法 JSON/ok:false/延迟行为、真实 400 语义、native 顺序模型与请求记录；`daemon/translate-test.mjs` 43/0 不变。
+
+### 测试驱动的修复
+
+- `daemonAddTasks`：HTTP 200 但响应不是合法 JSON、缺 `ok:true` 或结果缺失时不再当成功（此前会提示“新增 0”）。
+- `daemonAddTasks`：`top:true` 且超过 500 条时倒序提交各批，避免后一批被 daemon 置顶到前一批之前；最终队列顺序与输入一致。
+- 快照导入：`ignored` 行只在站点 `createAt` **变新**时复活；更旧的 createAt 不再复活墓碑。
+
 ## 未发布（daemon + user.js v0.8.0-alpha.7）
 
 用户确认「GPT 工作区放进 daemon」并补充：**daemon 原生导入入口也要能从 n.novelia.cc 的 NTR ToolBox 直接添加**。本版把书锁做可靠、把原生任务做成与站点快照完全隔离的一等队列，并接上控制台/浏览器两个入口。

@@ -149,8 +149,9 @@ appliedAt INTEGER DEFAULT 0
 
 ## 8. 测试
 
-- `daemon/workspace-test.mjs`（40/0）：records 归一化/导入、job 优先、站点重新入队、排序、墓碑保护、写回 claim/ack/失败重试、reorder/clearQueue/clearRecords/retryAll，**+ 原生 add/origin、快照不覆盖/不墓碑/排序保位、原生任务不产生 ops、书锁**。
-- `daemon/daemon-test.mjs`（189/0）：快照 records、`/workspace/ops/*`、`/ping.pendingWorkspaceOps`、控制面、records 镜像，**+ `add`、原生隔离、`locks[]`/`clear-lock`/`clear-dead-locks`、单实例锁**。
+- `daemon/workspace-test.mjs`（52/0）：records 归一化/导入、job 优先、站点重新入队、排序、墓碑保护、写回 claim/ack/失败重试、reorder/clearQueue/clearRecords/retryAll，**+ 原生 add/origin、截断快照/交错槽位、记录状态机与复活、混合 origin 写回过滤、外部书锁唤醒、多连接原子领取、书锁**。
+- `daemon/locks-test.mjs`（18/0）：锁 holder/PID/冲突文案、心跳异常、Store TTL/清理、单实例锁与真实子进程竞争、旧库 `origin` 迁移。
+- `daemon/daemon-test.mjs`（192/0）：快照 records、`/workspace/ops/*`、`/ping.pendingWorkspaceOps`、控制面、records 镜像，**+ `add`（top 顺序/单数/400）、原生隔离、`locks[]` 填充态/`clear-lock`（force）/`clear-dead-locks`、单实例锁**。
 - `tools/.e2e-daemon-sync.js`（52/52）：records 快照、5 类 op 在真实 `workspace-gpt` 上的应用、ack、应用后强推，**+ reorder/clear-queue/clear-records/retry-all(top)**；Addon 桥同套件覆盖。
-- `tools/.e2e-daemon-queue-add.js`（19/19）：`排队GPT v2` 目标 Daemon 不写站点、站点目标旧行为不变、新模块手动/当前页/离线；`tools/.e2e-daemon-queue-live.js`（8/8）：真 daemon + userjs 直投。
-- `tools/.e2e-workspace-gui.js`（71/71）：写回计数、↑↓、日志面板、记录表、分页/筛选/拖拽/清空，**+ 原生表单/origin 标签/仅 Daemon 筛选/锁面板**。
+- `tools/.e2e-daemon-queue-add.js`（45/45）：`排队GPT v2` 目标 Daemon 不写站点、站点目标旧行为不变、新模块手动/当前页/文库/错误协议/501 分批置顶/离线；`tools/.e2e-daemon-queue-live.js`（12/12）：真 daemon + userjs 直投 + `finally` 清理。
+- `tools/.e2e-workspace-gui.js`（86/86）：写回计数、↑↓、日志面板、记录表、分页/筛选/拖拽/清空，**+ 原生表单边界/来源标签/锁面板填充态与强制清理**。

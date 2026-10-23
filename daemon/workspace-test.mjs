@@ -860,6 +860,310 @@ await t('书锁：唯一 holder/原子冲突/死 PID 接管/心跳/清理', asyn
   store.db.exec('DELETE FROM locks');
 });
 
+console.log('== daemon 原生任务：输入边界 / 来源 / 重复添加 ==');
+const clearWs = () => store.db.exec('DELETE FROM workspace_jobs; DELETE FROM workspace_ops; DELETE FROM locks;');
+const rawOps = () => store.db.prepare('SELECT kind, task, payloadJson, state FROM workspace_ops ORDER BY id').all()
+  .map((r) => ({ ...r, payload: r.payloadJson ? JSON.parse(r.payloadJson) : null }));
+const makeTask = (task, extra = {}) => store.addWorkspaceJob({
+  task, bookKey: task.startsWith('web/') ? 'web:' + task.split('?')[0].split('/').slice(1, 3).join('/') : '',
+  kind: task.startsWith('web/') ? 'web' : 'wenku', state: 'pending', sortOrder: 1, ...extra,
+});
+
+await t('normalizeAddInput：500 上限 / 非法条目 / 批内去重 / 长度截断', () => {
+  const many = runner.normalizeAddInput(Array.from({ length: 501 }, (_, i) => `web/p/${i}`));
+  assert.equal(many.length, 500);
+  assert.equal(many[0].task, 'web/p/0');
+  assert.equal(many[499].task, 'web/p/499');
+
+  const mixed = runner.normalizeAddInput([
+    null, 42, { description: '没有 task' }, '   ',
+    { task: '  web/p/ok  ', description: '  说明  ' },
+  ]);
+  assert.deepEqual(mixed, [{ task: 'web/p/ok', description: '说明' }]);
+
+  const dup = runner.normalizeAddInput(['web/p/dup', ' web/p/dup ', 'WEB/P/DUP']);
+  assert.deepEqual(dup.map((x) => x.task), ['web/p/dup', 'WEB/P/DUP'], '大小写不同不算重复');
+
+  const long = runner.normalizeAddInput([{ task: 'web/p/' + 'a'.repeat(3000), description: 'd'.repeat(400) }]);
+  assert.equal(long[0].task.length, 2000);
+  assert.equal(long[0].description.length, 300);
+});
+
+await t('addTasks：多任务置顶精确顺序 / 已有 site 行返回 existing / source 日志', () => {
+  clearWs();
+  store.addWorkspaceJob({ task: 'web/site/seed?level=all', bookKey: 'web:site/seed', kind: 'web', state: 'pending', origin: 'site', sortOrder: 10 });
+  const r = runner.addTasks([
+    'web/native/t1?level=all',
+    'web/native/t2?level=all',
+    'web/native/t3?level=all',
+  ], { top: true, source: 'console' });
+  assert.equal(r.added, 3, JSON.stringify(r));
+  const first = runner.state().queue.slice(0, 3).map((x) => x.task);
+  assert.deepEqual(first, ['web/native/t1?level=all', 'web/native/t2?level=all', 'web/native/t3?level=all']);
+  assert.equal(store.getWorkspaceJob('web/native/t1?level=all').logs[0].msg.includes('控制台'), true);
+
+  const existingSite = runner.addTasks(['web/site/seed?level=all'], { source: 'api' });
+  assert.equal(existingSite.added, 0);
+  assert.equal(existingSite.existing, 1);
+  assert.equal(existingSite.tasks[0].origin, 'site');
+  assert.equal(store.getWorkspaceJob('web/site/seed?level=all').origin, 'site');
+
+  runner.addTasks(['web/native/src-user?level=all'], { source: 'userscript' });
+  runner.addTasks(['web/native/src-browser?level=all'], { source: 'browser' });
+  runner.addTasks(['web/native/src-api?level=all'], { source: 'api' });
+  assert.match(store.getWorkspaceJob('web/native/src-user?level=all').logs[0].msg, /n\.novelia\.cc/);
+  assert.match(store.getWorkspaceJob('web/native/src-browser?level=all').logs[0].msg, /n\.novelia\.cc/);
+  assert.match(store.getWorkspaceJob('web/native/src-api?level=all').logs[0].msg, /API/);
+});
+
+await t('addTasks：删除后可重加；ignored 仍计 existing 且不自动复活', () => {
+  clearWs();
+  runner.addTasks(['web/native/readd?level=all']);
+  runner.delete('web/native/readd?level=all');
+  assert.equal(store.getWorkspaceJob('web/native/readd?level=all'), null);
+  const again = runner.addTasks(['web/native/readd?level=all']);
+  assert.equal(again.added, 1);
+
+  store.updateWorkspaceJob('web/native/readd?level=all', { state: 'ignored', error: '墓碑' });
+  const ignored = runner.addTasks(['web/native/readd?level=all']);
+  assert.equal(ignored.added, 0);
+  assert.equal(ignored.existing, 1);
+  assert.equal(store.getWorkspaceJob('web/native/readd?level=all').state, 'ignored');
+});
+
+console.log('== 快照隔离：截断 / 槽位 / 记录状态机 ==');
+await t('truncated=true：不重排、不墓碑，site/native 都保持原样', () => {
+  clearWs();
+  makeTask('web/site/a?level=all', { origin: 'site', bookKey: 'web:site/a', sortOrder: 1 });
+  makeTask('web/native/n?level=all', { origin: 'daemon', bookKey: 'web:native/n', sortOrder: 2 });
+  makeTask('web/site/b?level=all', { origin: 'site', bookKey: 'web:site/b', sortOrder: 3 });
+  const before = store.listWorkspaceJobs().map((r) => `${r.task}@${r.sortOrder}:${r.state}`);
+  const r = runner.importSnapshot({
+    readable: true, truncated: true,
+    jobs: [{ task: 'web/site/b?level=all', description: 'B', createAt: 9, progress: { finished: 0, total: 1 } }],
+    records: [],
+  });
+  const after = store.listWorkspaceJobs().map((r2) => `${r2.task}@${r2.sortOrder}:${r2.state}`);
+  assert.deepEqual(after, before);
+  assert.equal(r.tombstoned, 0);
+});
+
+await t('交错队列：只重排 site 行，native 精确保留槽位', () => {
+  clearWs();
+  makeTask('web/site/a?level=all', { origin: 'site', bookKey: 'web:site/a', sortOrder: 1 });
+  makeTask('web/native/n?level=all', { origin: 'daemon', bookKey: 'web:native/n', sortOrder: 2 });
+  makeTask('web/site/b?level=all', { origin: 'site', bookKey: 'web:site/b', sortOrder: 3 });
+  runner.importSnapshot({
+    readable: true,
+    jobs: [
+      { task: 'web/site/b?level=all', description: 'B', createAt: 9, progress: { finished: 0, total: 1 } },
+      { task: 'web/site/a?level=all', description: 'A', createAt: 9, progress: { finished: 0, total: 1 } },
+    ],
+    records: [],
+  });
+  assert.deepEqual(store.listWorkspaceJobs().map((r) => [r.task, r.sortOrder]), [
+    ['web/site/b?level=all', 1],
+    ['web/native/n?level=all', 2],
+    ['web/site/a?level=all', 3],
+  ]);
+});
+
+await t('记录状态机：不降级 daemon 完成、不碰 running、pending 只更新 siteProgress', () => {
+  clearWs();
+  const doneTask = 'web/site/done?level=all';
+  const runningTask = 'web/site/running?level=all';
+  const pendingTask = 'web/site/pending?level=all';
+  makeTask(doneTask, { origin: 'site', bookKey: 'web:site/done', state: 'done', progress: { finished: 2, total: 2, phase: 'done' } });
+  makeTask(runningTask, { origin: 'site', bookKey: 'web:site/running', state: 'running', progress: { finished: 0, total: 2 } });
+  makeTask(pendingTask, { origin: 'site', bookKey: 'web:site/pending', state: 'pending', progress: { finished: 0, total: 2 } });
+
+  runner.importSnapshot({
+    readable: true, jobs: [],
+    records: [
+      { task: doneTask, description: 'done', createAt: 1, progress: { finished: 1, total: 2 } },
+      { task: runningTask, description: 'running', createAt: 2, progress: { finished: 1, total: 2 } },
+      { task: pendingTask, description: 'pending', createAt: 3, progress: { finished: 1, total: 2 } },
+    ],
+  });
+  assert.equal(store.getWorkspaceJob(doneTask).state, 'done', '未完成 record 不能降级 daemon 自己的完成');
+  assert.equal(store.getWorkspaceJob(doneTask).progress.fromRecord, undefined);
+  assert.equal(store.getWorkspaceJob(runningTask).state, 'running');
+  assert.equal(store.getWorkspaceJob(runningTask).siteProgress.finished, 1);
+  assert.equal(store.getWorkspaceJob(pendingTask).state, 'pending');
+  assert.equal(store.getWorkspaceJob(pendingTask).progress.finished, 0, 'pending 的本地进度不被记录覆盖');
+  assert.equal(store.getWorkspaceJob(pendingTask).siteProgress.finished, 1);
+});
+
+await t('记录复活：shadowedByRecord / createAt 变化；更旧 createAt 不复活', () => {
+  clearWs();
+  const shadow = 'web/site/shadow?level=all';
+  const ignored = 'web/site/ignored?level=all';
+  makeTask(shadow, {
+    origin: 'site', bookKey: 'web:site/shadow', state: 'failed',
+    progress: { finished: 0, total: 2, fromRecord: true }, siteCreateAt: 5,
+  });
+  makeTask(ignored, { origin: 'site', bookKey: 'web:site/ignored', state: 'ignored', siteCreateAt: 5 });
+
+  let r = runner.importSnapshot({ readable: true, jobs: [{ task: shadow, description: 's', createAt: 5, progress: { finished: 0, total: 2 } }], records: [] });
+  assert.equal(store.getWorkspaceJob(shadow).state, 'pending');
+  assert.equal(r.revived >= 1, true, JSON.stringify(r));
+
+  r = runner.importSnapshot({ readable: true, jobs: [{ task: ignored, description: 'i', createAt: 4, progress: { finished: 0, total: 2 } }], records: [] });
+  assert.equal(store.getWorkspaceJob(ignored).state, 'ignored', '更旧 createAt 不复活');
+  r = runner.importSnapshot({ readable: true, jobs: [{ task: ignored, description: 'i', createAt: 6, progress: { finished: 0, total: 2 } }], records: [] });
+  assert.equal(store.getWorkspaceJob(ignored).state, 'pending', 'createAt 变化复活');
+  assert.equal(r.revived >= 1, true, JSON.stringify(r));
+});
+
+console.log('== 混合 origin：写回 payload 只含站点任务 ==');
+await t('retry-all / clear-queue / clear-records / clear-done：本地全处理、op 只带 site', () => {
+  clearWs();
+  const add = (task, origin, state, order) => store.addWorkspaceJob({
+    task, bookKey: 'web:' + task.split('?')[0].split('/').slice(1, 3).join('/'),
+    kind: 'web', origin, state, sortOrder: order,
+  });
+  add('web/site/fail?level=all', 'site', 'failed', 1);
+  add('web/native/fail?level=all', 'daemon', 'failed', 2);
+  add('web/site/done?level=all', 'site', 'done', 3);
+  add('web/native/done?level=all', 'daemon', 'done', 4);
+  add('web/site/ign?level=all', 'site', 'ignored', 5);
+  add('web/native/ign?level=all', 'daemon', 'ignored', 6);
+
+  assert.equal(runner.retryAll({ top: true }), 4);
+  let ops = rawOps();
+  assert.equal(ops.length, 1);
+  assert.equal(ops[0].kind, 'retry-all');
+  assert.deepEqual(ops[0].payload.tasks, ['web/site/fail?level=all', 'web/site/ign?level=all']);
+  assert.deepEqual(store.listWorkspaceJobs().slice(0, 4).map((r) => r.task), [
+    'web/site/fail?level=all', 'web/native/fail?level=all', 'web/site/ign?level=all', 'web/native/ign?level=all',
+  ]);
+
+  store.db.exec('DELETE FROM workspace_ops');
+  assert.equal(runner.clearQueue(), 4);
+  ops = rawOps();
+  assert.equal(ops.length, 1);
+  assert.equal(ops[0].kind, 'clear-queue');
+  assert.deepEqual(ops[0].payload.tasks, [
+    'web/site/fail?level=all', 'web/site/ign?level=all',
+  ]);
+
+  clearWs();
+  add('web/site/done?level=all', 'site', 'done', 1);
+  add('web/native/done?level=all', 'daemon', 'done', 2);
+  assert.equal(runner.clearDone(), 2);
+  ops = rawOps();
+  assert.equal(ops.length, 1);
+  assert.equal(ops[0].kind, 'clear-done');
+
+  clearWs();
+  add('web/site/done?level=all', 'site', 'done', 1);
+  add('web/native/done?level=all', 'daemon', 'done', 2);
+  assert.equal(runner.clearRecords(), 2);
+  ops = rawOps();
+  assert.equal(ops.length, 1);
+  assert.equal(ops[0].kind, 'clear-records');
+  assert.deepEqual(ops[0].payload.tasks, ['web/site/done?level=all']);
+});
+
+await t('混合 reorder：native 本地重排、op 只提交 site 顺序', () => {
+  clearWs();
+  const add = (task, origin, state, order) => store.addWorkspaceJob({
+    task, bookKey: 'web:' + task.split('?')[0].split('/').slice(1, 3).join('/'),
+    kind: 'web', origin, state, sortOrder: order,
+  });
+  add('web/site/a?level=all', 'site', 'pending', 1);
+  add('web/native/n1?level=all', 'daemon', 'pending', 2);
+  add('web/site/b?level=all', 'site', 'pending', 3);
+  add('web/native/n2?level=all', 'daemon', 'pending', 4);
+  runner.reorder([
+    'web/native/n2?level=all', 'web/site/b?level=all', 'web/native/n1?level=all', 'web/site/a?level=all',
+  ]);
+  assert.deepEqual(store.listWorkspaceJobs().map((r) => r.task), [
+    'web/native/n2?level=all', 'web/site/b?level=all', 'web/native/n1?level=all', 'web/site/a?level=all',
+  ]);
+  const ops = rawOps();
+  assert.equal(ops.length, 1);
+  assert.equal(ops[0].kind, 'reorder');
+  assert.deepEqual(ops[0].payload.tasks, ['web/site/b?level=all', 'web/site/a?level=all']);
+});
+
+await t('完成/失败：site 产生 complete op，native 零 op', async () => {
+  clearWs();
+  const pipeline = {
+    async runBook(bookKey) {
+      if (/fail/.test(bookKey)) throw new Error('boom');
+      return { stats: { uploaded: 1, skipped: 0, failed: 0, targets: 1 } };
+    },
+  };
+  const r = makeRunner(pipeline);
+  r.setConfig({ autoImport: true, secondaryWorkerId: '' });
+  store.addWorkspaceJob({ task: 'web/site/ok?level=all', bookKey: 'web:site/ok', kind: 'web', state: 'pending', origin: 'site', sortOrder: 1 });
+  runner.addTasks(['web/native/ok?level=all'], {});
+  await r.start(0);
+  await waitUntil(() => !r.running, 3000);
+  assert.equal(store.getWorkspaceJob('web/site/ok?level=all').state, 'done');
+  assert.equal(store.getWorkspaceJob('web/native/ok?level=all').state, 'done');
+  let ops = rawOps().filter((x) => x.kind === 'complete');
+  assert.deepEqual(ops.map((x) => x.task), ['web/site/ok?level=all']);
+  assert.equal(ops[0].payload.state, 'done');
+  assert.equal(ops[0].payload.progress.finished, 1);
+  assert.ok(ops[0].payload.finishAt > 0);
+
+  store.db.exec('DELETE FROM workspace_ops; DELETE FROM workspace_jobs');
+  store.addWorkspaceJob({ task: 'web/site/fail?level=all', bookKey: 'web:site/fail', kind: 'web', state: 'pending', origin: 'site', sortOrder: 1 });
+  store.addWorkspaceJob({ task: 'web/native/fail?level=all', bookKey: 'web:native/fail', kind: 'web', state: 'pending', origin: 'daemon', sortOrder: 2 });
+  await r.start(0);
+  await waitUntil(() => !r.running, 3000);
+  ops = rawOps().filter((x) => x.kind === 'complete');
+  assert.deepEqual(ops.map((x) => x.task), ['web/site/fail?level=all']);
+  assert.equal(ops[0].payload.state, 'failed');
+  assert.equal(ops[0].payload.finishAt, 0);
+});
+
+console.log('== 领取：外部书锁等待 / 多连接原子领取 ==');
+await t('外部活锁：不领取并 waitingLock；释放后 addTasks 立即唤醒执行', async () => {
+  clearWs();
+  const holder = `daemon:${process.pid}:translate:external`;
+  assert.equal(store.acquireLock('web:lock/book', holder), true);
+  let started = 0;
+  let releaseHold;
+  const hold = new Promise((resolve) => { releaseHold = resolve; });
+  const r = makeRunner({
+    async runBook() {
+      started += 1;
+      await hold;
+      return { stats: { uploaded: 1, skipped: 0, failed: 0, targets: 1 } };
+    },
+  });
+  r.setConfig({ autoImport: true, secondaryWorkerId: '' });
+  store.addWorkspaceJob({ task: 'web/lock/book?level=all', bookKey: 'web:lock/book', kind: 'web', state: 'pending', origin: 'daemon', sortOrder: 1 });
+  await r.start(0);
+  assert.equal(await waitUntil(() => r.state().lanes[0].waitingLock === true, 1000), true, '应进入 waitingLock');
+  assert.equal(started, 0);
+  assert.equal(store.getWorkspaceJob('web/lock/book?level=all').state, 'pending');
+
+  store.releaseLock('web:lock/book', holder);
+  r.addTasks(['web/lock/wake?level=all']);
+  assert.equal(await waitUntil(() => started > 0, 2000), true, '释放锁后应被唤醒');
+  assert.equal(r.state().lanes[0].waitingLock, false);
+  releaseHold();
+  await waitUntil(() => !r.running, 3000);
+  assert.equal(store.getWorkspaceJob('web/lock/book?level=all').state, 'done');
+});
+
+await t('两个 Store 连接：同一行只有第一个 claim 成功', () => {
+  clearWs();
+  store.addWorkspaceJob({ task: 'web/claim/one?level=all', bookKey: 'web:claim/one', kind: 'web', state: 'pending', origin: 'daemon', sortOrder: 1 });
+  const other = new Store(path.join(dir, 'locks.db'));
+  try {
+    assert.equal(store.claimWorkspaceJob('web/claim/one?level=all'), true);
+    assert.equal(other.claimWorkspaceJob('web/claim/one?level=all'), false);
+    assert.equal(store.getWorkspaceJob('web/claim/one?level=all').state, 'running');
+  } finally {
+    other.close();
+  }
+});
+
 store.close();
 fs.rmSync(dir, { recursive: true, force: true });
 

@@ -297,7 +297,7 @@ export class WorkspaceRunner {
         patch.progress = { finished: 0, total: job.progress.total, error: 0, fromSite: true, at: Date.now() };
         result.requeued += 1;
         result.revived += 1;
-      } else if (row.state === 'ignored' && Number(job.createAt) !== Number(row.siteCreateAt)) {
+      } else if (row.state === 'ignored' && Number(job.createAt) > Number(row.siteCreateAt || 0)) {
         patch.state = 'pending';
         patch.error = '';
         patch.finishedAt = 0;
