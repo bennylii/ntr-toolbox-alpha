@@ -34,6 +34,15 @@ const safeParse = (task) => {
   }
 };
 
+// 快照 origin 只做日志/守卫展示：取主机名，非法标 invalid，空标 -
+const snapshotOriginLabel = (raw) => {
+  const text = String(raw == null ? '' : raw).trim();
+  if (!text) return '';
+  try { const u = new URL(text); return u.hostname || 'invalid'; } catch { return 'invalid'; }
+};
+
+export const TOMBSTONE_MARKER = '站点任务已删除（同步墓碑）';
+
 export const SITE_ORIGIN_FALLBACK = 'https://n.novelia.cc';
 // 用户可见链接绝不指向本机/内网/mock：快照 origin 可能来自测试车道（127.0.0.1:8790）
 export function isLocalOrPrivateHost(hostname) {
@@ -139,6 +148,59 @@ export class WorkspaceRunner {
     return at > 0 && Date.now() - at < SYNC_TTL_MS ? at : 0;
   }
   clearSyncRequest() { this.store.setConfig('workspaceRequest', null); }
+
+  // ---- 墓碑 origin 守卫 ----
+  // 可信站点 = 控制台保存的 origin（config.origin），未配置时用默认站点。
+  // 带 origin 的快照按主机名比对（忽略协议差异）；回环/私网/mock 一律不可信。
+  // 空 origin = 库调用/旧测试路径，保持旧行为（浏览器推送总带 origin）。
+  #tombstoneOriginTrusted(raw) {
+    const text = String(raw == null ? '' : raw).trim();
+    if (!text) return true;
+    let host = '';
+    try {
+      const u = new URL(text);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+      host = u.hostname.toLowerCase().replace(/^\[/, '').replace(/\]$/, '');
+    } catch { return false; }
+    if (!host || isLocalOrPrivateHost(host)) return false;
+    let trustedHost = '';
+    try {
+      trustedHost = new URL(String(this.store.getConfig('origin') || '').trim() || SITE_ORIGIN_FALLBACK).hostname.toLowerCase();
+    } catch { return false; }
+    return host === trustedHost;
+  }
+
+  // ---- 手动清理同步墓碑（revive）：恢复被误标 ignored 的 site 行 ----
+  // 只恢复 error 带 TOMBSTONE 标记的行；有 pending/inflight 写回 op 的行保留（避免与写回打架）。
+  reviveTombstones() {
+    const blocked = new Set(this.store.workspaceOpTasks());
+    let revived = 0;
+    let kept = 0;
+    for (const row of this.store.listWorkspaceJobs()) {
+      if (row.origin === 'daemon') continue;
+      if (row.state !== 'ignored') continue;
+      if (!String(row.error || '').includes(TOMBSTONE_MARKER)) { kept += 1; continue; }
+      if (blocked.has(row.task)) { kept += 1; continue; }
+      this.store.updateWorkspaceJob(row.task, {
+        state: 'pending',
+        error: '',
+        finishedAt: 0,
+        startedAt: 0,
+        logs: [nowLog('sync', '清除同步墓碑：恢复待处理（保留章节进度，不自动开跑）')],
+      });
+      revived += 1;
+    }
+    this.log.log(`[workspace] 墓碑清理：恢复 ${revived} / 保留 ${kept}`);
+    return { revived, kept };
+  }
+
+  // 计数：当前带墓碑标记的 site 行（控制台徽标用；不含 daemon 原生行与其它 ignored 原因）
+  tombstoneCount() {
+    return this.store.listWorkspaceJobs().filter((row) => row.origin !== 'daemon'
+      && row.state === 'ignored'
+      && String(row.error || '').includes(TOMBSTONE_MARKER)).length;
+  }
+
 
   // ---- 快照导入（幂等；不自动开跑）----
   importSnapshot(body, meta = {}) {
@@ -337,19 +399,25 @@ export class WorkspaceRunner {
     }
 
     // 4) 站点已删除的任务 → 墓碑；记录/待写回/daemon 原生任务不墓碑
-    if (!snapshot.truncated) {
+    // 墓碑 origin 守卫（2026-10-23 修复：e2e/测试页面推来的可读快照曾把 500+ site 任务打成 ignored）：
+    // 带着与可信站点不匹配的 origin（mock/回环/私网/任意他站）的快照只镜像、绝不墓碑；
+    // 空 origin 走旧行为（浏览器推送总带 origin；空 origin 只出现在库调用/旧测试）。
+    const tombstoneAllowed = !snapshot.truncated && this.#tombstoneOriginTrusted(snapshot.origin);
+    if (tombstoneAllowed) {
       const protectedTasks = new Set([...seenJobs, ...seenRecords, ...nativeTasks, ...this.store.workspaceOpTasks()]);
       for (const row of this.store.listWorkspaceJobs()) {
         if (row.origin === 'daemon') continue;
         if (protectedTasks.has(row.task)) continue;
         if (row.state === 'running' || TERMINAL.has(row.state)) continue;
-        this.store.updateWorkspaceJob(row.task, { state: 'ignored', error: '站点任务已删除（同步墓碑）' });
+        this.store.updateWorkspaceJob(row.task, { state: 'ignored', error: TOMBSTONE_MARKER });
         result.tombstoned += 1;
       }
+    } else {
+      result.tombstoneSkipped = true;
     }
 
     this.store.setConfig('workspaceLastImport', { at: Date.now(), origin: snapshot.origin, ...result });
-    this.log.log(`[workspace] 快照导入：新增 ${result.imported} / 记录 ${result.records} / 更新 ${result.updated} / 重新入队 ${result.requeued} / 站点已完成 ${result.finished} / 墓碑 ${result.tombstoned} / 不可执行 ${result.unsupported} / 原生保留 ${result.nativeSkipped}`);
+    this.log.log(`[workspace] 快照导入：新增 ${result.imported} / 记录 ${result.records} / 更新 ${result.updated} / 重新入队 ${result.requeued} / 站点已完成 ${result.finished} / 墓碑 ${result.tombstoneSkipped ? `${result.tombstoned}（origin 跳过）` : result.tombstoned} / 不可执行 ${result.unsupported} / 原生保留 ${result.nativeSkipped} / origin ${snapshotOriginLabel(snapshot.origin)}`);
     return result;
   }
 
@@ -1136,6 +1204,7 @@ export class WorkspaceRunner {
         bookKey: safeParse(row.task).bookKey || row.bookKey,
       })),
       stats: this.store.workspaceJobStats(),
+      tombstones: this.tombstoneCount(),
       lastImport: this.store.getConfig('workspaceLastImport') || null,
     };
   }

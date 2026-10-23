@@ -837,6 +837,7 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
           else if (action === 'add') result = workspaceRunner.addTasks(body.tasks !== undefined ? body.tasks : body.task, { top: body.top === true, source: String(body.source || 'api') });
           else if (action === 'clear-lock') result = workspaceRunner.clearLock(task, { force: body.force === true });
           else if (action === 'clear-dead-locks') result = workspaceRunner.clearDeadLocks();
+          else if (action === 'revive-tombstones') result = { ...workspaceRunner.reviveTombstones(), tombstones: workspaceRunner.tombstoneCount() };
           else { send(400, { ok: false, error: `未知动作：${action}` }); return; }
         } catch (err) {
           send(400, { ok: false, error: (err && err.message) || String(err) });

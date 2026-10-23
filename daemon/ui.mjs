@@ -549,6 +549,7 @@ export const UI_HTML = `<!doctype html>
         <button class="btn ghost" id="ws-clear-done">清空已完成</button>
         <button class="btn" id="ws-sync">手动同步工作区</button>
         <button class="btn ghost" id="ws-reimport">按最近快照重新导入</button>
+        <button class="btn ghost" id="ws-revive-tombstones" title="把「站点任务已删除（同步墓碑）」的行恢复为待处理；保留章节进度，不自动开跑">恢复墓碑任务</button>
         <button class="btn ghost" id="ws-pool-manage">端点池（设置）→</button>
         <a href="#" id="ws-auth-link">账号续期：—</a>
       </div>
@@ -1270,6 +1271,7 @@ function renderWorkspace(s) {
     const active = lanes.filter(function (l) { return l.currentTask; });
     const bits = [s.running ? ('运行中 ' + Math.max(1, active.length) + ' 个任务') : (s.stopping ? '正在停止…' : '空闲（未开跑）')];
     bits.push('待处理 ' + (stats.pending || 0) + ' / 运行 ' + (stats.running || 0) + ' / 失败 ' + (stats.failed || 0) + ' / 完成 ' + (stats.done || 0) + ' / 忽略 ' + (stats.ignored || 0));
+    if (Number(s.tombstones) > 0) bits.push('同步墓碑 ' + s.tombstones + ' 条（可点「恢复墓碑任务」还原）');
     if (active.length > 0) bits.push(active.map(function (l) { return l.label + '：' + l.currentTask; }).join(' · '));
     if ((s.config || {}).secondaryWorkerId && s.llm && Number(s.llm.maxInFlight) === 1) bits.push('全局并发上限 1，两端点会被串行');
     if (s.pendingSyncAt) bits.push('已请求站点强推，等待油猴探测（≤5s）');
@@ -1363,8 +1365,7 @@ async function wsAction(action, task, opts) {
       'clear-lock': force ? '已强制清理书锁' : '已清理书锁',
       'clear-dead-locks': '已清理死锁/过期锁',
     }[action];
-    if (done) toast(done);
-  } catch (e) {
+    if (done) toast(done);  } catch (e) {
     toast(e.message, true);
   }
 }
@@ -2403,6 +2404,17 @@ $('ws-pause-b').addEventListener('click', function () { wsAction('pause', '', { 
 $('ws-retry-all').addEventListener('click', function (ev) { wsAction('retry-all', '', { top: !!(ev.ctrlKey || ev.metaKey) }); });
 $('ws-clear-done').addEventListener('click', function () { wsAction('clear-done'); });
 $('ws-reimport').addEventListener('click', function () { wsAction('reimport'); });
+$('ws-revive-tombstones').addEventListener('click', async function () {
+  try {
+    const r = await post('/workspace/control', { action: 'revive-tombstones' });
+    const res = r.result || {};
+    if (res.revived) {
+      toast('已把 ' + res.revived + ' 条墓碑任务恢复为待处理（保留进度' + (res.kept ? '，保留 ' + res.kept + ' 条不动' : '') + '）');
+    } else {
+      toast('没有需要恢复的墓碑任务');
+    }
+  } catch (e) { toast(e.message, true); }
+});
 $('ws-sync').addEventListener('click', wsManualSync);
 $('ws-config-save').addEventListener('click', wsSaveConfig);
 $('ws-worker').addEventListener('change', async function () {

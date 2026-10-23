@@ -277,15 +277,16 @@ try {
     await sleep(700);
   }
   check('删除后队列清空', await waitFor(() => $('ws-queue').textContent.includes('队列为空'), 4000), $('ws-queue').textContent.slice(0, 80));
-  // 6d) 墓碑行 → 「忽略」筛选
+  // 6d) 墓碑行 → 「忽略」筛选（mock 车道要显式声明站点 origin 才会进墓碑守卫）
   const IGN = 'web/mock/gui-ignored?level=all&startIndex=0&endIndex=1';
   await postJson('/workspace/snapshot', {
+    origin: 'https://n.novelia.cc',
     readable: true,
     jobs: [{ task: IGN, description: '墓碑候选', createAt: 1, progress: { finished: 0, total: 1 } }],
     records: [],
   });
   await sleep(700);
-  await postJson('/workspace/snapshot', { readable: true, jobs: [], records: [] });
+  await postJson('/workspace/snapshot', { origin: 'https://n.novelia.cc', readable: true, jobs: [], records: [] });
   await sleep(700);
   wsRefresh();
   await sleep(900);

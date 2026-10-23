@@ -2,6 +2,21 @@
 
 All notable changes 按版本记录；版本号跟随油猴脚本 `@version`。
 
+## 未发布（daemon v0.8.0-alpha.9）
+
+本轮只修 daemon 工作区快照导入的安全缺口（油猴脚本未改）。
+
+### daemon：快照墓碑加 origin 守卫 + 墓碑一键恢复（7331 生产事故修复）
+
+7331 现场：2026-10-22 15:59，一条来自测试车道的可读快照把 503 条 site 任务全部打成 `ignored`（同步墓碑），且日志不带 origin 无法归因；今天 01:50 的「强推快照」又被还开着的 mock 车道页面接走（readable:false），真实站点进度一直导不进来。
+- **墓碑 origin 守卫**（`workspace-runner.mjs`）：可读快照的 origin 与可信站点（`config.origin`，未配置时用 `n.novelia.cc`，主机名比对、忽略协议差异）不匹配时——包括回环/私网/mock/他站——只更新镜像，不做墓碑 导入。空 origin 保持旧行为（浏览器推送总带 origin；空 origin 只出现在库调用/旧测试）
+- **归因可见**：快照导入日志带 `origin <主机名>`，跳过墓碑时写 `墓碑 N（origin 跳过）`；`importSnapshot` 结果新增 `tombstoneSkipped` 字段
+- **一键恢复**：「共享操作」新增按钮恢复墓碑任务 + `POST /workspace/control {action:'revive-tombstones'}`——只恢复 error 带「站点任务已删除（同步墓碑）」的 site 行，保留章节进度、不自动开跑；带待写回 op 的行跳过（ack 后可再恢复）；daemon 原生行/其它原因 ignored/done 行不动。`GET /workspace` 新增 `tombstones` 计数，>0 时运行状态行提示
+- **来源隔离不改**：mock origin 快照本来就会因任务串不可解析而不导入（`新 任务 0` 佐证）；本次守卫专门堵「其它任务行被墓碑」这个真实破坏面
+- **已知遗留**：`daemon-test` 的 `/proxy/test`「直连成功/死代理失败」用例为环境敏感（基线同样失败，与本次改动无关），待单独查明
+- **测试**：`workspace-test` 52→**54/0**（守卫四态/mock/localhost/镜像域/站点照旧/空 origin 旧行为；恢复流程含 op 阻塞、ack 后恢复、原生行不动、done 不恢复、计数归零）；`daemon-test` 192→**193 中 192 过**（HTTP 形态守卫 + tombstones 计数 + 清理 API 幂等 + /ui 按钮）；`locks-test` 18/0、`translate-test` 43/0、`quality-test` 38/0 不变
+- **7331 收尾**：`daemon/.serve-port` 恢复 7331；重启加载 alpha.9 后调用 revive-tombstones 一次性恢复被误标的 503 条
+
 ## 未发布（daemon + user.js v0.8.0-alpha.8）
 
 本轮只做测试补强与测试驱动的三处小修复，不改变队列/锁的接口与数据模型。

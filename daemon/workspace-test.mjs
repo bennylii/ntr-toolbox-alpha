@@ -11,6 +11,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const T = await import(pathToFileURL(path.join(here, 'workspace-task.mjs')).href);
 const { Store } = await import(pathToFileURL(path.join(here, 'store.mjs')).href);
 const { WorkspaceRunner } = await import(pathToFileURL(path.join(here, 'workspace-runner.mjs')).href);
+const { TOMBSTONE_MARKER } = await import(pathToFileURL(path.join(here, 'workspace-runner.mjs')).href);
 
 let pass = 0;
 let fail = 0;
@@ -1162,6 +1163,83 @@ await t('两个 Store 连接：同一行只有第一个 claim 成功', () => {
   } finally {
     other.close();
   }
+});
+
+console.log('== 快照墓碑 origin 守卫 + 墓碑清理 ==');
+await t('墓碑 origin 守卫：mock/回环/他站快照不打墓碑；站点快照照旧（空 origin 保持旧行为）', () => {
+  clearWs();
+  store.setConfig('origin', '');
+  // 1) mock origin（昨天 7331 生产事故的形态）：可读、0 jobs —— 绝不能把 site 行打成 ignored
+  makeTask('web/g/site-a?level=all', { origin: 'site', bookKey: 'web:g/site-a', sortOrder: 1 });
+  let r = runner.importSnapshot({ readable: true, origin: 'http://127.0.0.1:8788', jobs: [], records: [] });
+  assert.equal(r.tombstoned, 0, JSON.stringify(r));
+  assert.equal(r.tombstoneSkipped, true, '结果里标明跳过原因');
+  assert.equal(store.getWorkspaceJob('web/g/site-a?level=all').state, 'pending', 'mock 快照不墓碑');
+  // 2) localhost 同样被拒
+  r = runner.importSnapshot({ readable: true, origin: 'http://localhost:8790', jobs: [], records: [] });
+  assert.equal(r.tombstoneSkipped, true, JSON.stringify(r));
+  assert.equal(store.getWorkspaceJob('web/g/site-a?level=all').state, 'pending');
+  // 3) 用户界面上可见的 site origin（默认站点的镜像域）不碰墓碑
+  r = runner.importSnapshot({ readable: true, origin: 'https://mirror.example.com', jobs: [], records: [] });
+  assert.equal(r.tombstoneSkipped, true, JSON.stringify(r));
+  assert.equal(store.getWorkspaceJob('web/g/site-a?level=all').state, 'pending');
+  // 4) 站点 origin：正常墓碑
+  r = runner.importSnapshot({ readable: true, origin: 'https://n.novelia.cc', jobs: [], records: [] });
+  assert.equal(r.tombstoned, 1, JSON.stringify(r));
+  assert.notEqual(r.tombstoneSkipped, true);
+  const row = store.getWorkspaceJob('web/g/site-a?level=all');
+  assert.equal(row.state, 'ignored');
+  assert.ok(row.error.includes('同步墓碑'), row.error);
+  // 5) 配置 origin 指向站点时按配置匹配；空 origin 保持旧行为（放行）
+  store.setConfig('origin', 'https://n.novelia.cc');
+  assert.equal(typeof runner.importSnapshot({ readable: true, jobs: [], records: [] }).tombstoneSkipped, 'undefined', '空 origin 走旧行为');
+  store.setConfig('origin', '');
+  clearWs();
+});
+await t('reviveTombstones：恢复墓碑行；带待写回 op 的行保留；daemon 原生行不动', () => {
+  clearWs();
+  const tomb1 = 'web/g/r1?level=all';
+  const tomb2 = 'web/g/r2?level=all';
+  const other = 'web/g/keep?level=all';
+  makeTask(tomb1, { origin: 'site', bookKey: 'web:g/r1', sortOrder: 1, progress: { finished: 1, total: 3, phase: 'site' } });
+  makeTask(tomb2, { origin: 'site', bookKey: 'web:g/r2', sortOrder: 2 });
+  makeTask(other, { origin: 'site', bookKey: 'web:g/keep', state: 'ignored', error: '不可执行：本地书', sortOrder: 3 });
+  // 先按旧行为把待处理行墓碑掉，再给其中一个直接挂一条待写回 op（模拟浏览器离线时队列里已有的 op）
+  const tombResult = runner.importSnapshot({ readable: true, jobs: [], records: [] });
+  assert.equal(tombResult.tombstoned, 2, JSON.stringify(tombResult));
+  store.addWorkspaceOp('retry', tomb2, { description: '', top: false });
+  const r = runner.reviveTombstones();
+  assert.equal(r.revived, 1, JSON.stringify(r));
+  assert.equal(r.kept, 2, JSON.stringify(r));
+  const row = store.getWorkspaceJob(tomb1);
+  assert.equal(row.state, 'pending', '墓碑行恢复待处理');
+  assert.equal(row.error, '');
+  assert.equal(row.progress.finished, 1, '进度保留');
+  assert.equal(row.progress.total, 3);
+  assert.equal(row.finishedAt, 0);
+  assert.equal(store.getWorkspaceJob(tomb2).state, 'ignored', '有待写回 op 的行保留（避免与写回打架）');
+  assert.equal(store.getWorkspaceJob(other).state, 'ignored', '非墓碑原因的 ignored 不动');
+  // daemon 原生行即使带同样 error 文案也不恢复（tomb2 仍被 op 挡着、other 非墓碑原因 → kept=2）
+  const native = 'web/g/native?level=all';
+  runner.addTasks([native], { source: 'console' });
+  store.updateWorkspaceJob(native, { state: 'ignored', error: TOMBSTONE_MARKER });
+  const r2 = runner.reviveTombstones();
+  assert.equal(r2.revived, 0, JSON.stringify(r2));
+  assert.equal(r2.kept, 2, JSON.stringify(r2));
+  assert.equal(store.getWorkspaceJob(native).state, 'ignored', '原生行不在恢复范围');
+  // ack 掉 op 后第二次就能恢复
+  const claim = runner.claimOps('claim-revive');
+  runner.ackOps('claim-revive', claim.map((x) => ({ id: x.id, ok: true })));
+  const r3 = runner.reviveTombstones();
+  assert.equal(r3.revived, 1, JSON.stringify(r3));
+  assert.equal(store.getWorkspaceJob(tomb2).state, 'pending', '写回 op 确认后可恢复');
+  // done 行永不恢复
+  makeTask('web/g/done?level=all', { origin: 'site', bookKey: 'web:g/done', state: 'done', sortOrder: 4, progress: { finished: 2, total: 2 } });
+  const r4 = runner.reviveTombstones();
+  assert.equal(r4.revived, 0, JSON.stringify(r4));
+  assert.equal(store.getWorkspaceJob('web/g/done?level=all').state, 'done');
+  assert.equal(runner.tombstoneCount(), 0);
+  clearWs();
 });
 
 store.close();

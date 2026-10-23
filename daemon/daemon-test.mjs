@@ -2426,6 +2426,51 @@ await t('/ui 不缓存；页面含账号块与队列工具条、不含已删的�
   assert.ok(html.includes('id="ws-queue-filter"') && html.includes('id="ws-clear-queue"') && html.includes('id="ws-clear-records"'), '队列筛选/清空按钮在');
   assert.ok(!html.includes('ws-pool-fold'), '工作区页不再有只读端点折叠');
   assert.ok(html.includes('id="ws-pool-manage"'), '改为跳设置页端点池');
+  assert.ok(html.includes('id="ws-revive-tombstones"'), '恢复墓碑任务按钮在');
+});
+
+await t('墓碑 origin 守卫：mock/他站 origin 快照不墓碑；清理 API 恢复墓碑行', async () => {
+  store.db.exec('DELETE FROM workspace_jobs; DELETE FROM workspace_ops; DELETE FROM locks;');
+  const siteTask = `web/mock/tomb-site-${RUN}?level=all`;
+  // 站点 origin 快照种进一条 site 行
+  let r = await wsPost('/workspace/snapshot', {
+    origin: 'https://n.novelia.cc', readable: true,
+    jobs: [{ task: siteTask, description: 'site', createAt: 5, progress: { finished: 0, total: 2 } }],
+  });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(r.data.imported, 1, JSON.stringify(r.data));
+  let st = await wsGet();
+  const rowIn = (s) => s.queue.find((x) => x.task === siteTask);
+  assert.equal((rowIn(st) || {}).state, 'pending', JSON.stringify(st.queue));
+  assert.equal(st.tombstones, 0);
+  // mock origin 的空可读快照：只镜像，不打墓碑（2026-10-23 生产事故的形态）
+  r = await wsPost('/workspace/snapshot', { origin: 'http://127.0.0.1:8788', readable: true, jobs: [], records: [] });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(r.data.tombstoneSkipped, true, JSON.stringify(r.data));
+  st = await wsGet();
+  assert.equal((rowIn(st) || {}).state, 'pending', 'mock origin 不墓碑');
+  assert.equal(st.tombstones, 0);
+  // 他站 origin 同样拒绝
+  r = await wsPost('/workspace/snapshot', { origin: 'https://mirror.example.com', readable: true, jobs: [], records: [] });
+  assert.equal(r.data.tombstoneSkipped, true, JSON.stringify(r.data));
+  // 空 origin（旧调用路径）保持旧行为：可以墓碑
+  await wsPost('/workspace/snapshot', { readable: true, jobs: [], records: [] });
+  st = await wsGet();
+  assert.equal((rowIn(st) || {}).state, 'ignored', JSON.stringify(st.queue));
+  assert.equal(st.tombstones, 1, '墓碑计数');
+  // 清理 API：恢复为待处理、保留进度、计数归零
+  const rv = await wsPost('/workspace/control', { action: 'revive-tombstones' });
+  assert.equal(rv.status, 200, JSON.stringify(rv.data));
+  assert.equal(rv.data.result.revived, 1, JSON.stringify(rv.data.result));
+  assert.equal(rv.data.result.tombstones, 0, JSON.stringify(rv.data.result));
+  const row = store.getWorkspaceJob(siteTask);
+  assert.equal(row.state, 'pending', '墓碑行已恢复');
+  assert.equal(row.error, '');
+  assert.equal(row.siteProgress.total, 2, '站点进度保留');
+  // 无墓碑时幂等
+  const rv2 = await wsPost('/workspace/control', { action: 'revive-tombstones' });
+  assert.equal(rv2.data.result.revived, 0, JSON.stringify(rv2.data.result));
+  store.db.exec('DELETE FROM workspace_jobs');
 });
 await t('站点已完成：daemon 待处理行标 done（不自动开跑）', async () => {
   await wsPost('/workspace/snapshot', { readable: true, jobs: [{ task: WS_TASK, description: 'web sync', createAt: 5, progress: { finished: 0, total: 4 } }] });
