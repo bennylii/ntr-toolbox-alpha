@@ -548,6 +548,8 @@ export const UI_HTML = `<!doctype html>
         <button class="btn ghost" id="ws-retry-all" title="Ctrl/Cmd + 点击 = 置顶重试">重试未完成</button>
         <button class="btn ghost" id="ws-clear-done">清空已完成</button>
         <button class="btn" id="ws-sync">手动同步工作区</button>
+        <button class="btn ghost" id="ws-fetch-new" title="请求站点页面推送一次；到达后只补抓队列里没有的任务/记录，已有行与顺序一概不动（测试车道页面应答无效，重试即可）">从站点抓取新任务</button>
+        <button class="btn ghost" id="ws-sync-done" title="请求站点页面推送一次；到达后双向对齐完成状态：拉回站点已完成（pending/失败→已完成）+ 重发已完成行的完成写回；不打墓碑、不重排">同步已完成·双向</button>
         <button class="btn ghost" id="ws-reimport">按最近快照重新导入</button>
         <button class="btn ghost" id="ws-revive-tombstones" title="把「站点任务已删除（同步墓碑）」的行恢复为待处理；保留章节进度，不自动开跑">恢复墓碑任务</button>
         <button class="btn ghost" id="ws-pool-manage">端点池（设置）→</button>
@@ -1162,7 +1164,13 @@ function renderWsMirror(s) {
     snap.truncated ? '已截断（仅前 500 条）' : '',
     snap.readable ? '' : '不可读（只更新镜像，不做导入/墓碑）',
     li.at ? '上次导入：新增 ' + (li.imported || 0) + ' / 更新 ' + (li.updated || 0) + ' / 复活 ' + (li.revived || 0) + ' / 站点已完成 ' + (li.finished || 0) + ' / 墓碑 ' + (li.tombstoned || 0) + ' / 不可执行 ' + (li.unsupported || 0) + ' / 原生保留 ' + (li.nativeSkipped || 0) : '',
+    li.originSkipped ? '本次快照 origin 不可信（模式标记已保留，等可信站点页面推送）' : '',
   ].filter(Boolean);
+  const modeBits = [];
+  if (li.additive) modeBits.push('补抓导入：新增 ' + (li.imported || 0) + ' / 记录新增 ' + (li.records || 0) + ' / 跳过已有 ' + (li.skippedExisting || 0) + ' / 不可执行 ' + (li.unsupported || 0));
+  if (li.doneSync) modeBits.push('完成同步：站点已完成→done ' + (li.doneMarked || 0) + ' / 完成写回 ' + (li.completeResent || 0) + ' / 跳过已有 ' + (li.skippedExisting || 0));
+  if (modeBits.length && li.at) bits[bits.length ? bits.length - 1 : 0] = modeBits.join(' · ') + ' · 快照时间 ' + new Date(li.at).toLocaleString();
+  else if (modeBits.length) bits.push(modeBits.join(' · '));
   info.textContent = bits.join(' · ');
   const jobs = s.siteJobs || [];
   if (jobs.length === 0) { box.innerHTML = '<span class="muted">站点队列为空。</span>'; return; }
@@ -1369,10 +1377,16 @@ async function wsAction(action, task, opts) {
     toast(e.message, true);
   }
 }
-async function wsManualSync() {
+async function wsManualSync(mode) {
   try {
-    await post('/workspace/request', {});
-    toast('已请求：站点页面会在几秒内推送工作区快照');
+    const r = await post('/workspace/request', mode ? { mode: mode } : {});
+    if (mode === 'additive') {
+      toast('已请求站点页面推送；到达后按补抓模式：只新增队列里没有的任务/记录，已有行与顺序不动' + (r.mode ? '' : ''));
+    } else if (mode === 'doneSync') {
+      toast('已请求站点页面推送；到达后双向对齐完成状态：拉回站点已完成 + 重发已完成行的完成写回');
+    } else {
+      toast('已请求：站点页面会在几秒内推送工作区快照');
+    }
     setTimeout(wsRefresh, 2500);
     setTimeout(wsRefresh, 6000);
   } catch (e) {
@@ -2415,7 +2429,9 @@ $('ws-revive-tombstones').addEventListener('click', async function () {
     }
   } catch (e) { toast(e.message, true); }
 });
-$('ws-sync').addEventListener('click', wsManualSync);
+$('ws-sync').addEventListener('click', function () { wsManualSync(''); });
+$('ws-fetch-new').addEventListener('click', function () { wsManualSync('additive'); });
+$('ws-sync-done').addEventListener('click', function () { wsManualSync('doneSync'); });
 $('ws-config-save').addEventListener('click', wsSaveConfig);
 $('ws-worker').addEventListener('change', async function () {
   try {

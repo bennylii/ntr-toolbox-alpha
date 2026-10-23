@@ -208,6 +208,22 @@ try {
   await postJson('/workspace/snapshot', { readable: false, jobs: [] });
   const ping2 = await fetch('/ping').then((r) => r.json());
   check('快照到达后清位', ping2.pendingWorkspace === false, ping2);
+  // 5b) 模式化导入入口：两个新按钮同走强推通道（mock 车道 readable:false 不消费一次性标记）
+  check('共享操作含「从站点抓取新任务」「同步已完成·双向」', !!$('ws-fetch-new') && !!$('ws-sync-done'));
+  $('ws-fetch-new').click();
+  await sleep(400);
+  check('补抓按钮置位 pendingWorkspace', (await fetch('/ping').then((r) => r.json())).pendingWorkspace === true);
+  $('ws-sync-done').click();
+  await sleep(400);
+  check('完成同步按钮置位 pendingWorkspace', (await fetch('/ping').then((r) => r.json())).pendingWorkspace === true);
+  await postJson('/workspace/request', { mode: 'bad' });
+  // 非法 mode 400 不破坏置位（仍是 doneSync 标记在等推送）
+  check('非法 mode 后置位仍在', (await fetch('/ping').then((r) => r.json())).pendingWorkspace === true);
+  // 可信 origin 的可读空快照把两个标记一并消费（空 jobs/records → 0 新增），避免污染后面的墓碑用例
+  await postJson('/workspace/snapshot', { origin: 'https://n.novelia.cc', readable: true, jobs: [], records: [] });
+  const wsAfter = await fetch('/workspace').then((r) => r.json());
+  check('补抓+完成同步标记一并消费', wsAfter.lastImport.additive === true && wsAfter.lastImport.doneSync === true, wsAfter.lastImport);
+  check('模式请求同样推送后清位', (await fetch('/ping').then((r) => r.json())).pendingWorkspace === false);
 
   // 6) 队列操作：↑/↓/置顶/置底/日志/删除；操作会入队站点写回
   const moveBtn = document.querySelector('#ws-queue button[data-ws-act="move-bottom"]');

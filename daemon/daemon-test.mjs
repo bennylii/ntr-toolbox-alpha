@@ -2472,6 +2472,56 @@ await t('墓碑 origin 守卫：mock/他站 origin 快照不墓碑；清理 API 
   assert.equal(rv2.data.result.revived, 0, JSON.stringify(rv2.data.result));
   store.db.exec('DELETE FROM workspace_jobs');
 });
+await t('模式化导入（HTTP）：request mode 置一次性标记；补抓一次后回落正常语义；非法 mode 400', async () => {
+  store.db.exec('DELETE FROM workspace_jobs; DELETE FROM workspace_ops; DELETE FROM locks;');
+  const t1 = `web/mock/mode-a-${RUN}?level=all`;
+  const t2 = `web/mock/mode-b-${RUN}?level=all`;
+  // 非法 mode → 400
+  let r = await wsPost('/workspace/request', { mode: 'nope' });
+  assert.equal(r.status, 400, JSON.stringify(r.data));
+  // 先种一条已有站点行（种数据的快照必须在 request 置位「之前」，否则会把一次性标记消费掉）
+  await wsPost('/workspace/snapshot', {
+    origin: 'https://n.novelia.cc', readable: true, auto: false,
+    jobs: [{ task: t1, description: '已有', createAt: 1, progress: { finished: 1, total: 3 } }],
+  });
+  // 置位补抓：request 成功 + pendingWorkspace 置位（/ping 探得到）
+  r = await wsPost('/workspace/request', { mode: 'additive' });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(r.data.mode, 'additive', JSON.stringify(r.data));
+  const ping = await fetch(`${C}/ping`).then((x) => x.json());
+  assert.equal(ping.pendingWorkspace, true, JSON.stringify(ping));
+  r = await wsPost('/workspace/snapshot', {
+    origin: 'https://n.novelia.cc', readable: true, auto: false,
+    jobs: [
+      { task: t1, description: '已有（站点侧进度变了）', createAt: 1, progress: { finished: 2, total: 3 } },
+      { task: t2, description: '新任务', createAt: 8, progress: { finished: 0, total: 2 } },
+    ],
+  });
+  assert.equal(r.data.additive, true, JSON.stringify(r.data));
+  assert.equal(r.data.imported, 1, JSON.stringify(r.data));
+  assert.equal(r.data.skippedExisting, 1, JSON.stringify(r.data));
+  const row1 = store.getWorkspaceJob(t1);
+  assert.equal(row1.state, 'pending', JSON.stringify(row1));
+  assert.equal(row1.siteProgress.finished, 1, '已有行站点进度不动');
+  assert.notEqual(row1.description, '已有（站点侧进度变了）', '描述不覆盖');
+  assert.equal(store.getWorkspaceJob(t2).state, 'pending');
+  // 一次性：第二份快照回落正常语义（会把 pending 行按站点进度标 done）
+  r = await wsPost('/workspace/snapshot', {
+    origin: 'https://n.novelia.cc', readable: true, auto: true,
+    jobs: [{ task: t1, description: '已有', createAt: 1, finishAt: 77, progress: { finished: 3, total: 3 } }],
+  });
+  assert.notEqual(r.data.additive, true, JSON.stringify(r.data));
+  assert.equal(store.getWorkspaceJob(t1).state, 'done', JSON.stringify(r.data));
+  // mock 页面应答的不可读快照不消费标记（再置位、推不可读、再推可信才消费）
+  await wsPost('/workspace/request', { mode: 'additive' });
+  r = await wsPost('/workspace/snapshot', { readable: false, jobs: [] });
+  assert.notEqual(r.data.additive, true, JSON.stringify(r.data));
+  assert.equal(Number(store.getConfig('workspaceModesOnce').additive) > 0, true, '不可读不消费');
+  r = await wsPost('/workspace/snapshot', { origin: 'https://n.novelia.cc', readable: true, jobs: [{ task: `web/mock/mode-c-${RUN}?level=all`, description: 'c', createAt: 12, progress: {} }] });
+  assert.equal(r.data.additive, true, JSON.stringify(r.data));
+  assert.deepEqual(store.getConfig('workspaceModesOnce'), {}, JSON.stringify(store.getConfig('workspaceModesOnce')));
+  store.db.exec('DELETE FROM workspace_jobs');
+});
 await t('站点已完成：daemon 待处理行标 done（不自动开跑）', async () => {
   await wsPost('/workspace/snapshot', { readable: true, jobs: [{ task: WS_TASK, description: 'web sync', createAt: 5, progress: { finished: 0, total: 4 } }] });
   assert.equal(store.getWorkspaceJob(WS_TASK).state, 'pending');

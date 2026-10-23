@@ -728,10 +728,17 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
       }
       if (req.method === 'POST' && url.pathname === '/workspace/request') {
         if (!workspaceRunner) { send(503, { ok: false, error: '工作区运行器未装配' }); return; }
-        await readBody();
-        const at = workspaceRunner.requestSync();
-        log.log('[workspace] 已请求站点页面强推一次工作区快照');
-        send(200, { ok: true, at });
+        const body = await readBody();
+        const mode = String((body && body.mode) || '').trim();
+        if (mode && !['additive', 'doneSync'].includes(mode)) {
+          send(400, { ok: false, error: `未知同步模式：${mode}（可选 additive=补抓新任务 / doneSync=完成同步·双向）` });
+          return;
+        }
+        const at = workspaceRunner.requestSync(mode);
+        log.log(mode === 'additive' ? '[workspace] 已请求站点页面强推快照（补抓模式：只补队列里没有的任务）'
+          : mode === 'doneSync' ? '[workspace] 已请求站点页面强推快照（完成同步：拉回站点已完成 + 重发完成写回）'
+            : '[workspace] 已请求站点页面强推一次工作区快照');
+        send(200, { ok: true, at, mode });
         return;
       }
       if (req.method === 'POST' && url.pathname === '/workspace/config') {

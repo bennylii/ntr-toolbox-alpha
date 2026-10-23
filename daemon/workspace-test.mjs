@@ -1242,6 +1242,148 @@ await t('reviveTombstones：恢复墓碑行；带待写回 op 的行保留；dae
   clearWs();
 });
 
+console.log('== 模式化导入：补抓新任务（additive）/ 完成同步·双向（doneSync）==');
+await t('补抓 additive：只补队列里没有的任务/记录；已有行原样；不打墓碑、不重排；标记一次性消费', () => {
+  clearWs();
+  store.setConfig('origin', '');
+  makeTask('web/m/a?level=all', { origin: 'site', bookKey: 'web:m/a', sortOrder: 1, siteProgress: { finished: 1, total: 5 }, progress: { finished: 1, total: 5, phase: 'run' } });
+  makeTask('web/m/d?level=all', { origin: 'site', bookKey: 'web:m/d', sortOrder: 3 });
+  runner.addTasks(['web/m/n?level=all'], { source: 'console' });
+  store.setConfig('workspaceModesOnce', { additive: Date.now() });
+  const r = runner.importSnapshot({
+    readable: true, origin: 'https://n.novelia.cc',
+    jobs: [
+      { task: 'web/m/a?level=all', description: 'A 站点改名了', createAt: 1, finishAt: 0, progress: { finished: 4, total: 5 } },
+      { task: 'web/m/c?level=all', description: 'C 新任务', createAt: 9, progress: { finished: 0, total: 7 } },
+    ],
+    records: [
+      { task: 'web/m/e?level=all', description: 'E 完成记录', createAt: 2, finishAt: 3, progress: { finished: 2, total: 2 } },
+      { task: 'web/m/f?level=all', description: 'F 未完成记录', createAt: 4, finishAt: 0, progress: { finished: 1, total: 9 } },
+    ],
+  });
+  assert.equal(r.additive, true, JSON.stringify(r));
+  assert.equal(r.imported, 1, JSON.stringify(r));
+  assert.equal(r.records, 2, JSON.stringify(r));
+  assert.equal(r.skippedExisting, 1, JSON.stringify(r));
+  assert.equal(r.tombstoned, 0, JSON.stringify(r));
+  assert.equal(r.updated, 0, JSON.stringify(r));
+  // 已有行 A 原样：状态/本地进度/站点进度/描述/顺序都没被快照覆盖
+  const a = store.getWorkspaceJob('web/m/a?level=all');
+  assert.equal(a.state, 'pending');
+  assert.notEqual(a.description, 'A 站点改名了', '已有行的描述不被快照覆盖');
+  assert.equal(a.progress.finished, 1);
+  assert.equal(a.siteProgress.total, 5);
+  assert.equal(a.siteProgress.finished, 1);
+  assert.equal(a.sortOrder, 1);
+  // 新任务 C 补进队列（追加在后面）、缺席任务的行 D 不打墓碑
+  const c = store.getWorkspaceJob('web/m/c?level=all');
+  assert.equal(c.state, 'pending');
+  assert.ok(c.sortOrder > 3, JSON.stringify(c));
+  const d = store.getWorkspaceJob('web/m/d?level=all');
+  assert.equal(d.state, 'pending', '缺席任务不打墓碑');
+  // 未见记录照补：E done、F failed（daemon 原生行不受影响）
+  assert.equal(store.getWorkspaceJob('web/m/e?level=all').state, 'done');
+  assert.equal(store.getWorkspaceJob('web/m/f?level=all').state, 'failed');
+  assert.equal(store.getWorkspaceJob('web/m/n?level=all').origin, 'daemon');
+  // 一次性：标记已消费；lastImport 带模式标志
+  assert.deepEqual(store.getConfig('workspaceModesOnce'), {}, JSON.stringify(store.getConfig('workspaceModesOnce')));
+  const li = store.getConfig('workspaceLastImport');
+  assert.equal(li.additive, true, JSON.stringify(li));
+  assert.notEqual(li.doneSync, true, JSON.stringify(li));
+  store.setConfig('origin', '');
+  clearWs();
+});
+await t('完成同步 doneSync：拉回站点已完成（pending/failed→done，jobs 与 records 双源）+ 全部 done 行重发 complete 写回', () => {
+  clearWs();
+  store.setConfig('origin', '');
+  const base = (task) => ({ origin: 'site', bookKey: 'web:s/' + task.split('/')[2].split('?')[0] });
+  makeTask('web/s/p?level=all', { ...base('web/s/p?level=all'), sortOrder: 1, progress: { finished: 2, total: 6 } });
+  makeTask('web/s/f?level=all', { ...base('web/s/f?level=all'), state: 'failed', sortOrder: 2, error: '失败 1 章', progress: { finished: 1, total: 6, error: 1 } });
+  makeTask('web/s/d?level=all', { ...base('web/s/d?level=all'), state: 'done', sortOrder: 3, finishedAt: 77, progress: { finished: 5, total: 5 } });
+  makeTask('web/s/r?level=all', { ...base('web/s/r?level=all'), state: 'running', sortOrder: 4 });
+  makeTask('web/s/g?level=all', { ...base('web/s/g?level=all'), sortOrder: 5, progress: { finished: 1, total: 4 } });
+  makeTask('web/s/m?level=all', { ...base('web/s/m?level=all'), sortOrder: 6 }); // 快照缺席 → 不墓碑
+  store.setConfig('workspaceModesOnce', { doneSync: Date.now() });
+  const r = runner.importSnapshot({
+    readable: true, origin: 'https://n.novelia.cc',
+    jobs: [
+      { task: 'web/s/p?level=all', description: 'P', createAt: 1, finishAt: 42, progress: { finished: 6, total: 6 } },
+      { task: 'web/s/f?level=all', description: 'F', createAt: 2, finishAt: 0, progress: { finished: 1, total: 6 } },
+      { task: 'web/s/r?level=all', description: 'R', createAt: 3, finishAt: 0, progress: { finished: 0, total: 3 } },
+      { task: 'web/s/d?level=all', description: 'D', createAt: 4, finishAt: 0, progress: { finished: 2, total: 5 } },
+    ],
+    records: [
+      { task: 'web/s/g?level=all', description: 'G', createAt: 5, finishAt: 60, progress: { finished: 4, total: 4 } },
+    ],
+  });
+  assert.equal(r.doneSync, true, JSON.stringify(r));
+  assert.equal(r.additive, false, JSON.stringify(r));
+  assert.equal(r.doneMarked, 2, JSON.stringify(r)); // P（jobs）+ G（records）
+  assert.equal(r.skippedExisting, 3, JSON.stringify(r)); // F / R / D 原样跳过
+  assert.equal(r.tombstoned, 0, JSON.stringify(r));
+  assert.equal(r.completeResent, 3, JSON.stringify(r)); // 原 done 行 D + P + G（fromRecord 也重发，用户选定全量）
+  const p = store.getWorkspaceJob('web/s/p?level=all');
+  assert.equal(p.state, 'done');
+  assert.equal(p.finishedAt, 42, JSON.stringify(p));
+  assert.equal(p.progress.finished, 2, '本地进度保留（无本地进度时才用站点数）');
+  assert.equal(p.sortOrder, 1, '不重排');
+  assert.equal(store.getWorkspaceJob('web/s/g?level=all').state, 'done');
+  assert.equal(store.getWorkspaceJob('web/s/g?level=all').progress.fromRecord, true);
+  const f = store.getWorkspaceJob('web/s/f?level=all');
+  assert.equal(f.state, 'failed', JSON.stringify(f));
+  assert.equal(f.error, '失败 1 章');
+  assert.equal(store.getWorkspaceJob('web/s/d?level=all').state, 'done');
+  assert.equal(store.getWorkspaceJob('web/s/r?level=all').state, 'running', '运行中不动');
+  assert.equal(store.getWorkspaceJob('web/s/m?level=all').state, 'pending', '缺席任务不打墓碑');
+  const ops = rawOps();
+  assert.equal(ops.filter((o) => o.kind === 'complete').length, 3, JSON.stringify(ops));
+  // 标记已消费
+  assert.deepEqual(store.getConfig('workspaceModesOnce'), {});
+  store.setConfig('origin', '');
+  clearWs();
+});
+await t('模式标记：可并用（同一份快照叠加两步）；过期回落正常导入；origin 不可信不消费', () => {
+  clearWs();
+  store.setConfig('origin', '');
+  // 1) 两个标记并存：既有行站点已完成→done（doneSync），新任务补入（additive），缺席行不打墓碑
+  makeTask('web/x/p?level=all', { origin: 'site', bookKey: 'web:x/p', sortOrder: 1 });
+  makeTask('web/x/z?level=all', { origin: 'site', bookKey: 'web:x/z', sortOrder: 2 });
+  store.setConfig('workspaceModesOnce', { additive: Date.now(), doneSync: Date.now() });
+  let r = runner.importSnapshot({
+    readable: true, origin: 'https://n.novelia.cc',
+    jobs: [
+      { task: 'web/x/p?level=all', description: 'P', createAt: 1, finishAt: 9, progress: { finished: 3, total: 3 } },
+      { task: 'web/x/new?level=all', description: '新', createAt: 2, progress: { finished: 0, total: 4 } },
+    ],
+    records: [],
+  });
+  assert.equal(r.additive && r.doneSync, true, JSON.stringify(r));
+  assert.equal(r.doneMarked, 1, JSON.stringify(r));
+  assert.equal(r.imported, 1, JSON.stringify(r));
+  assert.equal(store.getWorkspaceJob('web/x/z?level=all').state, 'pending', '模式导入不墓碑');
+  assert.deepEqual(store.getConfig('workspaceModesOnce'), {}, '双双消费');
+  // 2) 过期标记 → 正常全量导入语义（缺席任务会打墓碑），且标记被顺手清掉
+  store.setConfig('workspaceModesOnce', { additive: Date.now() - 16 * 60 * 1000 });
+  r = runner.importSnapshot({ readable: true, origin: 'https://n.novelia.cc', jobs: [], records: [] });
+  assert.equal(r.tombstoned, 2, JSON.stringify(r));
+  assert.notEqual(r.additive, true, '过期标记不生效');
+  assert.deepEqual(store.getConfig('workspaceModesOnce'), {}, '过期标记被清掉');
+  // 3) mock origin：标记在但不可信 → 一条不补，标记保留（可信推送再来时生效）
+  makeTask('web/x/k?level=all', { origin: 'site', bookKey: 'web:x/k', sortOrder: 1 });
+  store.updateWorkspaceJob('web/x/k?level=all', { state: 'pending' });
+  const flagAt = Date.now();
+  store.setConfig('workspaceModesOnce', { additive: flagAt });
+  r = runner.importSnapshot({ readable: true, origin: 'http://127.0.0.1:8788', jobs: [], records: [] });
+  assert.equal(r.originSkipped, true, JSON.stringify(r));
+  assert.notEqual(r.additive, true, JSON.stringify(r));
+  assert.deepEqual(store.getConfig('workspaceModesOnce'), { additive: flagAt }, JSON.stringify(store.getConfig('workspaceModesOnce')));
+  // 之后可信 origin 的快照消费标记
+  r = runner.importSnapshot({ readable: true, origin: 'https://n.novelia.cc', jobs: [], records: [] });
+  assert.deepEqual(store.getConfig('workspaceModesOnce'), {}, JSON.stringify(store.getConfig('workspaceModesOnce')));
+  store.setConfig('origin', '');
+  clearWs();
+});
+
 store.close();
 fs.rmSync(dir, { recursive: true, force: true });
 

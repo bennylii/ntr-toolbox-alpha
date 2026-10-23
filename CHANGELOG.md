@@ -2,6 +2,20 @@
 
 All notable changes 按版本记录；版本号跟随油猴脚本 `@version`。
 
+## 未发布（daemon v0.8.0-alpha.10）
+
+本轮只改 daemon（油猴脚本未改）。
+
+### daemon：模式化导入（补抓新任务 / 完成同步·双向）+ 两个控制台按钮
+
+事故救援后发现两个真实缺口：补抓跳过已有行 → 站点在新完成/新增的任务没有单独入口对齐；默认筛选「待处理+运行+失败」藏住 done 行曾让用户以为「已完成部分丢了」（筛选项切「已完成」即可见；「清空已完成」按钮本来就有，本轮不动）。
+- **模式化导入机制**（`workspace-runner.mjs`）：「手动同步工作区」的强推通道（`POST /workspace/request`）新增 `mode` 参数——`additive`（补抓新任务）/ `doneSync`（完成同步·双向），非法 400；对应一次性标记存 `config.workspaceModesOnce`（15 分钟过期，互相独立、可并存；同一份快照上叠加执行）。消费规则：下一份**可读且 origin 可信**（与墓碑守卫同一 `#snapshotOriginTrusted` 判定）的快照才执行并消费标记；不可读快照、未置模式、origin 不可信均不消费（mock 应答只镜像，按钮可重试）；全部过期时顺手清掉陈旧配置
+- **补抓 additive**：`jobs[]`/`records[]` 里任务串在队列中不存在的 → 走现有新增分支（pending / done / failed fromRecord）；已存在的行**任何字段都不动**（状态/进度/描述/顺序/siteCreateAt 全跳过，计数入 `skippedExisting`）；整轮**不做墓碑、不复活、不重排**
+- **完成同步 doneSync（双向）**：拉回——快照判定已完成 + daemon 行 pending/failed → 标 done（running 不动；（running 不动；jobs 与 records 双源都查，站点记录确认完成也收）；写回——daemon 里**全部** state=done 的站点行重发幂等 `complete` op（ops 队列等页面领取，浏览器离线不阻塞）
+- **控制台**：共享操作行新增「从站点抓取新任务」（`#ws-fetch-new`）与「同步已完成·双向」（`#ws-sync-done`），toast 说明各自语义；站点快照面板的上次导入行按模式显示「补抓导入：新增 X / 记录新增 Y / 跳过已有 Z」「完成同步：站点已完成→done X / 完成写回 Y」与 origin 不可信提示
+- **测试**：`workspace-test` 57→**57/0**（新增 3 用例：补抓基础流含已有行逐字段原样断言、完成同步拉回+写回 op 计数、模式并用/15min 过期回落正常导入/mock origin 拦截不消费）；`daemon-test` 194 用例 **193/1**（HTTP：mode 置位/非法 400/pendingWorkspace 置位、补抓一次后回落正常语义、不可读不消费；唯一失败仍为既有环境敏感的 `/proxy/test`）；`.e2e-workspace-gui` 86→**92/92**（按钮存在、两按钮各自置位 pendingWorkspace、非法 mode 不破坏置位、可信空快照一并消费双标记）
+- **7331 收尾**：重启加载 alpha.10；在日常浏览器 n.novelia.cc 页面开着时用新按钮验收
+
 ## 未发布（daemon v0.8.0-alpha.9）
 
 本轮只修 daemon 工作区快照导入的安全缺口（油猴脚本未改）。

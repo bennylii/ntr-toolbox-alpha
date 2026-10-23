@@ -11,6 +11,9 @@ import {
 import { LOCK_TTL_MS, lockPid, pidAlive } from './book-lock.mjs';
 
 const SYNC_TTL_MS = 5 * 60 * 1000;
+// 模式化导入（补抓/完成同步）的一次性标记有效期：点击后站点页面迟迟不推送就自动作废
+const MODE_TTL_MS = 15 * 60 * 1000;
+const IMPORT_MODES = ['additive', 'doneSync'];
 // 工作区 Sakura：1500 字 / 20 行；前段对照最多 2 段（单段预算 3000）、后文参考 1 段
 const DEFAULT_CONFIG = {
   autoImport: true, segLength: 1500, segMaxLines: 20,
@@ -137,9 +140,17 @@ export class WorkspaceRunner {
   }
 
   // ---- 手动同步请求（/workspace/request → /ping.pendingWorkspace → 油猴强推）----
-  requestSync() {
+  // mode：''（正常全量导入）| 'additive'（补抓新任务）| 'doneSync'（完成同步·双向）。
+  // 模式标记是一次性的：下一份可读且 origin 可信的快照消费它，15 分钟过期，互相独立、可并存。
+  requestSync(mode = '') {
     const at = Date.now();
     this.store.setConfig('workspaceRequest', { at });
+    const key = IMPORT_MODES.includes(mode) ? mode : '';
+    if (key) {
+      const modes = this.#importModes();
+      modes[key] = at;
+      this.store.setConfig('workspaceModesOnce', modes);
+    }
     return at;
   }
   pendingSync() {
@@ -149,11 +160,24 @@ export class WorkspaceRunner {
   }
   clearSyncRequest() { this.store.setConfig('workspaceRequest', null); }
 
-  // ---- 墓碑 origin 守卫 ----
+  // 读取仍有效的模式标记（读到就丢弃过期项，避免陈旧标记永久横跳）
+  #importModes() {
+    const saved = this.store.getConfig('workspaceModesOnce');
+    const savedModes = saved && typeof saved === 'object' ? saved : {};
+    const modes = {};
+    const now = Date.now();
+    for (const key of IMPORT_MODES) {
+      const at = Number(savedModes[key]) || 0;
+      if (at > 0 && now - at < MODE_TTL_MS) modes[key] = at;
+    }
+    return modes;
+  }
+
+  // ---- 快照 origin 守卫（墓碑 / 模式化导入共用）----
   // 可信站点 = 控制台保存的 origin（config.origin），未配置时用默认站点。
   // 带 origin 的快照按主机名比对（忽略协议差异）；回环/私网/mock 一律不可信。
   // 空 origin = 库调用/旧测试路径，保持旧行为（浏览器推送总带 origin）。
-  #tombstoneOriginTrusted(raw) {
+  #snapshotOriginTrusted(raw) {
     const text = String(raw == null ? '' : raw).trim();
     if (!text) return true;
     let host = '';
@@ -212,6 +236,8 @@ export class WorkspaceRunner {
     const result = {
       imported: 0, updated: 0, revived: 0, finished: 0, tombstoned: 0,
       unsupported: 0, records: 0, requeued: 0, nativeSkipped: 0, skipped: false,
+      additive: false, doneSync: false, originSkipped: false,
+      skippedExisting: 0, doneMarked: 0, completeResent: 0,
     };
     const config = this.getConfig();
     if (!config.autoImport) {
@@ -224,6 +250,17 @@ export class WorkspaceRunner {
       result.reason = '快照不可读（油猴未能读取 workspace-gpt），只更新镜像';
       this.store.setConfig('workspaceLastImport', { at: Date.now(), ...result });
       return result;
+    }
+
+    // 模式化导入（补抓新任务 / 完成同步·双向）：一次性标记，只在可读快照上消费。
+    // 两种模式都只对可信站点 origin 生效；mock/他站应答只镜像、不消费标记（按钮可重试）。
+    const modes = this.#importModes();
+    const modeOriginAllowed = this.#snapshotOriginTrusted(snapshot.origin);
+    const additive = Number(modes.additive) > 0 && modeOriginAllowed;
+    const doneSync = Number(modes.doneSync) > 0 && modeOriginAllowed;
+    const modeActive = additive || doneSync;
+    if ((Number(modes.additive) > 0 || Number(modes.doneSync) > 0) && !modeOriginAllowed) {
+      result.originSkipped = true;
     }
 
     const seenJobs = new Set();
@@ -242,6 +279,21 @@ export class WorkspaceRunner {
       const finished = isWorkspaceJobFinished(rec);
       const row = this.store.getWorkspaceJob(rec.task);
       if (row && row.origin === 'daemon') { result.nativeSkipped += 1; continue; }
+      if (modeActive && row) {
+        // 完成同步：站点记录确认完成 → 已有 pending/failed 行标 done（其它字段不动）
+        if (doneSync && finished && (row.state === 'pending' || row.state === 'failed')) {
+          this.store.updateWorkspaceJob(rec.task, {
+            state: 'done', error: '', finishedAt: Number(rec.finishAt) || Date.now(),
+            siteProgress: rec.progress, siteCreateAt: rec.createAt, siteFinishAt: rec.finishAt,
+            progress: { ...rec.progress, fromRecord: true },
+          });
+          result.doneMarked += 1;
+        } else {
+          result.skippedExisting += 1;
+        }
+        continue;
+      }
+      if (!row && doneSync && !additive) continue; // 只按完成同步：未见记录不补
       if (!row) {
         this.store.addWorkspaceJob({
           task: rec.task,
@@ -299,6 +351,21 @@ export class WorkspaceRunner {
       const row = this.store.getWorkspaceJob(job.task);
       if (row && row.origin === 'daemon') { result.nativeSkipped += 1; continue; }
       const finished = isWorkspaceJobFinished(job);
+      if (modeActive && row) {
+        // 完成同步：站点队列判定已完成 → 已有 pending/failed 行标 done（只动完成状态）
+        if (doneSync && finished && (row.state === 'pending' || row.state === 'failed')) {
+          this.store.updateWorkspaceJob(job.task, {
+            state: 'done', error: '', finishedAt: Number(job.finishAt) || Date.now(),
+            siteProgress: job.progress, siteCreateAt: job.createAt, siteFinishAt: job.finishAt,
+            progress: row.progress || { finished: job.progress.total, total: job.progress.total, error: job.progress.error },
+          });
+          result.doneMarked += 1;
+        } else {
+          result.skippedExisting += 1;
+        }
+        continue;
+      }
+      if (!row && doneSync && !additive) continue; // 只按完成同步：未见任务不补
       if (finished) {
         if (row && row.state !== 'running' && row.state !== 'done') {
           this.store.updateWorkspaceJob(job.task, {
@@ -371,7 +438,8 @@ export class WorkspaceRunner {
     }
 
     // 3) 站点顺序 → site 行 sortOrder；daemon 原生行保留当前槽位
-    if (!snapshot.truncated) {
+    // 模式化导入（补抓/完成同步）不重排——只加/只对齐，绝不搅动现有顺序
+    if (!snapshot.truncated && !modeActive) {
       const rows = this.store.listWorkspaceJobs();
       const siteRows = rows.filter((row) => row.origin !== 'daemon');
       const siteByTask = new Map(siteRows.map((row) => [row.task, row]));
@@ -398,11 +466,31 @@ export class WorkspaceRunner {
       }
     }
 
+    // 3.5) 完成同步（双向）的写回方向：daemon 里 done 的站点行重发 complete op
+    // （站点侧幂等应用；浏览器离线时挂在 ops 队列，之后领取——事故窗口期漏写的完成状态由此补齐）
+    if (doneSync && modeOriginAllowed) {
+      for (const row of this.store.listWorkspaceJobs()) {
+        if (row.origin === 'daemon' || row.state !== 'done') continue;
+        const progress = row.progress || {};
+        const opId = this.#queueOpForRow('complete', row, {
+          state: 'done', description: row.description,
+          progress: {
+            finished: Number(progress.finished) || 0,
+            error: 0,
+            total: Number(progress.total) || 0,
+          },
+          finishAt: Number(row.finishedAt) || Date.now(),
+        });
+        if (opId) result.completeResent += 1;
+      }
+    }
+
     // 4) 站点已删除的任务 → 墓碑；记录/待写回/daemon 原生任务不墓碑
     // 墓碑 origin 守卫（2026-10-23 修复：e2e/测试页面推来的可读快照曾把 500+ site 任务打成 ignored）：
     // 带着与可信站点不匹配的 origin（mock/回环/私网/任意他站）的快照只镜像、绝不墓碑；
     // 空 origin 走旧行为（浏览器推送总带 origin；空 origin 只出现在库调用/旧测试）。
-    const tombstoneAllowed = !snapshot.truncated && this.#tombstoneOriginTrusted(snapshot.origin);
+    // 模式化导入不做墓碑——补抓/完成同步绝不删改现有队列。
+    const tombstoneAllowed = !snapshot.truncated && !modeActive && this.#snapshotOriginTrusted(snapshot.origin);
     if (tombstoneAllowed) {
       const protectedTasks = new Set([...seenJobs, ...seenRecords, ...nativeTasks, ...this.store.workspaceOpTasks()]);
       for (const row of this.store.listWorkspaceJobs()) {
@@ -416,8 +504,30 @@ export class WorkspaceRunner {
       result.tombstoneSkipped = true;
     }
 
+    // 模式标记是一次性的：激活的模式本次已执行（origin 可信）→ 消费掉；被 origin 拦则保留等可信推送；
+    // 全部过期 → 顺手清掉陈旧配置
+    if (additive && doneSync) {
+      result.additive = true;
+      result.doneSync = true;
+    } else if (additive) {
+      result.additive = true;
+    } else if (doneSync) {
+      result.doneSync = true;
+    }
+    const rawModes = this.store.getConfig('workspaceModesOnce');
+    const rawModeKeys = rawModes && typeof rawModes === 'object'
+      ? IMPORT_MODES.filter((k) => Number(rawModes[k]) > 0) : [];
+    if (rawModeKeys.length > 0) {
+      if (modeActive || Object.keys(modes).length === 0) this.store.setConfig('workspaceModesOnce', {});
+    }
+
     this.store.setConfig('workspaceLastImport', { at: Date.now(), origin: snapshot.origin, ...result });
-    this.log.log(`[workspace] 快照导入：新增 ${result.imported} / 记录 ${result.records} / 更新 ${result.updated} / 重新入队 ${result.requeued} / 站点已完成 ${result.finished} / 墓碑 ${result.tombstoneSkipped ? `${result.tombstoned}（origin 跳过）` : result.tombstoned} / 不可执行 ${result.unsupported} / 原生保留 ${result.nativeSkipped} / origin ${snapshotOriginLabel(snapshot.origin)}`);
+    if (modeActive) {
+      const label = [additive ? '补抓导入' : '', doneSync ? '完成同步' : ''].filter(Boolean).join(' + ');
+      this.log.log(`[workspace] ${label}（origin ${snapshotOriginLabel(snapshot.origin)}）：新增 ${result.imported} / 记录新增 ${result.records} / 跳过已有 ${result.skippedExisting} / 站点已完成→done ${result.doneMarked} / 完成写回 ${result.completeResent} / 不可执行 ${result.unsupported}${result.originSkipped ? ' / origin 不可信（标记保留）' : ''}`);
+    } else {
+      this.log.log(`[workspace] 快照导入：新增 ${result.imported} / 记录 ${result.records} / 更新 ${result.updated} / 重新入队 ${result.requeued} / 站点已完成 ${result.finished} / 墓碑 ${result.tombstoneSkipped ? `${result.tombstoned}（origin 跳过）` : result.tombstoned} / 不可执行 ${result.unsupported} / 原生保留 ${result.nativeSkipped} / origin ${snapshotOriginLabel(snapshot.origin)}`);
+    }
     return result;
   }
 
