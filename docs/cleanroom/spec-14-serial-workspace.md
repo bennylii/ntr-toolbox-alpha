@@ -122,6 +122,12 @@
 - **原生任务隔离**：`origin='daemon'` 的行不被快照 jobs/records 覆盖状态或描述、不参与墓碑、不因站点排序丢失；`truncated=true` 时整轮排序/墓碑跳过。原生任务只通过 `/workspace/control {action:'add'}` 或控制台表单进入（§4.1）。
 - **执行**：`start(lane)` 起一条或两条 lane 循环，各取 `pending` 最小 `sortOrder,id`（排除同书与另一条 lane 已领）；同一 job 内章节/分段串行。暂停 = abort 当前 lane，当前 job 回 `pending`，已完成章/段由 progress/segcache 续跑；另一条 lane 不受影响。重启时 `running → pending`，运行器默认停止。
 - **失败**：`runBook` 有失败章 → job `failed`（可重试）；`uploaded>0` 的失败不会丢，重试只补未完成章。`stats.aborted` → `pending`。
+- **目录时效（文库更新，2026-10-23 记录）**：任务串只是「选择器快照」，**目录在执行开始时现场获取**——`getNovel`/`getWenku` + `getTranslateTasks`（含各卷 toc）→ `planTargets`：
+  - **排队中（pending）更新文库**：开跑时能看到新增章。web 任务按**当前目录索引**切片 `items.slice(startIndex, endIndex)`（新增/删除章会让区间索引漂移）；`level=normal` 只翻无译文、`expire` 翻无译文或 `glossaryUuid` 已变的章。文库单卷任务（`wenku/{id}/{卷ID}`）**忽略区间、整卷跑**，卷内新增章会被带上。爬虫任务（`useBrowserCrawler=true`）在取目录前先 `beforeBook` 把源站元数据/目录写回站点。
+  - **卷 ID 失效**：任务串 pin 死 `volumeId`，文库重建换 ID 后运行时按 `task.volumeId !== opt.volumeId` 过滤得 **0 目标 → 任务以 `done`（0 章）收尾且不报错**（日志「计划 0 章」可辨）；新增卷不会被旧任务顺带覆盖，需要站点队列里出现新任务条目（正常导入自动入队，或「从站点抓取新任务」补抓）。
+  - **运行中（running）更新**：目录在开始时一次性规划，运行中新增的章不在本次计划；完成后点「重试」（done 行可重试）重新现场拉目录，按 `level` + 断点（同 `glossaryUuid` 的 `progress.state==='done'` 章跳过）+ 站点「已有当前术语表译文」三层过滤，只补缺口章。
+  - **快照同步侧不受影响**：文库更新不改站点 `workspace-gpt` 任务条目（`task`/`createAt` 不变）→ 下次导入对已有行是 no-op（只刷新 `siteProgress/siteCreateAt`）；站点重建任务（`createAt` 变新）→ revive/重新入队；站点删除任务 → 同步墓碑（进度保留，可恢复）；新增条目 → 正常导入/补抓。
+  - **done 行不自动重跑**：文库更新后需手动「重试」。
 - **操作**：
   - `retry`（failed/ignored → pending，可选 `top` 置顶）、`retry-all`（本地 **failed 与 ignored** 一起重置为 pending，可选 `top` 全部置顶 + 一条 `retry-all` 写回）、`delete`（运行中拒绝）、`clear-done`、
   - `move-top/move-bottom`、`move-up/move-down`；
