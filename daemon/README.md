@@ -131,8 +131,8 @@ node daemon/index.mjs forget    <bookKey>
   - 目录：`daemon/work/<sessionId>/`（已 gitignore）；通用会话（未绑书）没有工作区。
 - **审批**：默认 manual —— 标记 `requiresApproval` 的工具（写术语表/回滚/改规则与提示词等）会挂起为 decision，CLI 里 y/N 确认；`--auto` 跳过审批（等价 auto 模式）。追问（`ask_user`）同样是 decision。
 - **工具（A1–A3）**：
-  - 只读（自动）：`list_books`、`book_status`、`read_book`（按行窗口）、`read_translations`（对齐对窗口）、**`list_chapters`（章节目录：章数/chapterId/标题/卷归属/原文时间/书籍更新时间；文库可按 `volumeId` 过滤；只取目录不抓整本）**、**`read_chapter`（单章原文+译文按段对齐：缺译处空串、空段保留、段号 `n` 从 1 起；只请求该章、`sync:false`、不写库不写站点）**、`list_proposals`、`list_snapshots`、`quality_report`、`list_warnings`（读落库的质检警告：摘要+明细+证据）、`list_skills`、`read_skill`、`export_glossary`、`export_lg_source`（站点原文 → LG 纯文本+清单）；
-  - 执行（需审批）：`run_translate`（补翻并上传译文）、`run_glossary`（术语管线，可能直写）、`run_check`（只读质检，自动）；
+  - 只读（自动）：`list_books`、`book_status`、`read_book`（按行窗口）、`read_translations`（对齐对窗口）、**`list_chapters`（章节目录：章数/chapterId/标题/卷归属/原文时间/书籍更新时间；文库可按 `volumeId` 过滤；只取目录不抓整本）**、**`read_chapter`（单章原文+译文按段对齐：缺译处空串、空段保留、段号 `n` 从 1 起；只请求该章、`sync:false`、不写库不写站点；原文为空返回 `sourceEmpty:true` + 同步提示）**、`list_proposals`、`list_snapshots`、`quality_report`、`list_warnings`（读落库的质检警告：摘要+明细+证据）、`list_skills`、`read_skill`、`export_glossary`、`export_lg_source`（站点原文 → LG 纯文本+清单）；
+  - 执行（需审批）：`run_translate`（补翻并上传译文）、`run_glossary`（术语管线，可能直写）、`run_check`（只读质检，自动）、**`sync_source`（官方爬虫同步源站原文：`scope=meta` 目录仅追加 / `scope=chapter` 单章正文；`force=true` 覆盖已有源文；只写原文不翻译；书锁 + 共享爬虫锁；空章节拒绝写入；失败不回退站点服务端同步）**；
   - 写入（需审批）：`glossary_apply`（快照+全量替换+回读校验）、`glossary_rollback`（回滚前自动再存快照）、`import_glossary`（LG JSON；regex 条目入本地规则且默认禁用）、`import_lg_result`（LG 译文结果导入 GPT 端，preview=完整校验报告）；`set_rule`/`delete_rule`、`set_prompt`；`close_proposal` 为本地状态、自动执行；
   - 交互：`doing`（进度）、`ask_user`（追问）。
 - **单队列**：执行类工具与 `/run` 共用进程内 FIFO（同一时刻只跑一个 runBook），不会和浏览器/其它会话抢同一本书。

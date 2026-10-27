@@ -2,9 +2,25 @@
 
 All notable changes 按版本记录；版本号跟随油猴脚本 `@version`。
 
-## 未发布（daemon v0.8.0-alpha.14）
+## 未发布（daemon v0.8.0-alpha.15）
 
-本轮只改 daemon（油猴脚本未改）：**EPUB 译文导入**——控制台「导入 LG 译文」面板现在直接收 `.epub`。
+本轮只改 daemon（油猴脚本未改）：Agent 新增 **`sync_source`** 写工具（官方爬虫同步源站原文）。
+
+### 功能
+
+- **`sync_source({book, scope, chapterId?, force?})`**（Agent 写工具，需审批）：站点原文为空/目录缺章时，用官方爬虫（外部 auto-novel GPL crawler，运行时动态加载）抓源站并写回站点——**只同步原文，不翻译不上传译文**。`scope=meta`：抓源站元数据写目录（非 sync 语义：仅追加、已有条目变化拒绝、空目录拒绝）；`scope=chapter`：抓单章正文写回（`force=false` 默认：站点已有源文则返回 `exists` 跳过不覆盖；`force=true`：先 PUT、404 再 POST，审批预览明示「会覆盖」）。守卫：仅 web 六源站；`scope=chapter` 必填 `chapterId`、`scope=meta` 禁传；爬虫未装配报配置指引。空章节（0 段）在写站点前拒绝（`crawler_empty_chapter`），写回 `error` 归一 `site_write_failed`，**不静默回退站点服务端同步**。
+- **并发安全**：执行时取同书**书锁**（holder 角色 `agent-sync`，与翻译/其它运行器互斥，`finally` 释放）；`CrawlerService` 新增**共享爬虫锁 `runExclusive()`**——工作区 `prepareBook`/`prepareChapter` 与 Agent 的 `syncMeta`/`syncChapter`/`getMetadata`/`getChapter` 全部串行进入（官方爬虫不保证可重入）；工作区 lane 自己的 `#withCrawlerLock` 保留（双保险）。
+- **`read_chapter` 配套提示**：返回新增 `sourceEmpty`（原文段数 0 或全空白段）与 `hint`（指引调 `sync_source` 后重读）；工具描述同步补充「读 → 发现空 → sync_source → 重读 → 必要时 run_translate」闭环。`read_chapter` 仍严格只读（`sync:false` 不变）。
+- `index.mjs`：Agent `ctx.deps` 注入 `crawler`（现有 `crawlerService` 实例）。
+
+### 测试
+
+- `agent-test` 34→**46/0**（sync_source 段：单章 created/exists/写回 error、meta updated、空章节拒绝、六源站与参数守卫、爬虫未装配、书锁冲突不发起抓取、异常后锁释放、需审批 + preview 只读本地状态不触发抓取；read_chapter 段：`sourceEmpty` 空数组/全空白判据与非空回归）。
+- 回归：`crawler-test` 12/0、`workspace-test` 59/0、`locks-test` 18/0、`daemon-test` 206/1（1 例基线既有）、`.e2e-workspace-gui` **93/93**。
+
+## 未发布（daemon v0.8.0-alpha.15）
+
+本轮只改 daemon（油猴脚本未改）：Agent 新增 **`sync_source`** 写工具（官方爬虫同步源站原文）。
 
 ### 功能
 

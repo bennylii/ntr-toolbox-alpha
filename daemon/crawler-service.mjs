@@ -73,6 +73,11 @@ const requestUrl = (input) => {
 };
 
 export class CrawlerService {
+  // 共享爬虫锁：官方爬虫不保证可重入（浏览器通道/共享状态），所有抓取入口串行进入。
+  // 工作区钩子（prepareBook/prepareChapter）与 Agent sync_source（syncMeta/syncChapter）共用；
+  // 工作区 lane 自己的 #withCrawlerLock 保留（双保险无害，语义不变）。
+  #chain = Promise.resolve();
+
   constructor({ store, proxyFetch, browserBridge = null, log = console, repoRoot = '' }) {
     this.store = store;
     this.proxyFetch = typeof proxyFetch === 'function' ? proxyFetch : ((...args) => globalThis.fetch(...args));
@@ -228,25 +233,48 @@ export class CrawlerService {
     try { return await fn(); } finally { restore(); }
   }
 
-  async getMetadata(providerId, novelId) {
+  // 临界区执行：抓取 + 写回站点在同一临界区里完成，避免与其它路径交错。
+  runExclusive(fn) {
+    const run = this.#chain.then(fn, fn);
+    this.#chain = run.then(() => {}, () => {});
+    return run;
+  }
+
+  async #getMetadataRaw(providerId, novelId) {
     await this.ensureLoaded();
     const crawler = this.#makeCrawler();
     return this.#withPixivShim(() => crawler.getMetadata(providerId, novelId));
   }
 
-  async getChapter(providerId, novelId, chapterId) {
+  async #getChapterRaw(providerId, novelId, chapterId) {
     await this.ensureLoaded();
     const crawler = this.#makeCrawler();
     return this.#withPixivShim(() => crawler.getChapter(providerId, novelId, chapterId));
   }
 
-  // ---- 工作区回调 ----
-  async prepareBook({ parsed, book, client, signal, log }) {
+  async getMetadata(providerId, novelId) {
+    return this.runExclusive(() => this.#getMetadataRaw(providerId, novelId));
+  }
+
+  async getChapter(providerId, novelId, chapterId) {
+    return this.runExclusive(() => this.#getChapterRaw(providerId, novelId, chapterId));
+  }
+
+  // ---- 工作区回调（入口即临界区；内部一律走 *Raw，防嵌套死锁）----
+  async prepareBook(args) {
+    return this.runExclusive(() => this.#prepareBookLocked(args));
+  }
+
+  async prepareChapter(args) {
+    return this.runExclusive(() => this.#prepareChapterLocked(args));
+  }
+
+  async #prepareBookLocked({ parsed, book, client, signal, log }) {
     if (!book || book.kind !== 'web' || !parsed || !parsed.useBrowserCrawler) return { ok: true };
     if (signal && signal.aborted) throw Object.assign(new Error('aborted'), { name: 'AbortError' });
     try {
       logEntry(log, 'crawler', `抓取源站元数据：${parsed.providerId}/${parsed.novelId}`);
-      const meta = await this.getMetadata(parsed.providerId, parsed.novelId);
+      const meta = await this.#getMetadataRaw(parsed.providerId, parsed.novelId);
       logEntry(log, 'crawler', `源站目录 ${Array.isArray(meta.toc) ? meta.toc.length : 0} 章，写入站点…`);
       const result = await writeNovelMetadata({
         client,
@@ -268,12 +296,16 @@ export class CrawlerService {
   }
 
   async prepareChapter({ parsed, target, book, client, signal, log, chapterIndex, chaptersTotal }) {
+    return this.#prepareChapterLocked({ parsed, target, book, client, signal, log, chapterIndex, chaptersTotal });
+  }
+
+  async #prepareChapterLocked({ parsed, target, book, client, signal, log, chapterIndex, chaptersTotal }) {
     if (!book || book.kind !== 'web' || !parsed || !parsed.useBrowserCrawler) return { sync: false };
     if (signal && signal.aborted) throw Object.assign(new Error('aborted'), { name: 'AbortError' });
     const label = target && (target.titleJp || target.chapterId) || '';
     try {
       logEntry(log, 'crawler', `抓取章节 ${chapterIndex + 1}/${chaptersTotal}：${label}`);
-      const chapter = await this.getChapter(parsed.providerId, parsed.novelId, target.chapterId);
+      const chapter = await this.#getChapterRaw(parsed.providerId, parsed.novelId, target.chapterId);
       const paragraphs = Array.isArray(chapter && chapter.paragraphs) ? chapter.paragraphs : [];
       if (paragraphs.length === 0) throw new Error('源站章节为空');
       const result = await writeChapterSource({
@@ -296,6 +328,30 @@ export class CrawlerService {
       logEntry(log, 'crawler', `${label}：浏览器爬虫失败，回退站点服务端同步（${message}）`, 'warn');
       return { sync: true };
     }
+  }
+
+  // ---- Agent sync_source：单章原文同步（抓 + 写回一个临界区；失败不静默回退）----
+  async syncChapter({ providerId, novelId, chapterId, client, force = false }) {
+    return this.runExclusive(async () => {
+      const chapter = await this.#getChapterRaw(providerId, novelId, chapterId);
+      const paragraphs = Array.isArray(chapter && chapter.paragraphs) ? chapter.paragraphs : [];
+      // 空段落绝不写站点：宁可失败也不能把源站章节清空成 0 段
+      if (paragraphs.length === 0) {
+        throw Object.assign(new Error('源站章节为空（0 段），拒绝写入站点'), { code: 'crawler_empty_chapter' });
+      }
+      const result = await writeChapterSource({ client, providerId, novelId, chapterId, paragraphs, force: force === true });
+      return { paragraphs: paragraphs.length, ...result };
+    });
+  }
+
+  // ---- Agent sync_source：元数据/目录同步（非 sync 模式语义：仅追加、空目录拒绝）----
+  async syncMeta({ providerId, novelId, client }) {
+    return this.runExclusive(async () => {
+      const meta = await this.#getMetadataRaw(providerId, novelId);
+      const tocCount = Array.isArray(meta && meta.toc) ? meta.toc.length : 0;
+      const result = await writeNovelMetadata({ client, providerId, novelId, meta, sync: false });
+      return { tocCount, ...result };
+    });
   }
 }
 

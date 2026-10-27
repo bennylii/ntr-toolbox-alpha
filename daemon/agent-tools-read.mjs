@@ -167,7 +167,8 @@ export function createReadTools({ store, engine, makeClient, log = console, text
     {
       name: 'read_chapter',
       description: '读取某一章的原文与译文（按段落对齐：jp = 日文原文，zh = 该译者的译文，未译处为空串）。'
-        + '只读单章，不抓整本；用 offset/limit/maxChars 控制返回体积。段号 n 从 1 开始，可直接引用。',
+        + '只读单章，不抓整本；用 offset/limit/maxChars 控制返回体积。段号 n 从 1 开始，可直接引用。'
+        + '原文为空（sourceEmpty=true）且是 web 六源站时，可调 sync_source(scope=chapter) 同步原文后再读。',
       parameters: {
         type: 'object',
         properties: {
@@ -208,6 +209,8 @@ export function createReadTools({ store, engine, makeClient, log = console, text
         }
         const glossaryId = dto.glossaryId == null ? '' : String(dto.glossaryId);
         const oldGlossaryId = dto.oldGlossaryId == null ? '' : String(dto.oldGlossaryId);
+        // 空原文判据：段数为 0，或所有段落都是空白（站点未同步源文的典型表现）
+        const sourceEmpty = jp.length === 0 || jp.every((p) => String(p == null ? '' : p).trim() === '');
         return {
           book: book.key,
           chapterId,
@@ -222,6 +225,8 @@ export function createReadTools({ store, engine, makeClient, log = console, text
           // 站点同款判据：旧译文用的是当前术语表 = 已是最新译文
           translationCurrent: Boolean(oldGlossaryId) && oldGlossaryId === glossaryId,
           translatedParagraphs: zhList.filter((z) => typeof z === 'string' && z !== '').length,
+          sourceEmpty,
+          ...(sourceEmpty ? { hint: '站点原文为空；web 六源站可调 sync_source(scope=chapter) 同步原文后重读' } : {}),
           paragraphs: window,
         };
       },

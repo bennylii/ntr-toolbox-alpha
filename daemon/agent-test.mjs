@@ -513,6 +513,143 @@ console.log('== Agent：章节级只读工具（list_chapters / read_chapter；�
   });
 }
 
+console.log('== Agent：sync_source（假 crawler + 假 client；书锁/守卫/审批） ==');
+{
+  const { createWriteTools } = await imp('agent-tools-write.mjs');
+  const localStore = store;
+  localStore.upsertBook({ key: 'web:syosetu/book', kind: 'web', providerId: 'syosetu', novelId: 'book', origin: 'http://x', title: '测试书' });
+  localStore.upsertBook({ key: 'web:othersite/book', kind: 'web', providerId: 'othersite', novelId: 'book', origin: 'http://x', title: '' });
+  localStore.upsertBook({ key: 'wenku:book', kind: 'wenku', providerId: '', novelId: 'book', origin: 'http://x', title: '' });
+  const crawlerCalls = [];
+  const fakeCrawler = {
+    status: () => ({ effectiveTransport: 'direct', addonConnected: false }),
+    syncChapter: async (a) => { crawlerCalls.push(['syncChapter', a.chapterId, a.force]); return a.respond || { action: 'created', status: 200, paragraphs: 15 }; },
+    syncMeta: async () => { crawlerCalls.push(['syncMeta']); return { action: 'updated', tocCount: 12 }; },
+  };
+  const fakeClient = {};
+  const tools = createWriteTools();
+  const byName = new Map(tools.map((x) => [x.name, x]));
+  const syncSource = byName.get('sync_source');
+  const ctxBase = {
+    store: localStore,
+    deps: { engine: null, makeClient: () => fakeClient, crawler: fakeCrawler },
+  };
+  const run = async (args, ctx = ctxBase) => syncSource.execute(args, ctx);
+  const respondChapter = (action = 'created') => ({ action, status: 200, paragraphs: 15 });
+
+  await t('sync_source：单章 created（书锁取放、参数透传、返回结构）', async () => {
+    crawlerCalls.length = 0;
+    const r = await run({ book: 'web:syosetu/book', scope: 'chapter', chapterId: '450' });
+    assert.deepEqual(crawlerCalls, [['syncChapter', '450', false]]);
+    assert.equal(r.action, 'created');
+    assert.equal(r.changed, true);
+    assert.equal(r.paragraphs, 15);
+    assert.equal(r.force, false);
+    assert.equal(r.scope, 'chapter');
+    assert.ok(r.next.includes('read_chapter'));
+  });
+  await t('sync_source：exists 时 changed=false，不抛错', async () => {
+    const r = await run({ book: 'web:syosetu/book', scope: 'chapter', chapterId: '450', force: true }, {
+      ...ctxBase, deps: { ...ctxBase.deps, crawler: { ...fakeCrawler, syncChapter: async () => ({ action: 'exists', status: 400, paragraphs: 15 }) } },
+    });
+    assert.equal(r.action, 'exists');
+    assert.equal(r.changed, false);
+  });
+  await t('sync_source：写回 error → 抛 site_write_failed', async () => {
+    await assert.rejects(() => run({ book: 'web:syosetu/book', scope: 'chapter', chapterId: '1' }, {
+      ...ctxBase, deps: { ...ctxBase.deps, crawler: { ...fakeCrawler, syncChapter: async () => ({ action: 'error', status: 500, reason: 'boom' }) } },
+    }), /源文写入失败/);
+  });
+  await t('sync_source：meta 目录 updated（tocCount 透传）', async () => {
+    crawlerCalls.length = 0;
+    const r = await run({ book: 'web:syosetu/book', scope: 'meta' });
+    assert.deepEqual(crawlerCalls, [['syncMeta']]);
+    assert.equal(r.action, 'updated');
+    assert.equal(r.changed, true);
+    assert.equal(r.tocCount, 12);
+  });
+  await t('sync_source：爬虫空章节 → 拒绝（crawler_empty_chapter）', async () => {
+    const empty = Object.assign(new Error('源站章节为空（0 段），拒绝写入站点'), { code: 'crawler_empty_chapter' });
+    await assert.rejects(() => run({ book: 'web:syosetu/book', scope: 'chapter', chapterId: '1' }, {
+      ...ctxBase, deps: { ...ctxBase.deps, crawler: { ...fakeCrawler, syncChapter: async () => { throw empty; } } },
+    }), /源站章节为空/);
+  });
+  await t('sync_source：守卫——非六源站/文库/scope 非法/缺 chapterId/meta 带 chapterId', async () => {
+    await assert.rejects(() => run({ book: 'web:othersite/book', scope: 'chapter', chapterId: '1' }), /六源站/);
+    await assert.rejects(() => run({ book: 'wenku:book', scope: 'chapter', chapterId: '1' }), /六源站/);
+    await assert.rejects(() => run({ book: 'web:syosetu/book', scope: 'volume' }), /scope/);
+    await assert.rejects(() => run({ book: 'web:syosetu/book', scope: 'chapter' }), /chapterId/);
+    await assert.rejects(() => run({ book: 'web:syosetu/book', scope: 'meta', chapterId: '1' }), /不接受 chapterId/);
+  });
+  await t('sync_source：爬虫未装配 → crawler_unavailable', async () => {
+    await assert.rejects(() => run({ book: 'web:syosetu/book', scope: 'meta' }, {
+      ...ctxBase, deps: { engine: null, makeClient: () => fakeClient },
+    }), /爬虫服务未装配/);
+  });
+  await t('sync_source：书锁冲突 → 不发起抓取、报 lock-conflict', async () => {
+    const holder = `daemon:${process.pid}:translate:external`;
+    assert.equal(localStore.acquireLock('web:syosetu/book', holder), true);
+    try {
+      crawlerCalls.length = 0;
+      await assert.rejects(() => run({ book: 'web:syosetu/book', scope: 'chapter', chapterId: '450' }), /锁被占用/);
+      assert.deepEqual(crawlerCalls, [], '冲突时不应调用爬虫');
+    } finally {
+      localStore.releaseLock('web:syosetu/book', holder);
+    }
+  });
+  await t('sync_source：执行失败后书锁已释放（finally）', async () => {
+    const boom = Object.assign(new Error('抓取失败'), { code: 'crawler_fetch_failed' });
+    await assert.rejects(() => run({ book: 'web:syosetu/book', scope: 'chapter', chapterId: '1' }, {
+      ...ctxBase, deps: { ...ctxBase.deps, crawler: { ...fakeCrawler, syncChapter: async () => { throw boom; } } },
+    }), /抓取失败/);
+    assert.equal(localStore.acquireLock('web:syosetu/book', `daemon:${process.pid}:translate:probe`), true, '锁应已释放');
+    localStore.releaseLock('web:syosetu/book', `daemon:${process.pid}:translate:probe`);
+  });
+  await t('sync_source：需要审批；preview 只读本地状态（不调爬虫）', async () => {
+    assert.ok(syncSource.requiresApproval);
+    crawlerCalls.length = 0;
+    const p = await syncSource.preview({ book: 'web:syosetu/book', scope: 'chapter', chapterId: '450', force: true }, ctxBase);
+    assert.deepEqual(crawlerCalls, [], 'preview 不应触发抓取');
+    assert.equal(p.overwrite, true);
+    assert.equal(p.scope, 'chapter');
+    assert.equal(p.crawler.transport, 'direct');
+    assert.ok(String(p.warn).includes('覆盖'));
+    const pm = await syncSource.preview({ book: 'web:syosetu/book', scope: 'meta' }, ctxBase);
+    assert.ok(String(pm.action).includes('仅追加'));
+  });
+  await t('read_chapter：sourceEmpty 判据与提示（空数组/全空白段）', async () => {
+    const { createReadTools } = await imp('agent-tools-read.mjs');
+    const reader = createReadTools({ store: localStore, engine: null, makeClient: () => ({
+      getChapterCatalog: async () => ({ bookUpdatedAt: null, chapters: [] }),
+      getChapterTask: async (book, chapterId) => {
+        if (chapterId === 'empty') return { paragraphJp: [], oldParagraphZh: [], glossaryId: 'g', oldGlossaryId: null };
+        if (chapterId === 'blank') return { paragraphJp: ['', '  '], oldParagraphZh: [], glossaryId: 'g', oldGlossaryId: null };
+        return { paragraphJp: ['原文'], oldParagraphZh: [], glossaryId: 'g', oldGlossaryId: null };
+      },
+    }), log: quiet });
+    const readChapter = new Map(reader.map((x) => [x.name, x])).get('read_chapter');
+    const empty = await readChapter.execute({ book: 'web:syosetu/book', chapterId: 'empty' }, { deps: { engine: null } });
+    assert.equal(empty.sourceEmpty, true);
+    assert.ok(empty.hint.includes('sync_source'));
+    const blank = await readChapter.execute({ book: 'web:syosetu/book', chapterId: 'blank' }, { deps: { engine: null } });
+    assert.equal(blank.sourceEmpty, true);
+    const full = await readChapter.execute({ book: 'web:syosetu/book', chapterId: 'c1' }, { deps: { engine: null } });
+    assert.equal(full.sourceEmpty, false);
+    assert.equal(full.hint, undefined);
+  });
+  await t('read_chapter：非空原文仍 sync:false（回归）', async () => {
+    const calls2 = [];
+    const { createReadTools } = await imp('agent-tools-read.mjs');
+    const reader = createReadTools({ store: localStore, engine: null, makeClient: () => ({
+      getChapterCatalog: async () => ({ bookUpdatedAt: null, chapters: [] }),
+      getChapterTask: async (...a) => { calls2.push(a); return { paragraphJp: ['あ'], oldParagraphZh: [], glossaryId: 'g', oldGlossaryId: null }; },
+    }), log: quiet });
+    const readChapter = new Map(reader.map((x) => [x.name, x])).get('read_chapter');
+    await readChapter.execute({ book: 'web:syosetu/book', chapterId: 'c1' }, { deps: { engine: null } });
+    assert.ok(JSON.stringify(calls2[0][4]).includes('"sync":false'));
+  });
+}
+
 console.log(`\n通过 ${pass}，失败 ${fail}`);
 store.close();
 process.exit(fail === 0 ? 0 : 1);
