@@ -577,6 +577,24 @@ export function buildChapterParagraphs({ epubParas, jp, bridge, minCoverage = 0.
   if (contentIdx.length === 0) return fail('站点该章原文没有非空段落');
 
   const bridgeList = Array.isArray(bridge) ? bridge.map((p) => String(p == null ? '' : p)) : [];
+
+  // 无桥接直铺：站点该章还没有任何译文（bridge 全空，长度可能是 0 也可能是 [空串×n]）时
+  // 没有旧译可定位。但若 EPUB 非空段数与站点原文非空段数完全相等，说明两者是同一渲染来源
+  // ——按序 1:1 铺进非空槽位（空段槽位保持空，满足站点契约），不需要桥接猜测。
+  // 数量对不上、或 bridge 非全空但长度不符（真拆行异常）仍然拒绝（不猜）。
+  const epubContent = paras.filter((p) => p.trim() !== '');
+  const bridgeAllEmpty = bridgeList.every((t) => t.trim() === '');
+  const bridgeUsable = bridgeList.length === total && !bridgeAllEmpty;
+  if (bridgeAllEmpty) {
+    if (epubContent.length !== contentIdx.length) {
+      return fail(`站点该章还没有译文且 EPUB 段数对不上（EPUB 非空 ${epubContent.length} / 站点原文非空 ${contentIdx.length}，无法定位）`);
+    }
+    const paragraphsZhDirect = new Array(total).fill('');
+    for (let k = 0; k < contentIdx.length; k += 1) paragraphsZhDirect[contentIdx[k]] = epubContent[k];
+    stats.matched = contentIdx.length;
+    stats.coverage = 1;
+    return { status: 'ok', paragraphsZh: paragraphsZhDirect, reason: '', stats };
+  }
   if (bridgeList.length !== total) return fail('站点该章现有译文与原文段落数不一致（无法定位）');
 
   const slotTexts = contentIdx.map((i) => bridgeList[i]);
@@ -707,10 +725,8 @@ export async function prepareEpubImport({
     const bridge = Array.isArray(dto.oldParagraphZh) ? dto.oldParagraphZh.map((x) => String(x == null ? '' : x)) : [];
     // 回读全书清单用：跳过章的站点现有译文就是 mode=zh 导出的块内容，原样保留（长度与 jp 不符也不影响回读）
     const bridgeLines = bridge.some((l) => l.trim() !== '') ? bridge : null;
-    if (bridge.length !== jp.length) {
-      chapters.push({ ...base, status: 'skip', reason: '站点该章现有译文与原文段落数不一致（无法定位）', stats: {}, bridgeLines });
-      continue;
-    }
+    // 桥接长度不符不再在此直接跳过：bridge 全空（该章没译过）时 buildChapterParagraphs
+    // 还能走「无桥接直铺」（EPUB 非空段数 = 原文非空段数 → 按序铺位），对不上它自会拒绝。
     const built = buildChapterParagraphs({ epubParas: epubItem.paragraphs, jp, bridge, minCoverage, floor, gap });
     if (built.status === 'skip') {
       chapters.push({ ...base, status: 'skip', reason: built.reason, stats: built.stats, bridgeLines });

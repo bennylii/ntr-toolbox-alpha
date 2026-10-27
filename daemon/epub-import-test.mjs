@@ -327,6 +327,26 @@ section('buildChapterParagraphs：槽位铺回 / 空段模式 / 并段 / 拒绝'
   const r4 = buildChapterParagraphs({ epubParas: ['新译的第一段内容'], jp, bridge: null });
   ok('无桥接跳过', r4.status === 'skip');
 
+  // 无桥接直铺：站点该章没译过（bridge 全空/0 段），但 EPUB 非空段数与原文非空段数完全相等
+  // → 按序 1:1 铺进非空槽位（hameln 5 个未译章的真机场景：74/74、52/52…全对上）
+  const r4a = buildChapterParagraphs({ epubParas: ['新译的第一段', '新译的第二段', '新译的第三段', '新译的第四段'], jp, bridge: [] });
+  ok('无桥接全覆盖直铺 ok', r4a.status === 'ok');
+  ok('直铺命中非空槽位', r4a.paragraphsZh[0] === '新译的第一段' && r4a.paragraphsZh[2] === '新译的第二段' && r4a.paragraphsZh[3] === '新译的第三段' && r4a.paragraphsZh[4] === '新译的第四段');
+  ok('直铺空段槽位保持空', r4a.paragraphsZh[1] === '');
+  ok('直铺覆盖率 1', r4a.stats.coverage === 1);
+
+  // bridge 全空但长度与 jp 一致（oldParagraphZh 是 [null×5] 之类）→ 同样直铺
+  const r4b = buildChapterParagraphs({ epubParas: ['新译的第一段', '新译的第二段', '新译的第三段', '新译的第四段'], jp, bridge: ['', '', '', '', ''] });
+  ok('bridge 全空数组同走直铺', r4b.status === 'ok' && r4b.paragraphsZh[0] === '新译的第一段');
+
+  // 无桥接且数量对不上 → 仍然拒绝（不猜），理由说明两侧段数
+  const r4c = buildChapterParagraphs({ epubParas: ['只有一段'], jp, bridge: [] });
+  ok('无桥接数量不符拒绝', r4c.status === 'skip' && /还没有译文且 EPUB 段数对不上/.test(r4c.reason));
+
+  // bridge 长度不符但非全空（真拆行异常）→ 维持原语义拒绝
+  const r4d = buildChapterParagraphs({ epubParas: ['新译的第一段', '新译的第二段', '新译的第三段', '新译的第四段'], jp, bridge: ['旧译', '旧译'] });
+  ok('拆行异常（非空 bridge 长度不符）拒绝', r4d.status === 'skip' && /段落数不一致/.test(r4d.reason));
+
   // EPUB 该章是缺译占位 → 跳过
   const r5 = buildChapterParagraphs({ epubParas: ['GPT翻译缺失。'], jp, bridge });
   ok('缺译占位跳过', r5.status === 'skip');
