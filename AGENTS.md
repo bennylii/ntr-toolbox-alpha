@@ -45,6 +45,7 @@ check-pipeline.mjs / quality.mjs             质检 v2（七码判定 + warnings
 processors.mjs / presets/                    文本处理链（资源投影/保留段/替换表/标点；base 开关）
 preserve.mjs                                 内置保护预设（base/kag/renpy/rpgmaker/wolf + 用户规则合并）
 lg-align.mjs                                 LG 译文对齐（导出/校验/应用 + lg-import 队列 runner；含站点 mode=jp 整本导出格式自动对齐）
+epub-import.mjs                              EPUB 整本导入（内存解 ZIP → 分组锚点章对齐（卷首/尾段尾部多余条目进 extras）→ 段落对齐铺槽位；站点未译章无桥接直铺）
 ---- 调度与存储 ----
 llm-protocol.mjs            三协议请求形态唯一实现（completions / responses / anthropic-messages：端点归一/鉴权头/请求体/tools/响应解析/profile 参数）
 worker-pool.mjs             端点池（停用、poolEnabled/resolveWorkerId/resolveSelections、一次性迁移、/auth 与保存合并）
