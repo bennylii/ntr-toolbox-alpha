@@ -383,6 +383,22 @@ export function alignEpubChapters(epubItems, siteItems) {
         continue;
       }
     }
+    if (eContent.length > sContent.length && s === epubSegs.length - 1 && sContent.length > 0) {
+      // 尾段尾部多出来的条目（常见：EPUB 里站点目录没收的「后记/番外」）→ 跳过并上报。
+      // 只在最后一段且站点侧确有内容章时生效；多余的在尾部（从尾巴上剥离）。
+      // 安全性依赖后续逐章桥接对齐：若错位（多出的其实在中间），章内桥接/直铺会因
+      // 段数或相似度对不上而低覆盖跳过，不会错传。
+      const diff = eContent.length - sContent.length;
+      const rest = eContent.slice(0, sContent.length);
+      const tail = eContent.slice(eContent.length - diff);
+      if (tail.length === diff) {
+        for (const ei of tail) {
+          extras.push({ epubIndex: ei, title: epub[ei].title || '', paragraphs: epub[ei].paragraphs.length, reason: '站点目录里没有对应章节（多出条目，已跳过）' });
+        }
+        pairUp(rest, sContent);
+        continue;
+      }
+    }
     errors.push(`第 ${s + 1} 段结构对不上：EPUB 有 ${eContent.length} 个正文章 / 站点有 ${sContent.length} 个可上传章（拒绝错位上传）`);
     // 一段失配后后续段的对齐基准已失效（EPUB 侧可能已无对应段），再循环只会产生
     // 「EPUB 有 0 个正文章」这类噪音——整本反正要拒绝，报第一处就够定位问题。

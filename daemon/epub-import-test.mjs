@@ -261,6 +261,44 @@ section('alignEpubChapters：分组锚点 / 首段多余条目 / 结构不符拒
     { chapterId: 'c3' },
   ]);
   ok('站点分组多出 = 结构不符拒绝（不猜）', r4.errors.length === 1 && r4.pairs.length === 0);
+
+  // 尾段尾部多出条目（EPUB 里站点目录没收的「后记/番外」）→ 尾巴剥离进 extras，其余正常配对
+  const r5 = alignEpubChapters([
+    { title: '第一卷', paragraphs: [] },
+    { title: '章1', paragraphs: ['a'] },
+    { title: '章2', paragraphs: ['b'] },
+    { title: '后记', paragraphs: ['后记正文'] },
+  ], [
+    { chapterId: '', titleJp: '第一卷' },
+    { chapterId: 'c1' }, { chapterId: 'c2' },
+  ]);
+  ok('尾段尾部多余条目降级 extras', r5.errors.length === 0 && r5.pairs.length === 2);
+  ok('后记登记在 extras', r5.extras.some((x) => x.epubIndex === 3 && /多出条目/.test(x.reason)));
+  ok('尾段配对正确（c1/c2）', eq(r5.pairs.map((p) => p.chapterId), ['c1', 'c2']));
+
+  // 尾段多出但不在尾部（夹在中间）：结构层面无法区分「尾部多余」与「中间插入」
+  //（该函数纯结构、无内容可比），按尾部剥离配对——与卷首多余分支同一启发式；
+  // 错位由下游兜底：已译章桥接相似度低 → 整章跳过；未译章直铺要求逐章非空段数全等。
+  const r6 = alignEpubChapters([
+    { title: '第一卷', paragraphs: [] },
+    { title: '章1', paragraphs: ['a'] },
+    { title: '插入章', paragraphs: ['插入正文'] },
+    { title: '章2', paragraphs: ['b'] },
+  ], [
+    { chapterId: '', titleJp: '第一卷' },
+    { chapterId: 'c1' }, { chapterId: 'c2' },
+  ]);
+  ok('尾段中间插入按尾剥配对（下游覆盖门槛兜底）', r6.errors.length === 0 && r6.pairs.length === 2);
+  ok('中间插入时尾部条目被剥进 extras（已知局限）', r6.extras.some((x) => x.epubIndex === 3));
+
+  // 尾段尾部多出但站点侧多（反向）→ 站点多出的内容章进 missing 语义（配对数量不足），
+  // 当前实现按结构不符拒绝——保持「不猜」
+  const r7 = alignEpubChapters([
+    { title: '章1', paragraphs: ['a'] },
+  ], [
+    { chapterId: 'c1' }, { chapterId: 'c2' },
+  ]);
+  ok('站点尾段多出 = 结构不符拒绝', r7.errors.length === 1 && r7.pairs.length === 0);
 }
 
 // ------------------------------------------------ 段落对齐 ----
