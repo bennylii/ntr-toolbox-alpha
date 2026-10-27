@@ -7,6 +7,7 @@ extensions/
 chrome-test-profile/
 chrome-measure-profile/
 chrome-e2e-profile/
+chrome-e2e-profile2/
 
 # 运行产物 / 日志 / 临时文件
 *.log

@@ -250,12 +250,60 @@ await t('convertSiteFormatLoose：折叠空行译文 → 折回契约行（空�
   assert.equal(conv.chapters[0].count, 6);
   assert.equal(conv.untranslated, 0);
 });
-await t('convertSiteFormatLoose：块数不一致 → 拒绝', () => {
+await t('convertSiteFormatLoose：块数不一致（译文比原文多）→ 拒绝', () => {
   const jp = siteFormat((ch) => ch.paragraphs, ['t2']);
-  const zh = collapseBlanks(siteFormat((ch) => translate(ch.paragraphs)));
-  const conv = convertSiteFormatLoose({ zhLines: zh, jpLines: jp, manifest: MANIFEST });
+  // 译文比原文多一块 = 中途错位（尾部缺失走 missing 分支，不进这个拒绝分支）
+  const zh = collapseBlanks(siteFormat((ch) => translate(ch.paragraphs), ['t2']));
+  const zhExtra = [...zh, '# 多出来的块', '', 'これは余分。'];
+  const conv = convertSiteFormatLoose({ zhLines: zhExtra, jpLines: jp, manifest: MANIFEST });
   assert.equal(conv.ok, false, JSON.stringify(conv));
   assert.ok(/块数不一致/.test(conv.reason), conv.reason);
+});
+await t('convertSiteFormatLoose：站点尾部新增章（译文没有）→ 已译章照常对齐，新章铺空行并上报', () => {
+  // 真实来路：LG 译文下载后站点又连载了新章 → 译文块数 < 原文块数
+  //（夹具：原文在 t3 后多出一个清单里没有的第 4 块——清单仍只含 t1/t2/t3）
+  const jp = siteFormat((ch) => ch.paragraphs, ['t2']);
+  const newCh = ['# 新章（站点新增）', '', 'あたらしい章。', '', 'おわり。', '', '', ''];
+  const jpWithNew = [...jp, ...newCh];
+  const zh = collapseBlanks(siteFormat((ch) => translate(ch.paragraphs), ['t2']));
+  const conv = convertSiteFormatLoose({ zhLines: zh, jpLines: jpWithNew, manifest: MANIFEST });
+  assert.equal(conv.ok, true, JSON.stringify(conv));
+  assert.equal(conv.chapters.length, 3, '清单 3 章全部对上');
+  assert.deepEqual(conv.lines, translate(splitResultLines(BUILT.text)), '已有译文不受新章影响');
+  assert.equal(conv.truncated, true, '上报 truncated（译文未覆盖全部原文块）');
+});
+await t('convertSiteFormatLoose：尾部新章落在清单内（清单比译文多章）→ 多余章铺空行、missing 上报', () => {
+  // 清单 3 章、译文只覆盖到 t2：t3 按无译文处理（verifyImport 会判「该章没有译文」跳过上传）
+  //（夹具：完整译文截到 t3 标题行——t3 只剩一个正文为空的标题块，等价于「译文耗尽」）
+  const jp = siteFormat((ch) => ch.paragraphs, ['t2']);
+  const zhFull = collapseBlanks(siteFormat((ch) => translate(ch.paragraphs), ['t2']));
+  const t3Title = zhFull.findIndex((l) => /^#\s.*章 三/.test(l));
+  assert.ok(t3Title > 0, '找到 t3 标题');
+  const zh = zhFull.slice(0, t3Title + 1);
+  const conv = convertSiteFormatLoose({ zhLines: zh, jpLines: jp, manifest: MANIFEST });
+  assert.equal(conv.ok, true, JSON.stringify(conv));
+  const t3 = conv.chapters.find((c) => c.chapterId === 't3');
+  assert.equal(t3.missing, true, JSON.stringify(t3));
+  assert.deepEqual(conv.lines.slice(10), ['', '', ''], 't3 铺空行');
+  assert.equal(conv.untranslated, 2, 't3 的 2 个非空段计入未译');
+});
+await t('convertSiteFormatLoose：countMismatch:skip —— 译者拆行章铺空行跳过，其余章照常', () => {
+  // 真实来路（Midnight Fur Reaper n8024hk）：个别章译者把一行拆成两行 → 该章非空行数差 1。
+  // 夹具：t2 译文多一行（拆行）；skip 模式下 t2 铺空行交 verifyImport 跳过，t1/t3 照常导入。
+  const jp = siteFormat((ch) => ch.paragraphs, ['t2']);
+  const zh = collapseBlanks(siteFormat((ch) => (ch.chapterId === 't2'
+    ? [...translate(ch.paragraphs).slice(0, 2), '　多出来的一行（译者拆行）。', ...translate(ch.paragraphs).slice(2)]
+    : translate(ch.paragraphs)), ['t2']));
+  const strictFail = convertSiteFormatLoose({ zhLines: zh, jpLines: jp, manifest: MANIFEST });
+  assert.equal(strictFail.ok, false, '默认仍整本拒绝');
+  const conv = convertSiteFormatLoose({ zhLines: zh, jpLines: jp, manifest: MANIFEST, countMismatch: 'skip' });
+  assert.equal(conv.ok, true, JSON.stringify(conv));
+  const t2 = conv.chapters.find((c) => c.chapterId === 't2');
+  assert.equal(t2.missing, true, JSON.stringify(t2));
+  assert.equal(t2.countMismatch, true);
+  assert.deepEqual(conv.lines.slice(6, 10), ['', '', '', ''], 't2 铺空行');
+  assert.deepEqual(conv.lines.slice(0, 6), translate(CHAPTERS[0].paragraphs), 't1 不受影响');
+  assert.deepEqual(conv.lines.slice(10), translate(CHAPTERS[2].paragraphs), 't3 不受影响');
 });
 await t('convertSiteFormatLoose：某章非空行数不符 → 拒绝并指出章节', () => {
   const jp = siteFormat((ch) => ch.paragraphs, ['t2']);

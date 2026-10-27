@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NTR Toolbox Alpha (dev)
 // @namespace    https://github.com/bennylii
-// @version      0.8.0-alpha.8-dev
+// @version      0.8.0-alpha.11-dev
 // @author       bennylii
 // @description  ToolBox for novel translation sites, with an AI glossary pipeline (alpha)
 // @match        https://books.fishhawk.top/*
@@ -21,7 +21,7 @@
     window._NTRToolBoxInstance = true;
 
     const CONFIG_VERSION = 23;
-    const VERSION = 'v0.8.0-alpha.8';
+    const VERSION = 'v0.8.0-alpha.11';
     const CONFIG_STORAGE_KEY = 'NTR_ToolBox_Config';
     const IS_MOBILE = /Mobi|Android/i.test(navigator.userAgent);
     const domainAllowed = (location.hostname === 'books.fishhawk.top' || location.hostname === 'books1.fishhawk.top' || location.hostname === 'n.novelia.cc');
@@ -102,6 +102,45 @@
             } catch (e) { /* 键在但内容不是 JSON：继续回落下一个 */ }
         }
         return { token: null, key: '' };
+    };
+
+    // 站点列表页分页的两种 DOM（出处见 docs/upstream-sync.md 2026-10-25 ③）：
+    //   naive-ui      —— 旧结构（评论区仍在用）：.n-pagination，翻页按钮 .n-pagination-item--button
+    //                    （首个=上一页、末个=下一页，图标无文案），禁用态在 class（--disabled）而非 disabled 属性
+    //   XPagination   —— 2026-10 起列表页换用 @novelia/web-kit（reka-ui）：根是 nav[aria-label="分页"]，
+    //                    上一页/下一页是原生 <button>（文案即「上一页/下一页」），禁用态是原生 disabled 属性
+    // 「填充术语表·自动翻页」与「站点自检」共用这一份，两种结构都要认，别删任一回落
+    const SitePagination = {
+        findRoot() {
+            const naive = [...document.querySelectorAll('.n-pagination')].find((p) => p.offsetWidth || p.offsetHeight);
+            if (naive) return { el: naive, flavor: 'naive-ui' };
+            const xpag = [...document.querySelectorAll('nav[aria-label="分页"]')].find((p) => p.offsetWidth || p.offsetHeight);
+            if (xpag) return { el: xpag, flavor: 'XPagination' };
+            return null;
+        },
+        findNextButton() {
+            const root = SitePagination.findRoot();
+            if (!root) return null;
+            if (root.flavor === 'naive-ui') {
+                const btns = root.el.querySelectorAll('.n-pagination-item--button');
+                if (btns.length) return btns[btns.length - 1];
+                // 回落：按钮只剩图标/文案时按文本 下/› 或 aria next 找
+                return [...root.el.querySelectorAll('button')].find((btn) => {
+                    const text = (btn.textContent || '').trim();
+                    const aria = (btn.getAttribute('aria-label') || '').toLowerCase();
+                    return text.includes('下') || text.includes('›') || aria.includes('next');
+                }) || null;
+            }
+            // XPagination：文案「下一页」（reka-ui 的 aria-label 是英文 "Next Page"；「上一页」不会误中）
+            return [...root.el.querySelectorAll('button')].find((btn) => {
+                const text = (btn.textContent || '').trim();
+                const aria = (btn.getAttribute('aria-label') || '').toLowerCase();
+                return text.includes('下一页') || aria.includes('next');
+            }) || null;
+        },
+        isDisabled(el) {
+            return !!el && (el.disabled === true || el.getAttribute('disabled') !== null || el.classList.contains('n-pagination-item--disabled'));
+        },
     };
 
     // 「翻译器」选择框的选项（id 就是添加时填的名字）
@@ -362,7 +401,9 @@
                 }
                 case 'novel': {
                     try {
-                        const statsRe = /总计 (\d+) \/ 百度 (\d+) \/ 有道 (\d+) \/ GPT (\d+) \/ Sakura (\d+)/;
+                        // 站点 2026-05 起统计文案没有「百度」段（上游 d5f259b2 移除百度翻译入口），百度设为可选组后
+                        // matched[1]=总计、matched[5]=Sakura 在两种格式下索引不变
+                        const statsRe = /总计 (\d+)(?: \/ 百度 (\d+))? \/ 有道 (\d+) \/ GPT (\d+) \/ Sakura (\d+)/;
                         const statSpan = [...document.querySelectorAll('span.n-text')].find((span) => statsRe.test(span.textContent));
                         if (!statSpan) throw new Error('无法找到统计信息');
                         if (document.title.includes('轻小说机翻机器人')) throw new Error('小说页尚未载入');
@@ -556,7 +597,9 @@
                 case 'novel': {
                     let novel = null;
                     try {
-                        const statsRe = /总计 (\d+) \/ 百度 (\d+) \/ 有道 (\d+) \/ GPT (\d+) \/ Sakura (\d+)/;
+                        // 站点 2026-05 起统计文案没有「百度」段（上游 d5f259b2 移除百度翻译入口），百度设为可选组后
+                        // matched[1]=总计、matched[4]=GPT 在两种格式下索引不变
+                        const statsRe = /总计 (\d+)(?: \/ 百度 (\d+))? \/ 有道 (\d+) \/ GPT (\d+) \/ Sakura (\d+)/;
                         const statSpan = [...document.querySelectorAll('span.n-text')].find((span) => statsRe.test(span.textContent));
                         if (!statSpan) throw new Error('无法找到统计信息');
                         if (document.title.includes('轻小说机翻机器人')) throw new Error('小说页尚未载入');
@@ -973,21 +1016,9 @@
                 badge.textContent = { success: '✅', fail: '❌', pending: '⏳' }[status] || '⏳';
             };
 
-            // 下一页按钮：真站（naive-ui）的按钮只有图标，首个是「上一页」、末个是「下一页」，
-            // 禁用态在 class（--disabled）上而非 disabled 属性；回落找文本含 下/› 或 aria next 的按钮
-            const findNextButton = () => {
-                const pag = [...document.querySelectorAll('.n-pagination')].find((p) => p.offsetWidth || p.offsetHeight);
-                if (pag) {
-                    const btns = [...pag.querySelectorAll('.n-pagination-item--button')];
-                    if (btns.length) return btns[btns.length - 1];
-                }
-                return [...document.querySelectorAll('.n-pagination button')].find((btn) => {
-                    const text = (btn.textContent || '').trim();
-                    const aria = (btn.getAttribute('aria-label') || '').toLowerCase();
-                    return text.includes('下') || text.includes('›') || aria.includes('next');
-                }) || null;
-            };
-            const nextDisabled = (el) => el.disabled === true || el.getAttribute('disabled') !== null || el.classList.contains('n-pagination-item--disabled');
+            // 下一页按钮：两种站点分页结构共用 SitePagination（naive-ui 图标按钮 / XPagination 原生按钮）
+            const findNextButton = () => SitePagination.findNextButton();
+            const nextDisabled = (el) => SitePagination.isDisabled(el);
             const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
             // 当前页「签名」：条目数 + 首末条目 id —— 用来确认列表真的翻过去了
@@ -3023,7 +3054,7 @@
             }
             return fn();
         };
-        const findVisiblePagination = () => [...document.querySelectorAll('.n-pagination')].find((p) => p.offsetWidth || p.offsetHeight) || null;
+        const findVisiblePagination = () => SitePagination.findRoot();
 
         const CHECKS = [
             {
@@ -3080,10 +3111,10 @@
                     await ctx.wait(() => listLinks() > 0 || !!findVisiblePagination());
                     const pag = findVisiblePagination();
                     if (!pag) return { status: 'info', detail: '本页没有分页（单页/空结果则正常）' };
-                    const btns = pag.querySelectorAll('.n-pagination-item--button').length;
-                    return btns > 0
-                        ? { status: 'ok', detail: `分页含 ${btns} 个翻页按钮` }
-                        : { status: 'warn', detail: '.n-pagination 里找不到 .n-pagination-item--button（自动翻页会失灵）' };
+                    const next = SitePagination.findNextButton();
+                    return next
+                        ? { status: 'ok', detail: `分页结构 ${pag.flavor}，「下一页」按钮在位` }
+                        : { status: 'warn', detail: `分页结构 ${pag.flavor} 里找不到「下一页」按钮（自动翻页会失灵）` };
                 },
             },
             {

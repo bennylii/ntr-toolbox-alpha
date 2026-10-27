@@ -85,6 +85,7 @@ export class WorkspaceRunner {
       key: index === 0 ? 'a' : 'b',
       running: false,
       stopping: false,
+      stopAfterBook: false,
       currentTask: '',
       currentBookKey: '',
       activeWorkerId: '',
@@ -637,12 +638,14 @@ export class WorkspaceRunner {
       }
       lane.running = true;
       lane.stopping = false;
+      lane.stopAfterBook = false;
       lane.abortController = new AbortController();
       lane.loopPromise = this.#runLoop(lane)
         .catch((err) => { this.log.error(`[workspace] 端点 ${index + 1} 循环异常：${(err && err.message) || err}`); })
         .finally(() => {
           lane.running = false;
           lane.stopping = false;
+          lane.stopAfterBook = false;
           lane.currentTask = '';
           lane.currentBookKey = '';
           lane.activeWorkerId = '';
@@ -657,6 +660,25 @@ export class WorkspaceRunner {
       return { ok: false, error: skipped.map((x) => `端点 ${x.lane + 1}：${x.reason}`).join('；') || '没有可启动的端点' };
     }
     return { ok: true, started, ...(skipped.length > 0 ? { skipped } : {}) };
+  }
+
+  // 「跑完即停」：一次性开关——当前任务结束后不再领取下一个，然后自动解除。
+  // 中途改主意可再调一次带 false 的 start 或 pause。
+  setStopAfterBook(laneIndex, stop = true) {
+    if (!Number.isInteger(laneIndex) || laneIndex < 0 || laneIndex >= this.lanes.length) {
+      return { ok: false, error: `无效的端点：${laneIndex}` };
+    }
+    const lane = this.lanes[laneIndex];
+    if (!lane.running && !lane.loopPromise) {
+      return { ok: false, error: '未在运行' };
+    }
+    lane.stopAfterBook = stop === true;
+    if (!lane.stopAfterBook) {
+      this.log.log(`[workspace] 端点 ${laneIndex + 1}：取消「跑完即停」，继续领取任务`);
+    } else {
+      this.#wakeWaitingLanes();   // 正在等书锁的 lane 立刻醒来看标记，不用干等 15s
+    }
+    return { ok: true, lane: laneIndex, stopAfterBook: lane.stopAfterBook };
   }
 
   pause(laneIndex = null) {
@@ -674,6 +696,7 @@ export class WorkspaceRunner {
       }
       lane.running = false;
       lane.stopping = Boolean(lane.loopPromise);
+      lane.stopAfterBook = false;
       if (lane.abortController) lane.abortController.abort();
       this.#wakeWaitingLanes();
       paused.push(index);
@@ -687,6 +710,11 @@ export class WorkspaceRunner {
   async #runLoop(lane) {
     for (;;) {
       if (!lane.running) break;
+      // 「跑完即停」：当前 job 已结束（无论成败），不再领取下一个
+      if (lane.stopAfterBook) {
+        this.log.log(`[workspace] 端点 ${lane.index + 1}：跑完当前任务后停止`);
+        break;
+      }
       const config = this.getConfig();
       // 端点 2 的配置被清空后，当前 job 跑完就停，避免下一个任务回落到端点 1。
       if (lane.index === 1 && !config.secondaryWorkerId) break;
@@ -1264,6 +1292,7 @@ export class WorkspaceRunner {
         label: lane.index === 0 ? '端点 1' : '端点 2',
         running: lane.running,
         stopping: lane.stopping,
+        stopAfterBook: lane.stopAfterBook,
         currentTask: lane.currentTask,
         currentChapter: row ? row.currentChapter : '',
         progress: p,

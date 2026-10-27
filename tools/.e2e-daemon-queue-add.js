@@ -213,6 +213,30 @@ try {
   check('排队GPT 无统计时 Daemon 按整本区间入队', /^web\/mock\/provider\/no-stats\?level=normal&forceMetadata=false&startIndex=0&endIndex=65536$/.test(noStats.task), noStats.task);
   check('排队GPT 无统计时说明用标题', noStats.description === '无统计小说', noStats.description);
 
+  // 10b) 统计 span 两种格式：站点 2026-05 起没有「百度」段（上游 d5f259b2），两种格式解析必须等价
+  const runQWithStats = async (statsText) => {
+    await stubReset();
+    history.replaceState({}, '', '/novel/mock/provider/fmt-new');
+    document.querySelectorAll('span.n-text').forEach((el) => { if (/总计 \d+/.test(el.textContent)) el.remove(); });
+    const sp = document.createElement('span');
+    sp.className = 'n-text';
+    sp.textContent = statsText;
+    document.body.appendChild(sp);
+    document.title = '统计格式小说';
+    setSetting(qMod, '队列目标', 'Daemon');
+    setSetting(qMod, '模式', '常规');
+    await qMod.run(qMod);
+    await sleep(300);
+    const l = await stubLast();
+    const tasks = (l.__lastAdd.body.tasks || []).map((x) => x.task);
+    return { first: tasks[0] || '', all: tasks.join(';'), count: tasks.length };
+  };
+  const tBaidu = await runQWithStats('总计 10 / 百度 0 / 有道 0 / GPT 0 / Sakura 0');
+  const tNoBaidu = await runQWithStats('总计 10 / 有道 0 / GPT 0 / Sakura 0');
+  const tNoBaidu25 = await runQWithStats('总计 25 / 有道 0 / GPT 0 / Sakura 0');
+  check('统计格式：无「百度」段与有「百度」段解析等价', tBaidu.all === tNoBaidu.all && /^web\/mock\/provider\/fmt-new\?level=normal/.test(tNoBaidu.first), { baidu: tBaidu.all, noBaidu: tNoBaidu.all });
+  check('统计格式：统计值确实参与分段（total 变化 → 分块变化，不是整本回落）', tNoBaidu.all !== tNoBaidu25.all && !/endIndex=65536/.test(tNoBaidu.all), { noBaidu: tNoBaidu.all, noBaidu25: tNoBaidu25.all });
+
   // 11) 不可执行：部分跳过有 warning；全部跳过 400 且没有假成功
   await stubReset();
   toastTexts.length = 0;
@@ -321,7 +345,7 @@ try {
     document.title = origTitle;
     history.replaceState({}, '', origPath);
     document.querySelectorAll('span.n-text').forEach((el) => {
-      if (el.textContent === '总计 10 / 百度 0 / 有道 0 / GPT 0 / Sakura 0') el.remove();
+      if (/总计 \d+/.test(el.textContent)) el.remove();
     });
   } catch (e) { out.notes.push('cleanup error: ' + e.message); }
   mo.disconnect();

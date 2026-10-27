@@ -311,6 +311,57 @@ export class SiteClient {
       : this.#json(`/api/wenku/${book.novelId}/translate-v2/${translatorId}/${encodeURIComponent(volumeId)}/chapter-task/${chapterId}`);
   }
 
+  // 章节目录（只读；供 Agent 章节级工具使用）
+  // web：translate-v2 的 toc（chapterId/titleJp/titleZh/glossaryUuid）+ 书籍元数据（syncAt、toc[].createAt）
+  // wenku：逐卷 translate-v2 的 toc（上游只有 chapterId/glossaryId）+ latestPublishAt
+  // 返回 { chapters:[{chapterId, volumeId, titleJp, titleZh, glossaryUuid, sourceCreateAt}], bookUpdatedAt }
+  //   bookUpdatedAt：web = 站点 syncAt（源站同步时间）；wenku = latestPublishAt；站点没给就是 null
+  //   sourceCreateAt：仅站点确实提供时的原文目录时间（web 的 toc[].createAt，epoch 秒）
+  async getChapterCatalog(book, translatorId = 'gpt') {
+    const chapters = [];
+    let bookUpdatedAt = null;
+    if (book.kind === 'web') {
+      const meta = await this.getNovel(book.providerId, book.novelId);
+      if (Number.isFinite(Number(meta && meta.syncAt))) bookUpdatedAt = Number(meta.syncAt);
+      const createAtById = new Map();
+      for (const item of (meta && meta.toc) || []) {
+        if (item && item.chapterId && item.createAt != null) createAtById.set(String(item.chapterId), item.createAt);
+      }
+      const tasks = await this.getTranslateTasks(book, translatorId);
+      for (const task of tasks) {
+        for (const item of task.toc || []) {
+          if (!item || !item.chapterId) continue;
+          chapters.push({
+            chapterId: String(item.chapterId),
+            volumeId: task.volumeId || '',
+            titleJp: item.titleJp || item.title || '',
+            titleZh: item.titleZh || '',
+            glossaryUuid: item.glossaryUuid === undefined ? null : item.glossaryUuid,
+            sourceCreateAt: createAtById.has(String(item.chapterId)) ? createAtById.get(String(item.chapterId)) : null,
+          });
+        }
+      }
+      return { chapters, bookUpdatedAt };
+    }
+    const novel = await this.getWenku(book.novelId);
+    if (Number.isFinite(Number(novel && novel.latestPublishAt))) bookUpdatedAt = Number(novel.latestPublishAt);
+    const tasks = await this.getTranslateTasks(book, translatorId);
+    for (const task of tasks) {
+      for (const item of task.toc || []) {
+        if (!item || !item.chapterId) continue;
+        chapters.push({
+          chapterId: String(item.chapterId),
+          volumeId: task.volumeId || '',
+          titleJp: item.titleJp || item.title || '',
+          titleZh: item.titleZh || '',
+          glossaryUuid: item.glossaryUuid === undefined ? null : item.glossaryUuid,
+          sourceCreateAt: null,
+        });
+      }
+    }
+    return { chapters, bookUpdatedAt };
+  }
+
   // 上传章节译文（带当前 glossaryId；段落数必须与章节一致，否则站点 400）
   async uploadChapter(book, chapterId, { glossaryId, paragraphsZh }, translatorId, volumeId = '') {
     const body = { glossaryId, paragraphsZh, sakuraVersion: '0.9' };

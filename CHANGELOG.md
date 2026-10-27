@@ -2,6 +2,92 @@
 
 All notable changes 按版本记录；版本号跟随油猴脚本 `@version`。
 
+## 未发布（daemon v0.8.0-alpha.14）
+
+本轮只改 daemon（油猴脚本未改）：**EPUB 译文导入**——控制台「导入 LG 译文」面板现在直接收 `.epub`。
+
+### 功能
+
+- **`daemon/epub-import.mjs`**（新模块，纯函数为主）：内存解析 EPUB（只依赖内置 zlib：中央目录定位 + stored/deflate 按需解压，条目/字节上限，无 npm 依赖）→ 读 OPF/spine/nav 标题 → `alignEpubChapters` 按「分组锚点」（站点无 `chapterId` 的卷/分组项 ↔ EPUB 空正文项）对齐章节，首段多余条目（书名页等）跳过并上报，段结构不符**整本拒绝**（不错位上传）→ `alignParagraphs` 段落级对齐（精确锚点 LIS 保单调 + 锚点间带状 Needleman-Wunsch，Dice 字符 bigram 相似度，短文本防误配：归一化 <4 字只认完全相等）→ `buildChapterParagraphs` 铺回站点槽位：**长度与空/非空模式必须与 `paragraphJp` 完全一致**（站点契约），EPUB 未覆盖的槽位保留站点现有译文（bridge，不丢内容不造假），EPUB 多出的段并入前一个已匹配槽位，覆盖率 <50% 或桥接缺失整章跳过并上报（不猜）。
+- **`prepareEpubImport`**：整本准备（站点目录 + 逐章 `chapter-task`，`sync:false`）→ 产出**契约格式 txt + manifest**（与 `export-src` 同构，`source:'epub'`），之后完全复用既有 `verifyImport` / `lg-import` 断点续跑 / `applyImportReport` 链路，401 归一 `need_auth`。上传契约不变：`POST .../translate-v2/gpt/chapter/{ch}`，`paragraphsZh.length == chapter.paragraphs.size`。
+- **server**：`/lg/upload` 支持 `.epub`（base64 → Buffer，解码后仍限 20MB，扩展名白名单加 `.epub`）；`/lg/verify` 识别 `.txtPath` 为 `.epub` 时**不需要用户清单**——自动跑 `prepareEpubImport` 生成契约 txt + manifest 落 `uploads/`（按 书 key + EPUB sha1 缓存，二次校验秒回），再走与 txt 完全相同的逐章校验；应答带 `convertMode:'epub'` + 诊断（对齐章数/保留旧译段数/并段数/跳过章原因）。EPUB 路径拒绝附带 `manifestPath`（daemon 自动生成，防拿错清单）。
+- **UI**（导入/回读面板）：文件选择器收 `.txt,.epub`；选了 EPUB 自动切「EPUB 模式」（清单选择器禁用，提示 daemon 生成）；校验报告显示 EPUB 诊断行；提示文案明确**提交会覆盖站点现有译文**；回读面板选 `.epub` 时先经 `/lg/verify` 生成契约译文再回读比对。
+- **EPUB 回读全书清单**：契约 txt 只含可提交章（如 421/451），而 `lg-readback` 按块数与站点整本导出硬核对，直接拿契约清单回读必然报「块数不符」。`buildEpubReadbackManifest` 用准备阶段抓到的「站点现有译文」（`bridgeLines`）把跳过章补齐成全书清单（这些章本地切片本就来自站点，回读必然一致、不误报；无旧译的章补 `GPT翻译缺失。` 标记行，与站点导出的缺失标记同判一致）；`runEpubPrepare` 幂等落盘 `<契约名>.readback.txt(.manifest.json)`，`/lg/verify` 应答带 `readbackTxtPath/readbackManifestPath`，UI 导入面板「回读校验」与回读面板 EPUB 分支优先用回读清单。
+
+### 测试
+
+- `daemon/epub-import-test.mjs`（新，58/0，纯离线）：合成 ZIP/EPUB 夹具（手写 stored/deflate、EOCD 注释、中央目录损坏/越界、不支持压缩方式）；实体解码/`<br>` 拆段/嵌套标签/nav 标题优先 h1；spine 顺序；相似度边界；分组锚点对齐（多余条目/结构不符整本拒绝）；段落对齐（等数 1:1 / EPUB 少（并段）/ EPUB 多 / 改写句 / 重写幅度过大不跨槽错配）；铺位（空段模式保持/保留旧译/并段/空桥接跳过/缺译占位跳过/覆盖率门槛/minCoverage=0 兜底）；`prepareEpubImport` + `verifyImport` 契约闭环（合成假 client 全绿）；`buildEpubReadbackManifest`（跳过章补 bridgeLines / 缺译章补标记 → 全书清单）。
+- `daemon-test` 200→**205/2**（EPUB 段：种桥接旧译 → `prepareEpubImport` 直调对齐 mock → `/lg/upload` base64 落盘与 20MB 解码上限 → `/lg/verify` 自动生成契约文件 + 缓存命中 → `/run lg-import` limit=1 只传 t1 且 preview 全为 EPUB 译文）。2 例失败为**基线既有**。
+- `.e2e-lg-gui` mock 车道 **42/42**（UI 改动后回归：txt/sitefmt/readback 三段全绿）。
+- 真机只读验证（`web:syosetu/n5731ie` + `维拉卡的魔女_译文.epub`）：451 章对齐、覆盖中位数 0.93；EPUB 多出的「序章」跳过并上报。结果见 `daemon/.probe-epub-verify.json`。
+- 真机整本导入/回读闭环：447 章校验全过 → 逐章上传 **447/447 成功**（断点续跑、内容 sha 换版重传均验证）→ 整本回读 **449/451 一致**（仅 ch450/451 两章因站点译文与原文段落数不一致被跳过，回读如实报不一致；`translate --level expire` 全库仅剩这两章，其余 447 章全部视为最新）。
+
+### 文档/版本
+
+- `daemon/README`（导入面板 EPUB 用法）、`docs/architecture.md` 模块地图同步；daemon `version.mjs` → `v0.8.0-alpha.14`。
+
+## 未发布（daemon v0.8.0-alpha.13）
+
+本轮只改 daemon（油猴脚本未改）：Agent 新增两个**章节级只读工具**。
+
+### 功能
+
+- **`list_chapters`**（Agent 只读工具）：列章节目录——总章数、`chapterId`、标题（原文/译文）、卷归属、原文目录时间（web 的 `toc[].createAt`）、书籍更新时间（web = 站点 `syncAt`；文库 = `latestPublishAt`；站点没给就是 `null`，**不用 daemon 本地进度时间冒充**）。文库可传 `volumeId` 只看某卷；`offset/limit` 分页（默认 100，上限 500）。**只取目录，不抓整本正文/对齐对**。
+- **`read_chapter`**（Agent 只读工具）：读**单章**原文 + 译文，按段对齐（`jp` = 日文原文、`zh` = 该译者的译文；缺译处空串、空段保留、段号 `n` 从 1 开始不塌陷）。底层只调 `getChapterTask(..., { sync: false })`，**不触发原文同步、不写库、不写站点、不需审批**。带 `glossaryId` / `oldGlossaryId` / `translationCurrent`（`oldGlossaryId === glossaryId`，与站点「已是当前术语表译文」同判据）。
+- `SiteClient.getChapterCatalog()`：新增只读目录方法（web 走 `GET /api/novel/...` 元数据 + `translate-v2` toc；文库走 `GET /api/wenku/...` + 逐卷 `translate-v2` toc），是上面两个工具的唯一数据来源。
+
+### 测试
+
+- `agent-test` 21→**34/0**（新增章节级只读工具段：web 目录字段/分页截断/参数归一、文库卷过滤、只取目录不抓整本、原文译文按段对齐与缺译空串、`translationCurrent` 判据、`sync:false` 与参数透传、缺参/不存在报错、不需审批）。
+- `daemon-test` 195→**200/2**（mock 集成：`list_chapters` web 目录含原文时间与书籍同步时间、分页截断、文库卷过滤；`read_chapter` 未译章译文为空串、已译章回读提交内容并判定 `translationCurrent`）。2 例失败为**基线既有**（`/proxy/test` 死代理对比的环境敏感例、`serve` 端口持久化子进程例），改动前同样失败。mock 新增 `mock-trans-cat*` 夹具（目录带 `createAt` + `syncAt`）。
+
+### 文档/版本
+
+- `daemon/README`（Agent 只读工具清单）、`docs/architecture.md` §4.7 同步；daemon `version.mjs` → `v0.8.0-alpha.13`。
+
+## 未发布（daemon v0.8.0-alpha.12）
+
+本轮只改 daemon（油猴脚本未改），三个控制台改进：
+
+### 功能
+
+- **端点改名**（设置页）：端点卡片标题行新增「改名」按钮，`POST /settings/rename-worker {from,to}` 服务端原子迁移——`workers[].id`、`workerOff` 键与三处选择键（`llm.workerId` / `agent.llm.workerId` / `workspace.workerId`+`secondaryWorkerId`）一起改，成功后重载整池；重名 409、不存在 404、`POOL_DIRTY` 时 UI 先拒绝（改名会重载整池）。id 是全链路关联键，此前改名只能删了重建并逐处重选。
+- **批量添加自动测试**（设置页）：「生成端点」后对每个新卡片**逐个直发一次测试**并汇报「测试通过 N / 总数」；配套 `/workspace/test-worker` 支持内联 `worker` 对象（不查池、不要求先保存），未保存的新卡片「测试」按钮也从禁用改为可点（拿当前表单值直测）。
+- **跑完即停**（GPT 工作区）：两张端点卡各加「跑完即停」按钮（`/workspace/control {action:'stop-after-book', lane}`）——lane 级一次性标记，**当前任务跑完（无论成败）后不再领取下一个**，不中断当前任务（与「暂停」abort 当前 lane 相区分）；标记随后自动解除，`start`/`pause` 清掉它；等待书锁的 lane 置位后立即生效（不必干等 15s 重试）。状态行显示「跑完即停：当前任务结束后不再领取」。
+
+### 测试
+
+- `workspace-test` 57→**59/0**（跑完即停：结束后停且标记自动解除 / 中途取消恢复领取）。
+- `daemon-test` 194→**197/0**（rename 原子迁移全矩阵：重名/缺端点/同名不动/停用态与选择键跟迁；test-worker 内联直测 + 缺端点 404；stop-after-book 未运行 409 与 lane 校验）。
+- `.e2e-workspace-gui` 93→**93/93**（「测试」按钮选择器按文案匹配——卡片新增「改名」ghost 按钮后旧的下标取法会点错；补「改名按钮存在」断言）。CDP 实测：卡片「测试」真发请求出结果、改名后 workers/显示名/翻译选择跟迁。
+- 回归：`pool-test` 34/0、`quality-test` 38/0。
+
+### 文档/版本
+
+- spec-14 §6（端点卡按钮 + stop-after-book 语义）、spec-15 §6.1（改名按钮/测试按钮语义/批量自动测试）、daemon/README（设置页端点池、工作区端点选择与启停）同步；daemon `version.mjs` → `v0.8.0-alpha.12`。
+
+## 未发布（daemon + user.js v0.8.0-alpha.11）
+
+上游同步 `4f3f8e43 → 1975630d`（18 提交，**线上已部署**；结论见 `docs/upstream-sync.md`）。契约面（站点 API/工作区存储/认证端点）零变化、web-kit 搬进独立仓库后会话键未变——**daemon 代码零改动（仅版本号）**；两处站点前端 DOM 变化修在 user.js。
+
+### 兼容性修复（user.js）
+
+- **列表分页双结构**：`/novel` 列表页 2026-10 起用 web-kit XPagination（`nav[aria-label="分页"]` + 原生按钮、原生 `disabled`），旧 `.n-pagination` 选择器全线失配 → 新增模块作用域共享 `SitePagination`（先认旧 `.n-pagination` 再认新 nav，两种回落都保留——评论区仍是旧结构）；「填充术语表·自动翻页」与「站点自检·列表页分页结构」（检查报命中结构 + 下一页按钮在位）同走它。修复前真机自动翻页只填第一页、SiteCheck 分页误报。
+- **统计 span 兼容无「百度」段**：上游 2026-05 `d5f259b2` 移除百度翻译入口后统计文案是「总计 / 有道 / GPT / Sakura」，我们的正则五个月来在线上永不匹配（排队Sakura 站点目标报「无法找到统计信息」、排队GPT Daemon 目标静默回落整本）→ 两处 `statsRe` 的「百度」段改为可选组，捕获组索引两种格式下不变。
+- 探针 `.probe-real-fill-recon.js` 改双结构识别（分页 flavor 报告 + 双结构点击实测 + 三键会话命中报告）。
+
+### 测试
+
+- `.e2e-fill-paginate.js` 21→**24/24**（XPagination 三页翻完 / 末页原生 disabled 停 / 单页不翻；naive-ui 与 button 回落用例保留）。
+- `.e2e-sitecheck.js` 33→**36/36**（XPagination 结构 ok 且明细报新结构 / 缺「下一页」按钮 warn；naive-ui 用例保留）。
+- `.e2e-daemon-queue-add.js` 45→**47/47**（统计 span 无百度与有百度解析等价、统计值驱动分段而非整本回落）。
+- 回归：`.e2e-collect-tasks` 16/16、`.e2e-daemon-sync` 52/52、`engine-test` 98/0、`daemon-test` **194/0**（含 alpha.10 新用例；上轮注记的 `/proxy/test` 环境敏感项本轮通过）。
+
+### 文档/版本
+
+- `docs/upstream-sync.md` 基线换 `1975630d`（2026-10-25）+ 新增本轮小节（契约零变化 / web-kit 搬家核对 / 分页 DOM 替换 / 百度段存量断裂 / 无影响项清单）；`AGENTS.md` 陷阱新增双结构与可选百度约定；spec-04 同步填充术语表与排队 v2 的选择器描述。
+- user.js 与 daemon `version.mjs` 对齐 `v0.8.0-alpha.11`（alpha.9/10 已被同期 daemon 修复占用）；`node tools/.gen-dev.mjs` 已重建。
+
 ## 未发布（daemon v0.8.0-alpha.10）
 
 本轮只改 daemon（油猴脚本未改）。

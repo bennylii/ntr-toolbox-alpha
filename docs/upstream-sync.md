@@ -9,12 +9,12 @@
 | 项 | 值 |
 |---|---|
 | 上游仓库 | `https://github.com/auto-novel/auto-novel`（本地 clone `C:\Users\bennyli\auto-novel`，`upstream` 远端） |
-| 本次核对 commit | **`4f3f8e43`**（`chore(web): 升级 web-kit`；站点已部署，页面底部 `Commit 4f3f8e`） |
-| 抓取日期 | 2026-10-21（`git fetch upstream --prune`，走 6789 代理） |
-| 上一次核对 | `fd90b2d4`（2026-10-20） |
-| 增量 | 9 个提交；**契约面（`web/src/{api,domain,router,stores,model}`、`server/src`、`packages/translator`）零文件变化**；非契约改动 20 个文件（评论/论坛 UI、Markdown 编辑器、文库封面图扩展名校验、样式 token） |
-| 核对方式 | `git show upstream/main:<path>` 读内容，**不 merge、不改上游工作树**；外部包 `@novelia/web-kit` 按 pin 的 codeload tarball 读源码 |
-| 本轮处置 | **无需改代码**；web-kit pin `3da4894f`→`68abcb37` 已按源码确认会话键/值形状未变（详见下节） |
+| 本次核对 commit | **`1975630d`**（`feat(web): 文库评论区增加冒充上传告示`；**站点已部署**——首页引用的 chunk 里 `gitCommit:1975630d…` 与 HEAD 一致，buildTime 2026-10-23） |
+| 抓取日期 | 2026-10-25（`git fetch upstream --prune`，走 6789 代理） |
+| 上一次核对 | `4f3f8e43`（2026-10-21） |
+| 增量 | 18 个提交；**契约面（`web/src/{api,domain,model,stores}`（api 仅评论两文件）、`server/src`、`packages/translator`）零相关变化**；非契约 67 文件（分页换 web-kit 组件、骨架屏、评论区迁移、web-kit 依赖搬家） |
+| 核对方式 | `git show upstream/main:<path>` 读内容，**不 merge、不改上游工作树**；`@novelia/web-kit` 按 pin 的 codeload tarball 读源码（注意：**已从 `auto-novel/auth#…&path:packages/web-kit` 换成独立仓库 `auto-novel/web-kit#c477d4e`**，仓库根即包根，源码在 `src/`） |
+| 本轮处置 | **两处 user.js 兼容修复**（列表分页双结构、统计 span 可选「百度」段，见下节 ③④）+ 文档/版本 alpha.11；daemon 代码零改动 |
 
 ## 权威文件清单（站点契约的源头）
 
@@ -25,6 +25,46 @@
 | 工作区/任务数据 | `web/src/model/Translator.ts`、`web/src/stores/{key,useWorkspaceStore,workspaceJob}.ts` |
 | 术语表 | `web/src/model/Glossary.ts`、`web/src/components/NovelGlossaryEditor.vue`、服务端 `Route*Novel.kt` 的 `glossary` 路由 |
 | 认证 | `web/src/webKit.ts` + 外部包 `@novelia/web-kit`（来自 `auto-novel/auth`，源码不在本仓库；按 `web/package.json` 的 pin 取 `https://codeload.github.com/auto-novel/auth/tar.gz/<sha>` 解包读 `packages/web-kit/src/auth/session.ts`） |
+
+## 2026-10-25 核对结论（增量 18 提交，两处 user.js 兼容修复，daemon 零改动）
+
+> 线上已部署 `1975630d`。契约面零变化；两处破坏都在**站点前端 DOM**：列表分页组件整体替换（新结构已上线）、详情页统计文案其实早在 2026-05 就没了「百度」段（存量断裂，本轮一并修）。
+
+### ① 【核对通过】契约面零变化，daemon 无需改
+
+- 证据：`git diff --stat 4f3f8e43..upstream/main -- web/src/api web/src/stores web/src/domain web/src/model server/src packages/translator web/src/router.ts web/src/webKit.ts` 只命中 `api/CommentApi.ts`（import 改自 web-kit）、`api/commentSubject.ts`（新文件，评论 subject key 内联）、`router.ts`（仅 scrollBehavior 换 `restoreScrollPosition`，**路由表零变化**）、`webKit.ts`（仅 repository url 改引 config）。`server/src` 与 `packages/` 整目录零 diff。
+- 含义：站点 5 条契约、工作区存储键、`TranslateTaskDescriptor`、GPT `#编号` 协议、Sakura 分段/上下文、`page` 查询参数（`onUpdatePage` 仍写 `router.query.page`，`web/src/pages/list/option.ts` 零 diff）全部未变。
+- auth 服务端点复核（web-kit `src/create.ts`）：`POST {auth}/api/v1/auth/login`（json `{username,password,app}`，text 响应）与 `POST {auth}/api/v1/auth/refresh?app=n`（`credentials:'include'`，浏览器自动带 HttpOnly refresh-token cookie）与 `daemon/auth-session.mjs` 的实现逐项一致。
+
+### ② 【核对通过】web-kit 搬进独立仓库，会话键/形状未变
+
+- 证据：pin 从 `github:auto-novel/auth#68abcb37&path:packages/web-kit` 换成 `github:auto-novel/web-kit#c477d4e`（仓库根即包根）。按 codeload tarball 逐行核对 `src/auth/session.ts`：`SESSION_STORAGE_KEY='web-kit:session:v1'`、`StoredSession={token,adminMode}` **均未变**；新增的是读取侧校验（token 必须是可解析 JWT 且未过期，否则存储层删键；`adminMode` 仅 admin 角色保留）与 15min 定时刷新——我们只读 `token`，无影响。
+- `src/api/client.ts` 的 `Authorization: Bearer` 注入不变（无 token 不加头）；401 只在响应带 `WWW-Authenticate: Bearer error="invalid_token"` 时刷新重试一次，与我们 daemon 侧的 401 分流判据同源。
+- 我们：`SITE_SESSION_SOURCES` 三键回落链**不动**。
+
+### ③ 【高·已修】列表分页 DOM 整体替换：CPage(naive-ui) → web-kit XPagination
+
+- 证据：`fc933a18 refactor(web): 分页改用 web-kit 组件` 删除 `CPage.vue`（内部即 `n-pagination`），`/novel` 搜索列表（`WebNovelList.vue`，正是我们「填充术语表·自动翻页」跑的页面）改为 `<XPagination>`。新 DOM（web-kit `src/ui/pagination/XPagination.vue`，reka-ui）：根 `<nav aria-label="分页">`，上一页/下一页是**原生 `<button>`（文案即「上一页/下一页」，aria-label 是英文 Previous/Next Page）**，禁用态是**原生 `disabled` 属性**，当前页靠 `data-selected`/`aria-current`——**没有任何 `.n-pagination` 类名**。评论区回复分页（`CommentThread.vue`）仍是 `n-pagination`。
+- 后果：旧选择器（`.n-pagination` + `.n-pagination-item--button` + `--disabled` class）在 `/novel` 列表页**全部失配** → 自动翻页找不到下一页（只填第一页）、SiteCheck 分页检查误报。
+- ✅ 处置：user.js 模块作用域新增共享 `SitePagination`（`findRoot`/`findNextButton`/`isDisabled`，**先认旧 `.n-pagination` 再认新 `nav[aria-label="分页"]`**，两种都保留——评论区还是旧结构）；「填充术语表」与「站点自检·列表页分页结构」（检查改为报命中结构 + 「下一页」按钮在位）同走它。测试：`.e2e-fill-paginate.js` 21→**24**（XPagination 三页翻完/末页原生 disabled 停/单页不翻）、`.e2e-sitecheck.js` 33→**36**（XPagination ok 报新结构、缺下一页 warn）；探针 `.probe-real-fill-recon.js` 改双结构识别。
+
+### ④ 【中·存量断裂·已修】详情页统计文案 2026-05 起就没有「百度」段
+
+- 证据：上游 `d5f259b2 feat(web): 移除百度翻译入口`（**2026-05-13**，早于我们历次核对基线）把 `WebTranslate.vue`/`WenkuVolume.vue` 的统计文案从「总计 / 百度 / 有道 / GPT / Sakura」改成「总计 / 有道 / GPT / Sakura」，并删除 `BaiduApi.ts`/`TranslatorBaidu.ts`。我们的 `statsRe` 硬要求「百度」段 → **线上五个月来一直不匹配**：排队Sakura v2（站点目标）抛「无法找到统计信息」、排队GPT v2（Daemon 目标）静默回落整本全区间。
+- ✅ 处置：两处 `statsRe` 的「百度」段改为**可选组** `/总计 (\d+)(?: \/ 百度 (\d+))? \/ 有道 (\d+) \/ GPT (\d+) \/ Sakura (\d+)/`——可选组下 `matched[1]`=total、`matched[4]`=GPT、`matched[5]`=Sakura 的索引两种格式下不变，其余逻辑零改动。测试：`.e2e-daemon-queue-add.js` 45→**47**（无百度与有百度解析等价、统计值确实驱动分段而非整本回落）。
+
+### ⑤ 【记录】与本项目无关 / 无影响的改动
+
+- 详情页/阅读器**骨架屏**（`NovelDetailSkeleton` 等新组件）：加载期统计 span 本就不存在（异步加载一直如此）、`index.html` 的 `<title>轻小说机翻机器人</title>` 与判载依据未变；文库详情页仅加评论区公告 alert、封面占位换 CDN webp。
+- 简介折叠重写（`WebNovelIntroduction.vue`）：我们不读简介。
+- 文库排队按钮/「常规·过期·重翻」：`WenkuVolume.vue`/`TranslateOptions.vue` 零 diff，`clickButtons` 契约不变。
+- 列表条目容器 `n-list-item`（`NovelListWeb.vue` 零 diff）、`XAsyncContent` 包裹、评论区迁移 web-kit、banner/后台/骨架屏测试、`siteUrls` 配置抽取（auth URL 未动）——均无影响。
+
+### ⑥ 版本与验证
+
+- user.js 与 daemon `version.mjs` 对齐 `v0.8.0-alpha.11`（alpha.9/alpha.10 已被同期 daemon 修复占用；daemon 本轮无代码改动，仅版本号）；`node tools/.gen-dev.mjs` 已重建。
+- 回归：`.e2e-fill-paginate` 24/24、`.e2e-sitecheck` 36/36、`.e2e-daemon-queue-add` 47/47、`.e2e-collect-tasks` 16/16、`.e2e-daemon-sync` 52/52、`engine-test` 98/0、`daemon-test` 见 CHANGELOG（含 alpha.10 新用例）。
+- 真机只读验证：测试 profile 装构建后线上 `/novel` 列表跑 `.probe-real-fill-recon.js`（报 `pagination.flavor=XPagination`、双结构点得到「下一页」），详情页验证无百度统计解析与 SiteCheck 全绿。
 
 ## 2026-10-21 核对结论（增量 9 提交，**无需改动本项目**）
 

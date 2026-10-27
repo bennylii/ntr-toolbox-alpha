@@ -370,6 +370,149 @@ await t('agent-events.forget：丢弃该会话的事件历史与 revision', asyn
   assert.equal(bus.revision('s1'), 0);
 });
 
+console.log('== Agent：章节级只读工具（list_chapters / read_chapter；假 client） ==');
+{
+  const { createReadTools } = await imp('agent-tools-read.mjs');
+  const localStore = store;
+  localStore.upsertBook({ key: 'web:cat/book', kind: 'web', providerId: 'cat', novelId: 'book', origin: 'http://x', title: '' });
+  localStore.upsertBook({ key: 'wenku:cat/book', kind: 'wenku', providerId: '', novelId: 'book', origin: 'http://x', title: '' });
+  const calls = [];
+  const fakeClient = {
+    getChapterCatalog: async (book, translatorId) => {
+      calls.push(['getChapterCatalog', book.key, translatorId]);
+      if (book.kind === 'web') {
+        return {
+          bookUpdatedAt: 1700000000,
+          chapters: [
+            { chapterId: 'c1', volumeId: '', titleJp: '第一章', titleZh: '第1章', glossaryUuid: 'g1', sourceCreateAt: 1690000001 },
+            { chapterId: 'c2', volumeId: '', titleJp: '第二章', titleZh: '', glossaryUuid: null, sourceCreateAt: null },
+            { chapterId: 'c3', volumeId: '', titleJp: '第三章', titleZh: '', glossaryUuid: undefined, sourceCreateAt: null },
+          ],
+        };
+      }
+      return {
+        bookUpdatedAt: null,
+        chapters: [
+          { chapterId: 'w1', volumeId: 'v1', titleJp: '卷一章', titleZh: '', glossaryUuid: 'g1', sourceCreateAt: null },
+          { chapterId: 'w2', volumeId: 'v1', titleJp: '卷一章', titleZh: '', glossaryUuid: null, sourceCreateAt: null },
+          { chapterId: 'x1', volumeId: 'v2', titleJp: '卷二章', titleZh: '', glossaryUuid: null, sourceCreateAt: null },
+        ],
+      };
+    },
+    getChapterTask: async (book, chapterId, translatorId, volumeId, options) => {
+      calls.push(['getChapterTask', book.key, chapterId, translatorId, volumeId, JSON.stringify(options)]);
+      return {
+        paragraphJp: ['原文一', '', '原文三'],
+        oldParagraphZh: ['译文一'],
+        glossaryId: 'g-current',
+        oldGlossaryId: 'g-old',
+      };
+    },
+    getBookText: async () => { throw new Error('不应抓整本正文'); },
+    getAlignedPairs: async () => { throw new Error('不应抓整本对齐对'); },
+    uploadChapter: async () => { throw new Error('不应上传'); },
+    putGlossaryRaw: async () => { throw new Error('不应写术语表'); },
+  };
+  const tools = createReadTools({ store: localStore, engine: null, makeClient: () => fakeClient, log: quiet });
+  const byName = new Map(tools.map((x) => [x.name, x]));
+  const listChapters = byName.get('list_chapters');
+  const readChapter = byName.get('read_chapter');
+  const run = async (tool, args) => tool.execute(args, { deps: { engine: null } });
+
+  await t('list_chapters：web 目录（章数/chapterId/标题/时间）', async () => {
+    const r = await run(listChapters, { book: 'web:cat/book' });
+    assert.equal(r.totalChapters, 3, JSON.stringify(r));
+    assert.equal(r.allChapters, 3);
+    assert.equal(r.count, 3);
+    assert.equal(r.truncated, false);
+    assert.equal(r.bookUpdatedAt, 1700000000);
+    assert.equal(r.chapters[0].chapterId, 'c1');
+    assert.equal(r.chapters[0].titleJp, '第一章');
+    assert.equal(r.chapters[0].sourceCreateAt, 1690000001);
+    assert.equal(r.chapters[1].sourceCreateAt, null, '站点没给时间就是 null');
+    assert.equal(r.chapters[2].glossaryUuid, null, 'undefined 归一成 null');
+  });
+  await t('list_chapters：分页（offset/limit）与截断标记', async () => {
+    const r = await run(listChapters, { book: 'web:cat/book', offset: 1, limit: 1 });
+    assert.equal(r.totalChapters, 3);
+    assert.equal(r.count, 1);
+    assert.equal(r.truncated, true);
+    assert.equal(r.chapters[0].chapterId, 'c2');
+    const last = await run(listChapters, { book: 'web:cat/book', offset: 2, limit: 10 });
+    assert.equal(last.truncated, false);
+    assert.equal(last.chapters[0].chapterId, 'c3');
+  });
+  await t('list_chapters：非法 offset/limit 归一化', async () => {
+    const r = await run(listChapters, { book: 'web:cat/book', offset: -5, limit: 99999 });
+    assert.equal(r.offset, 0);
+    assert.equal(r.count, 3);
+    const bad = await run(listChapters, { book: 'web:cat/book', limit: 'x' });
+    assert.equal(bad.count, 3, 'limit 非数字 → 用默认 100');
+  });
+  await t('list_chapters：文库按 volumeId 过滤（保留卷归属）', async () => {
+    const all = await run(listChapters, { book: 'wenku:cat/book' });
+    assert.equal(all.totalChapters, 3);
+    assert.equal(all.bookUpdatedAt, null);
+    assert.equal(all.chapters[0].volumeId, 'v1');
+    const v1 = await run(listChapters, { book: 'wenku:cat/book', volumeId: 'v1' });
+    assert.equal(v1.totalChapters, 2);
+    assert.equal(v1.count, 2);
+    assert.ok(v1.chapters.every((c) => c.volumeId === 'v1'));
+    const v2 = await run(listChapters, { book: 'wenku:cat/book', volumeId: 'v2' });
+    assert.equal(v2.totalChapters, 1);
+    assert.equal(v2.chapters[0].chapterId, 'x1');
+  });
+  await t('list_chapters：只取目录，不抓整本正文/译文', async () => {
+    calls.length = 0;
+    await run(listChapters, { book: 'web:cat/book' });
+    assert.deepEqual(calls.map((c) => c[0]), ['getChapterCatalog']);
+  });
+  await t('read_chapter：原文/译文按段对齐（缺译为空串、空段保留）', async () => {
+    const r = await run(readChapter, { book: 'web:cat/book', chapterId: 'c1' });
+    assert.equal(r.totalParagraphs, 3);
+    assert.equal(r.count, 3);
+    assert.equal(r.paragraphs[0].n, 1);
+    assert.equal(r.paragraphs[0].jp, '原文一');
+    assert.equal(r.paragraphs[0].zh, '译文一');
+    assert.equal(r.paragraphs[1].jp, '', '空段保留、段号不塌陷');
+    assert.equal(r.paragraphs[1].zh, '');
+    assert.equal(r.paragraphs[2].jp, '原文三');
+    assert.equal(r.paragraphs[2].zh, '', '缺译处为空串');
+    assert.equal(r.translatedParagraphs, 1);
+  });
+  await t('read_chapter：translationCurrent 按 oldGlossaryId === glossaryId 判', async () => {
+    const r = await run(readChapter, { book: 'web:cat/book', chapterId: 'c1' });
+    assert.equal(r.glossaryId, 'g-current');
+    assert.equal(r.oldGlossaryId, 'g-old');
+    assert.equal(r.translationCurrent, false);
+  });
+  await t('read_chapter：只请求该章，sync 固定 false，参数透传', async () => {
+    calls.length = 0;
+    await run(readChapter, { book: 'wenku:cat/book', chapterId: 'w1', volumeId: 'v1', translator: 'gpt' });
+    assert.equal(calls.length, 1);
+    const c = calls[0];
+    assert.equal(c[0], 'getChapterTask');
+    assert.equal(c[2], 'w1');
+    assert.equal(c[3], 'gpt');
+    assert.equal(c[4], 'v1');
+    assert.ok(c[5].includes('"sync":false'), c[5]);
+  });
+  await t('read_chapter：offset/limit 切片，totalParagraphs 仍是全章段数', async () => {
+    const r = await run(readChapter, { book: 'web:cat/book', chapterId: 'c1', offset: 1, limit: 1 });
+    assert.equal(r.totalParagraphs, 3);
+    assert.equal(r.count, 1);
+    assert.equal(r.paragraphs[0].n, 2);
+  });
+  await t('read_chapter：缺 chapterId → 报错；不存在的书 → 报错', async () => {
+    await assert.rejects(() => run(readChapter, { book: 'web:cat/book' }), /chapterId/);
+    await assert.rejects(() => run(readChapter, { book: 'web:cat/none', chapterId: 'c1' }), /book 不存在/);
+  });
+  await t('两个工具都不需要审批（只读）', () => {
+    assert.ok(!listChapters.requiresApproval);
+    assert.ok(!readChapter.requiresApproval);
+  });
+}
+
 console.log(`\n通过 ${pass}，失败 ${fail}`);
 store.close();
 process.exit(fail === 0 ? 0 : 1);

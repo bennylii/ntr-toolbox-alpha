@@ -83,6 +83,33 @@ try {
   check('分页含 --button：分页检查 ok', statusOf(b, 'list-pagination') === 'ok', detailOf(b, 'list-pagination'));
   check('结构正常：无 warn、角标still 隐藏', b.warns.length === 0 && document.getElementById('ntr-sitecheck').style.display === 'none');
 
+  // ---------- B2. XPagination 新结构（2026-10 起真站列表页）：nav[aria-label="分页"] + 原生按钮 ----------
+  const mkXPag = (withNext) => {
+    const nav = document.createElement('nav');
+    nav.setAttribute('aria-label', '分页');
+    const prev = document.createElement('button');
+    prev.type = 'button';
+    prev.textContent = '上一页';
+    nav.appendChild(prev);
+    if (withNext) {
+      const next = document.createElement('button');
+      next.type = 'button';
+      next.textContent = '下一页';
+      nav.appendChild(next);
+    }
+    stage.appendChild(nav);
+    return nav;
+  };
+  stage.innerHTML = '';
+  mkList(2, true); mkXPag(true);
+  const b2 = await S.run({ silent: true, waitMs: 200 });
+  check('XPagination 结构：分页检查 ok 且明细报出新结构', statusOf(b2, 'list-pagination') === 'ok' && /XPagination/.test(detailOf(b2, 'list-pagination') || ''), detailOf(b2, 'list-pagination'));
+  check('XPagination 结构：条目检查不受影响', statusOf(b2, 'list-items') === 'ok', detailOf(b2, 'list-items'));
+  stage.innerHTML = '';
+  mkList(2, true); mkXPag(false);
+  const b3 = await S.run({ silent: true, waitMs: 200 });
+  check('XPagination 结构缺「下一页」按钮 → warn', statusOf(b3, 'list-pagination') === 'warn', detailOf(b3, 'list-pagination'));
+
   // ---------- C. 模拟"站点改版"：条目容器/翻页按钮都变了 ----------
   stage.innerHTML = ''; mkList(2, false); mkPag(false);
   clearNotes();
@@ -93,7 +120,7 @@ try {
   check('warns 里两条明细齐全', c.warns.length === 2, c.warns);
   const ind = document.getElementById('ntr-sitecheck');
   check('面板信息栏出现「⚠ 自检 2」角标', ind.style.display !== 'none' && /自检 2/.test(ind.textContent), ind.textContent);
-  check('角标 title 写明问题（.n-list-item / --button）', /\.n-list-item/.test(ind.title) && /--button/.test(ind.title), ind.title);
+  check('角标 title 写明问题（.n-list-item / 分页结构）', /\.n-list-item/.test(ind.title) && /分页结构/.test(ind.title), ind.title);
 
   stage.innerHTML = ''; mkList(3, true); mkPag(true);
   await S.run({ silent: true, waitMs: 200 });

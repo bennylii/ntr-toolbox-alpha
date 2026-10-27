@@ -1,0 +1,403 @@
+// daemon/epub-import-test.mjs —— EPUB 导入纯函数测试（无网络；ZIP/XHTML/对齐/铺位全离线）
+// 跑法：node daemon/epub-import-test.mjs（不需要 mock）
+import { execPath } from 'node:process';
+import zlib from 'node:zlib';
+
+let pass = 0;
+let fail = 0;
+const failures = [];
+const ok = (name, cond) => {
+  if (cond) { pass += 1; console.log(`  ✓ ${name}`); }
+  else { fail += 1; failures.push(name); console.log(`  ✗ ${name}`); }
+};
+const section = (t) => console.log(`\n== ${t} ==`);
+const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+// ---- 合成 EPUB 工具：手写 ZIP（stored/deflate），不依赖任何库 ----
+const CRC_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n += 1) {
+    let c = n;
+    for (let k = 0; k < 8; k += 1) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    t[n] = c >>> 0;
+  }
+  return t;
+})();
+const crc32 = (buf) => {
+  let c = 0xffffffff;
+  for (const b of buf) c = CRC_TABLE[(c ^ b) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+};
+const dosTime = (d) => ((d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1)) & 0xffff;
+const dosDate = (d) => (((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate()) & 0xffff;
+
+// entries: [{ name, data: Buffer, method: 0|8 }]
+function buildZip(entries, { withComment = false, truncateCentral = false } = {}) {
+  const locals = [];
+  const central = [];
+  let offset = 0;
+  const now = new Date(2026, 0, 1, 12, 0, 0);
+  for (const e of entries) {
+    const nameBuf = Buffer.from(e.name, 'utf8');
+    const data = e.method === 8 ? zlib.deflateRawSync(e.data) : e.data;
+    const crc = crc32(e.data);
+    const lfh = Buffer.alloc(30);
+    lfh.writeUInt32LE(0x04034b50, 0);
+    lfh.writeUInt16LE(20, 4);
+    lfh.writeUInt16LE(0, 6);
+    lfh.writeUInt16LE(e.method, 8);
+    lfh.writeUInt16LE(dosTime(now), 10);
+    lfh.writeUInt16LE(dosDate(now), 12);
+    lfh.writeUInt32LE(crc, 14);
+    lfh.writeUInt32LE(data.length, 18);
+    lfh.writeUInt32LE(e.data.length, 22);
+    lfh.writeUInt16LE(nameBuf.length, 26);
+    lfh.writeUInt16LE(0, 28);
+    locals.push(lfh, nameBuf, data);
+    const cen = Buffer.alloc(46);
+    cen.writeUInt32LE(0x02014b50, 0);
+    cen.writeUInt16LE(20, 4);
+    cen.writeUInt16LE(20, 6);
+    cen.writeUInt16LE(0, 8);
+    cen.writeUInt16LE(e.method, 10);
+    cen.writeUInt16LE(dosTime(now), 12);
+    cen.writeUInt16LE(dosDate(now), 14);
+    cen.writeUInt32LE(crc, 16);
+    cen.writeUInt32LE(data.length, 20);
+    cen.writeUInt32LE(e.data.length, 24);
+    cen.writeUInt16LE(nameBuf.length, 28);
+    cen.writeUInt16LE(0, 30);
+    cen.writeUInt16LE(0, 32);
+    cen.writeUInt16LE(0, 34);
+    cen.writeUInt16LE(0, 36);
+    cen.writeUInt32LE(0, 38);
+    cen.writeUInt32LE(offset, 42);
+    central.push(cen, nameBuf);
+    offset += 30 + nameBuf.length + data.length;
+  }
+  const cenBuf = Buffer.concat(central);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(cenBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(withComment ? 8 : 0, 20);
+  const tail = withComment ? Buffer.from('epub+test') : Buffer.alloc(0);
+  let out = Buffer.concat([...locals, cenBuf, eocd, tail]);
+  if (truncateCentral) {
+    // 把中央目录大小清 0 并把 EOCD 指向文件头之前 → 找不到目录
+    out = Buffer.concat([Buffer.concat(locals), Buffer.alloc(22)]);
+    out.writeUInt32LE(0x06054b50, out.length - 22);
+    out.writeUInt32LE(0xffffffff, out.length - 6);
+  }
+  return out;
+}
+
+const chapterXhtml = (title, paras) => `<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml"><head><title>${title}</title></head>
+<body><h1>${title}</h1>${paras.map((p) => `<p>${p}</p>`).join('')}</body></html>`;
+
+function buildEpub({ items, method = 0, opfExtra = '' } = {}) {
+  const container = `<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`;
+  const spine = items.map((_, i) => `<itemref idref="c${i + 1}"/>`).join('');
+  const manifest = items.map((_, i) => `<item id="c${i + 1}" href="Text/ch${String(i + 1).padStart(3, '0')}.xhtml" media-type="application/xhtml+xml"/>`).join('');
+  const opf = `<?xml version="1.0" encoding="utf-8"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>测试书</dc:title><dc:language>zh-CN</dc:language>${opfExtra}</metadata>
+<manifest>${manifest}<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/></manifest>
+<spine>${spine}</spine></package>`;
+  const nav = `<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"><body><nav><ol>${items.map((it, i) => `<li><a href="Text/ch${String(i + 1).padStart(3, '0')}.xhtml">${it.navTitle || it.title || `第${i + 1}章`}</a></li>`).join('')}</ol></nav></body></html>`;
+  const entries = [{ name: 'mimetype', data: Buffer.from('application/epub+zip'), method: 0 }];
+  for (let i = 0; i < items.length; i += 1) {
+    entries.push({ name: `OEBPS/Text/ch${String(i + 1).padStart(3, '0')}.xhtml`, data: Buffer.from(chapterXhtml(items[i].title || `第${i + 1}章`, items[i].paragraphs), 'utf8'), method: items[i].method ?? method });
+  }
+  entries.push({ name: 'OEBPS/content.opf', data: Buffer.from(opf, 'utf8'), method: 0 });
+  entries.push({ name: 'OEBPS/nav.xhtml', data: Buffer.from(nav, 'utf8'), method: 0 });
+  entries.push({ name: 'META-INF/container.xml', data: Buffer.from(container, 'utf8'), method: 0 });
+  return buildZip(entries);
+}
+
+const {
+  readZipIndex, readZipEntry, decodeEntities, xhtmlToParagraphs, xhtmlTitle,
+  parseEpub, normalizeForMatch, textSimilarity, alignEpubChapters, alignParagraphs,
+  buildChapterParagraphs,
+} = await import('./epub-import.mjs');
+
+// ------------------------------------------------ ZIP ----
+section('ZIP：stored / deflate / 损坏 / 越界');
+{
+  const idx = readZipIndex(buildZip([
+    { name: 'a.txt', data: Buffer.from('hello') },
+    { name: 'b.txt', data: Buffer.from('world world world'), method: 8 },
+  ]));
+  ok('stored 读取', readZipEntry(idx, 'a.txt').toString() === 'hello');
+  ok('deflate 读取', readZipEntry(idx, 'b.txt').toString() === 'world world world');
+  ok('缺失条目返回 null', readZipEntry(idx, 'nope.txt') === null);
+  const withComment = readZipIndex(buildZip([{ name: 'a.txt', data: Buffer.from('x') }], { withComment: true }));
+  ok('EOCD 带注释仍可定位', readZipEntry(withComment, 'a.txt').toString() === 'x');
+  let threw = '';
+  try { readZipIndex(Buffer.from('not a zip')); } catch (e) { threw = e.message; }
+  ok('非 ZIP 报错', /ZIP/.test(threw));
+  threw = '';
+  try { readZipIndex(buildZip([{ name: 'a.txt', data: Buffer.from('x') }], { truncateCentral: true })); } catch (e) { threw = e.message; }
+  ok('中央目录越界报错', /越界|损坏/.test(threw));
+  threw = '';
+  try {
+    const bad = buildZip([{ name: 'a.txt', data: Buffer.from('x') }]);
+    bad.writeUInt16LE(7, bad.length - 22 + 10);   // EOCD 中央目录条目数（offset 10）声明 7 个 → 目录区越界
+    readZipIndex(bad);
+  } catch (e) { threw = e.message; }
+  ok('中央目录损坏报错', /损坏/.test(threw));
+  threw = '';
+  try {
+    const idx2 = readZipIndex(buildZip([{ name: 'a.bin', data: Buffer.from([1, 2, 3]) }]));
+    idx2.entries.get('a.bin').method = 99;
+    readZipEntry(idx2, 'a.bin');
+  } catch (e) { threw = e.message; }
+  ok('不支持的压缩方式报错', /压缩方式/.test(threw));
+}
+
+// ------------------------------------------------ XHTML ----
+section('XHTML：实体 / br / 标题');
+{
+  ok('实体解码', decodeEntities('&lt;a&gt;&amp;&quot;&#x4e00;&#20108;&nbsp;b') === '<a>&"一二 b');
+  ok('<p> 切段', eq(xhtmlToParagraphs('<p>一</p><p>二</p>'), ['一', '二']));
+  ok('<br> 拆段', eq(xhtmlToParagraphs('<p>一<br/>二<br>三</p>'), ['一', '二', '三']));
+  ok('嵌套标签剥离', eq(xhtmlToParagraphs('<p><em>强</em>调</p>'), ['强调']));
+  ok('空白折叠', eq(xhtmlToParagraphs('<p>  a　 b </p>'), ['a b']));
+  ok('h1 标题', xhtmlTitle('<body><h1>卷一· start</h1></body>') === '卷一· start');
+  ok('无标题为空串', xhtmlTitle('<body><p>x</p></body>') === '');
+}
+
+// ------------------------------------------------ parseEpub ----
+section('parseEpub：spine 顺序 / nav 标题 / 空正文');
+{
+  const epub = buildEpub({
+    items: [
+      { title: '序章', paragraphs: [] },
+      { title: '第一章', navTitle: 'nav 第一章', paragraphs: ['「吾乃寄宿于言语之魂。」', '她说的是那句话。'] },
+      { title: '第二章', paragraphs: ['第二段正文在这里'] },
+    ],
+  });
+  const parsed = parseEpub(epub);
+  ok('条目数', parsed.items.length === 3);
+  ok('书名', parsed.title === '测试书');
+  ok('spine 顺序 = 文件顺序', parsed.items[1].href.endsWith('ch002.xhtml'));
+  ok('nav 标题优先于 h1', parsed.items[1].title === 'nav 第一章');
+  ok('nav 缺省时回落 h1', parsed.items[2].title === '第二章');
+  ok('空正文项保留', eq(parsed.items[0].paragraphs, []));
+  const bad = Buffer.from(' PK garbage');
+  let threw = '';
+  try { parseEpub(bad); } catch (e) { threw = e.message; }
+  ok('非 EPUB 报错', /ZIP|EPUB/.test(threw));
+}
+
+// ------------------------------------------------ 相似度 ----
+section('相似度：归一化 / 短文本');
+{
+  ok('全等', textSimilarity('「我宿于言叶之魂」', '「我宿于言叶之魂」') === 1);
+  ok('标点空白不敏感', textSimilarity('我宿于、言叶之魂。', '我宿于言叶之魂') > 0.9);
+  ok('改写句仍有较高相似度', textSimilarity('我宿于言叶之魂', '吾乃寄宿于言语之魂') > 0.3);
+  ok('无关文本低相似', textSimilarity('今天天气很好', '魔导书在燃烧') < 0.3);
+  ok('归一化去标点', normalizeForMatch('「嗯？！」——') === '嗯');
+}
+
+// ------------------------------------------------ 章节对齐 ----
+section('alignEpubChapters：分组锚点 / 首段多余条目 / 结构不符拒绝');
+{
+  const site = [
+    { volumeId: 'v1', chapterId: '', titleJp: '第一卷' },
+    { volumeId: 'v1', chapterId: 'c1', titleJp: '章1' },
+    { volumeId: 'v1', chapterId: 'c2', titleJp: '章2' },
+    { volumeId: 'v1', chapterId: '', titleJp: '第二卷' },
+    { volumeId: 'v1', chapterId: 'c3', titleJp: '章3' },
+  ];
+  const epub = [
+    { title: '书名页', paragraphs: ['这是封面文字'] },   // 多余条目
+    { title: '第一卷', paragraphs: [] },
+    { title: '章1', paragraphs: ['a'] },
+    { title: '章2', paragraphs: ['b'] },
+    { title: '第二卷', paragraphs: [] },
+    { title: '章3', paragraphs: ['c'] },
+  ];
+  const r = alignEpubChapters(epub, site);
+  ok('多余条目被跳过', r.extras.length === 1 && r.extras[0].epubIndex === 0);
+  ok('三对章节', r.pairs.length === 3);
+  ok('配对正确', eq(r.pairs.map((p) => p.chapterId), ['c1', 'c2', 'c3']));
+  ok('无错误', r.errors.length === 0);
+
+  const r2 = alignEpubChapters([
+    { title: 'x', paragraphs: ['1'] },
+    { title: 'y', paragraphs: ['2'] },
+  ], [{ chapterId: 'c1' }, { chapterId: 'c2' }, { chapterId: 'c3' }]);
+  ok('结构不符整本拒绝', r2.errors.length === 1 && r2.pairs.length === 0);
+}
+
+// ------------------------------------------------ 段落对齐 ----
+section('alignParagraphs：等数 / EPUB 少 / EPUB 多 / 改写句');
+{
+  const site = ['「我宿于言叶之魂。」', '她说。', '「诶？！」', '我点点头。', '「原来如此。」'];
+  const epubSame = ['「我宿于言叶之魂。」', '她说。', '「诶？！」', '我点点头。', '「原来如此。」'];
+  const a1 = alignParagraphs(epubSame, site);
+  ok('完全相同 1:1', a1.pairs.length === 5 && a1.unmatchedEpub.length === 0 && a1.unmatchedSlots.length === 0);
+
+  const epubFew = ['「我宿于言叶之魂。」她说。'];   // 两行被合并成一段
+  const a2 = alignParagraphs(epubFew, site);
+  ok('合并段命中首个槽位', a2.pairs.length === 1 && a2.pairs[0][1] === 0);
+  ok('其余槽位 unmatched', a2.unmatchedSlots.length === 4);
+
+  const epubMore = ['前情提要（EPUB 特有）', '「我宿于言叶之魂。」', '她说。', '「诶？！」', '我点点头。', '「原来如此。」'];
+  const a3 = alignParagraphs(epubMore, site);
+  ok('多余段不挤占槽位', a3.pairs.length === 5 && a3.unmatchedEpub.length === 1);
+  ok('槽位全部命中', a3.unmatchedSlots.length === 0);
+  ok('单调顺序保持', eq(a3.pairs.map((p) => p[1]), [0, 1, 2, 3, 4]));
+
+  const reworded = ['「吾乃寄宿于言语之魂。」', '她说。', '「诶？！」', '我点点头，表示同意。', '「原来如此。」'];
+  const a4 = alignParagraphs(reworded, site);
+  ok('改写句仍能对齐（相似度 ≥ 门槛）', a4.pairs.length === 5);
+  ok('改写句不跨槽错配', a4.pairs.every(([e, s]) => e === s));
+  // 重写幅度过大的行（相似度 < 门槛 0.35）宁可不配也不错配（保守设计）：
+  // 落不到匹配就保留站点旧译，不会把 B 行译文铺进 A 行
+  const heavilyReworded = ['「我宿于言叶之魂。」', '她说道，语气平静而温柔。', '「诶？！」', '我点点头，表示同意。', '「原来如此。」'];
+  const a6 = alignParagraphs(heavilyReworded, site);
+  const crossed = a6.pairs.some(([e, s]) => e !== s);
+  ok('重写幅度过大不跨槽错配', !crossed && a6.unmatchedEpub.length === a6.unmatchedSlots.length);
+}
+
+// ------------------------------------------------ 铺位 ----
+section('buildChapterParagraphs：槽位铺回 / 空段模式 / 并段 / 拒绝');
+{
+  const jp = ['原文第一段', '', '原文第二段', '原文第三段', '原文第四段'];
+  const bridge = ['旧译的第一段', '', '旧译的第二段', '旧译的第三段', '旧译的第四段'];
+  // EPUB 把站点两行并成一段（slot2 用并段译文，slot3 没有对应段 → 保留旧译）
+  const r1 = buildChapterParagraphs({
+    epubParas: ['新译的第一段', '新译的第二段内容并段', '新译的第四段'],
+    jp, bridge,
+  });
+  ok('ok', r1.status === 'ok');
+  ok('长度 = 槽位数', r1.paragraphsZh.length === 5);
+  ok('空段模式保持', r1.paragraphsZh[1] === '');
+  ok('命中槽位用 EPUB 译文', r1.paragraphsZh[0] === '新译的第一段' && r1.paragraphsZh[2] === '新译的第二段内容并段' && r1.paragraphsZh[4] === '新译的第四段');
+  ok('未覆盖槽位保留站点旧译', r1.paragraphsZh[3] === '旧译的第三段');
+  ok('并段计数', r1.stats.merged === 0 && r1.stats.keptSite === 1);
+
+  // EPUB 多一段（文件头特有）→ 并进最近的已匹配槽位
+  const r2 = buildChapterParagraphs({
+    epubParas: ['EPUB 特有的一段说明', '新译的第一段', '新译的第二段', '新译的第三段', '新译的第四段'],
+    jp, bridge,
+  });
+  ok('ok（EPUB 多一段）', r2.status === 'ok');
+  ok('多余段并入首槽', r2.paragraphsZh[0].startsWith('新译的第一段') && /EPUB 特有的一段说明/.test(r2.paragraphsZh[0]));
+
+  // 站点还没译（bridge 有空槽）→ 整章跳过
+  const r3 = buildChapterParagraphs({ epubParas: ['新译的第一段内容'], jp, bridge: ['旧译的第一段', '', '', '', ''] });
+  ok('空桥接槽位整章跳过', r3.status === 'skip' && /没有译文|无法定位/.test(r3.reason));
+
+  // 无桥接 → 跳过
+  const r4 = buildChapterParagraphs({ epubParas: ['新译的第一段内容'], jp, bridge: null });
+  ok('无桥接跳过', r4.status === 'skip');
+
+  // EPUB 该章是缺译占位 → 跳过
+  const r5 = buildChapterParagraphs({ epubParas: ['GPT翻译缺失。'], jp, bridge });
+  ok('缺译占位跳过', r5.status === 'skip');
+
+  // 相似度过低（bridge 与 EPUB 完全无关）→ 覆盖率不足拒绝
+  const r6 = buildChapterParagraphs({
+    epubParas: ['完全无关的甲文本在这里', '另外一段乙文本在这里', '再来一段丙文本在这里', '最后一段丁文本在这里'],
+    jp: ['日文甲乙丙丁', '日文乙丙丁甲', '日文丙丁甲乙', '日文丁甲乙丙'],
+    bridge: ['Completely unrelated alpha', 'Beta beta beta', 'Gamma gamma gamma', 'Delta delta delta'],
+  });
+  ok('覆盖率不足拒绝', r6.status === 'skip' && /置信度不足/.test(r6.reason));
+
+  // minCoverage=0 → 无关也能铺（纯位置/DP 兜底）
+  const r7 = buildChapterParagraphs({
+    epubParas: ['甲乙丙丁', '乙丙丁甲', '丙丁甲乙', '丁甲乙丙'],
+    jp: ['日文甲乙丙丁', '日文乙丙丁甲', '日文丙丁甲乙', '日文丁甲乙丙'],
+    bridge: [' unrelated text ', 'Beta beta beta', 'Gamma gamma gamma', 'Delta delta delta'],
+    minCoverage: 0,
+  });
+  ok('minCoverage=0 放行', r7.status === 'ok');
+  ok('放行后长度与空模式合法', r7.paragraphsZh.length === 4);
+}
+
+// ------------------------------------------------ 端到端（prepareEpubImport + verifyImport 合同）----
+section('契约格式与 verifyImport 兼容');
+{
+  // 用合成 EPUB + 假 client 走完 prepareEpubImport，确认产出能直接进 verifyImport 的输入约定
+  const { prepareEpubImport } = await import('./epub-import.mjs');
+  const siteToc = [
+    { volumeId: '', chapterId: '', titleJp: '卷一' },
+    { volumeId: '', chapterId: 'c1', titleJp: '章1' },
+    { volumeId: '', chapterId: 'c2', titleJp: '章2' },
+  ];
+  const jpByChapter = {
+    c1: ['jp1-1', 'jp1-2', 'jp1-3'],
+    c2: ['jp2-1', '', 'jp2-2', 'jp2-3'],
+  };
+  const zhByChapter = {
+    c1: ['zh1-1', 'zh1-2', 'zh1-3'],
+    c2: ['zh2-1', '', 'zh2-2', 'zh2-3'],
+  };
+  const epub = buildEpub({
+    items: [
+      { title: '卷一', paragraphs: [] },
+      { title: '章1', paragraphs: ['zh1-1', 'zh1-2', 'zh1-3'] },
+      { title: '章2', paragraphs: ['zh2-1', 'zh2-2', 'zh2-3'] },
+    ],
+  });
+  const client = {
+    async getTranslateTasks(book, translator) {
+      if (translator !== 'gpt') throw new Error('只支持 gpt');
+      return [{ volumeId: '', toc: siteToc }];
+    },
+    async getChapterTask(book, chapterId, translator, volumeId, options = {}) {
+      if (book.kind === 'web' && !('sync' in options)) throw new Error('sync 必填');
+      return { paragraphJp: jpByChapter[chapterId], oldParagraphZh: zhByChapter[chapterId], glossaryId: 'g1' };
+    },
+  };
+  const prep = await prepareEpubImport({ client, book: { key: 'web:test/n1', kind: 'web', providerId: 'test', novelId: 'n1' }, buffer: epub });
+  ok('两章可提交', prep.diagnostics.usable === 2);
+  ok('多余组标题被跳过', prep.diagnostics.skipped === 0);
+  ok('行数 = 各章全部槽位（含空段，契约格式一行一段）', prep.manifest.linesTotal === 3 + 4);
+  ok('行数与清单一致', prep.lines.length === prep.manifest.linesTotal);
+  ok('章2空段原位为空行（与站点槽位同构）', prep.lines.slice(3).join('|') === 'zh2-1||zh2-2|zh2-3');
+  ok('清单 jpSha1 可复算', prep.manifest.chapters[0].jpSha1 !== '' && prep.manifest.chapters[1].count === 4);
+
+  // verifyImport 逐章核对（getChapter 返回同源数据 → 应全过）
+  const { verifyImport } = await import('./lg-align.mjs');
+  const report = await verifyImport({
+    resultLines: prep.lines, manifest: prep.manifest,
+    getChapter: async (chapterId) => ({ paragraphJp: jpByChapter[chapterId], glossaryId: 'g1' }),
+  });
+  ok('verifyImport 全过', report.okCount === 2 && report.globalError === '');
+  ok('glossaryId 透传', report.chapters.every((c) => c.glossaryId === 'g1'));
+  ok('空模式校验通过', report.chapters.every((c) => c.ok));
+
+  // buildEpubReadbackManifest：跳过章补 bridgeLines / 未译章补缺失标记 → 全书清单章数 = 站点目录章数
+  const { buildEpubReadbackManifest } = await import('./epub-import.mjs');
+  const rb = buildEpubReadbackManifest({
+    manifest: prep.manifest,
+    lines: prep.lines,
+    chapters: [
+      { chapterId: 'c1', volumeId: '', title: '章1', status: 'ok' },
+      { chapterId: 'cX', volumeId: '', title: '缺译章', status: 'skip', reason: 'x', bridgeLines: null },
+      { chapterId: 'c2', volumeId: '', title: '章2', status: 'ok' },
+    ],
+  });
+  ok('回读清单行数 = 契约行 + 缺失标记', rb.manifest.linesTotal === prep.lines.length + 1);
+  ok('回读清单章数覆盖全部（含跳过章）', rb.manifest.chapters.length === 3);
+  ok('缺失标记行（c1 三行 + 标记 + c2 四行，标记在第 4 行）', rb.lines[3] === 'GPT翻译缺失。' && rb.lines[4] === 'zh2-1');
+  ok('回读清单 source 标记', rb.manifest.source === 'epub-readback');
+}
+
+section('完成');
+console.log(`\n结果：${pass} 通过 / ${fail} 失败`);
+if (fail > 0) {
+  console.log('失败用例：');
+  for (const f of failures) console.log(`  - ${f}`);
+  process.exitCode = 1;
+}
+void execPath;

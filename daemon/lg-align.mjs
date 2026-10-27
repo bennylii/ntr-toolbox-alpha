@@ -219,7 +219,7 @@ export function splitBlocks(lines) {
 //   要求两侧非空行数一致，再把译文非空行按序铺回原文段落数组（空段落原位回填空串）。
 // 硬校验不打折：块数一致、逐章原文 sha1、逐章非空行数一致、重建行数 == 清单行数；任一章不过即整体拒绝。
 // 返回 { ok:true, lines, chapters, untranslated, blankCollapsed:true } | { ok:false, reason }
-export function convertSiteFormatLoose({ zhLines, jpLines, manifest }) {
+export function convertSiteFormatLoose({ zhLines, jpLines, manifest, countMismatch = 'fail' }) {
   const zh = zhLines || [];
   const jp = jpLines || [];
   const entries = (manifest && manifest.chapters) || [];
@@ -228,9 +228,17 @@ export function convertSiteFormatLoose({ zhLines, jpLines, manifest }) {
   const jpBlocks = splitBlocks(jp);
   const zhBlocks = splitBlocks(zh);
   if (jpBlocks.length === 0) return fail('站点原文里没有「# 」标题行（不是 mode=jp 整本导出？）');
-  if (zhBlocks.length !== jpBlocks.length) {
-    return fail(`块数不一致：译文 ${zhBlocks.length} 块 / 站点原文 ${jpBlocks.length} 块（译文与站点原文不是同一份导出？）`);
+  if (zhBlocks.length > jpBlocks.length) {
+    return fail(`块数不一致：译文 ${zhBlocks.length} 块 / 站点原文 ${jpBlocks.length} 块（译文比原文块还多，不是同一份导出？）`);
   }
+  // 译文块数 ≤ 原文块数：尾部多出的原文块 = 译文下载后站点又连载的新章。
+  // 已译章照常对齐；耗尽后的清单章按「无译文」铺空行（verifyImport 会判「该章没有译文…跳过上传」，
+  // 不会污染已译章）；truncated=true 让报告注明「译文未覆盖全部章」。
+  const truncated = zhBlocks.length < jpBlocks.length;
+  // countMismatch:'skip'（真实来路：个别章译者把一行拆成两行 / 多写一行，非空行数差 ±N）——
+  // 这类章无法自动归位（错一行则全章逐行错位），铺空行交 verifyImport 判「该章没有译文」跳过上传，
+  // 其余章照常导入，不再整本拒绝。默认 'fail' 保持宁可拒绝的硬校验。
+  const driftSkip = countMismatch === 'skip';
   const nonEmpty = (arr) => (arr || []).filter((l) => String(l).trim() !== '');
   // 块内锚定：标题后第 1/2 行起（第 1 行是结构空行，若首段本身是空段则要退到第 2 行），
   // 取 count 行且 sha1 命中，并要求块内剩余行全空（否则说明探进了下一块——卷标题块正文为空，窗口搜索会越界）。
@@ -252,21 +260,38 @@ export function convertSiteFormatLoose({ zhLines, jpLines, manifest }) {
   let ei = 0;
   for (let k = 0; k < jpBlocks.length && ei < entries.length; k += 1) {
     const entry = entries[ei];
+    // 译文块已耗尽（尾部新章）：该章按无译文铺空行（missing 上报，提交侧跳过）
+    if (k >= zhBlocks.length) {
+      lines.push(...new Array(entry.count).fill(''));
+      untranslated += jpBlocks[k].lines.filter((l) => String(l).trim() !== '').length;
+      chapters.push({ chapterId: entry.chapterId, title: entry.title || '', count: entry.count, fileStart: -1, titlePos: jpBlocks[k].titlePos, untranslated, missing: true, noZhBlock: true });
+      ei += 1;
+      continue;
+    }
     const jpBlock = matchChapterBlock(jpBlocks[k], entry);
     if (!jpBlock) continue;   // 不对应章节的块（卷/分组标题）；整本对不齐时由下面的「还有 N 章没找到」兜住
-    const zhBody = zhBlocks[k].lines;
+    const zhBody = k < zhBlocks.length ? zhBlocks[k].lines : [];
+    const zhExhausted = k >= zhBlocks.length || nonEmpty(zhBody).length === 0;   // 译文耗尽或该块正文全空（截断尾部）
     const zhNE = nonEmpty(zhBody);
     const jpNE = nonEmpty(jpBlock);
-    // 该块整章是「缺译标记」→ 视为零行译文，按原文段落数原位铺空串
-    const marked = zhNE.length === 1 && isMissingTranslationMarker(zhNE[0]);
+    // 该块整章是「缺译标记」（或译文侧根本没有正文）→ 视为零行译文，按原文段落数原位铺空串
+    const marked = zhExhausted || (zhNE.length === 1 && isMissingTranslationMarker(zhNE[0]));
     if (!marked && zhNE.length !== jpNE.length) {
+      if (driftSkip) {
+        // 译者拆行章：铺空行、missing 上报（提交侧跳过），不整本拒绝
+        lines.push(...new Array(entry.count).fill(''));
+        untranslated += jpNE.length;
+        chapters.push({ chapterId: entry.chapterId, title: entry.title || '', count: entry.count, fileStart: -1, titlePos: jpBlocks[k].titlePos, untranslated, missing: true, countMismatch: true });
+        ei += 1;
+        continue;
+      }
       return fail(`清单第 ${entry.chapterId} 章（${entry.title || ''}）译文非空行数 ${zhNE.length} 与原文非空段落数 ${jpNE.length} 不符（译文与站点原文不是同一份导出？）`);
     }
     if (marked) untranslated += jpNE.length;
     else for (let i = 0; i < zhNE.length; i += 1) if (zhNE[i] === jpNE[i]) untranslated += 1;
     let cur = 0;
     for (const p of jpBlock) lines.push(String(p).trim() === '' || marked ? '' : zhNE[cur++]);
-    chapters.push({ chapterId: entry.chapterId, title: entry.title || '', count: entry.count, fileStart: zhBlocks[k].titlePos, titlePos: jpBlocks[k].titlePos, untranslated, missing: marked });
+    chapters.push({ chapterId: entry.chapterId, title: entry.title || '', count: entry.count, fileStart: k < zhBlocks.length ? zhBlocks[k].titlePos : -1, titlePos: jpBlocks[k].titlePos, untranslated, missing: marked, ...(zhExhausted ? { noZhBlock: true } : {}) });
     ei += 1;
   }
   if (ei !== entries.length) {
@@ -276,7 +301,7 @@ export function convertSiteFormatLoose({ zhLines, jpLines, manifest }) {
   if (manifest.linesTotal && lines.length !== manifest.linesTotal) {
     return fail(`对齐后行数 ${lines.length} 与清单 ${manifest.linesTotal} 不符`);
   }
-  return { ok: true, lines, chapters, untranslated, blankCollapsed: true };
+  return { ok: true, lines, chapters, untranslated, blankCollapsed: true, ...(truncated ? { truncated: true } : {}) };
 }
 
 // 站点整本原文（mode=jp）→ 行数组（站点格式译文的对齐基准）
@@ -296,7 +321,9 @@ export async function fetchSiteExportLines(client, book) {
 // 抓整本原文是一次 2MB 级请求，代理链路抖动时容易整场失败——用 rounds 轮次 + 轮间歇再试，
 // 全轮失败时把原因放进 alignError（调用方拼进错误消息，别让用户只看到「行数不符」）。
 // 返回 { lines, converted, convertMode:'strict'|'loose'|'', note, sitefmt?, fatal?, alignError? }
-export async function alignLgResult({ client, book, manifest, resultLines, log = null, rounds = 3, roundDelayMs = 2000 }) {
+// countMismatch:'skip' 透传给折叠空行版对齐：个别章译者拆行（非空行数不符）时铺空行跳过该章，
+// 其余章照常导入（默认整本拒绝——宁可拒绝不错位；真实来路见 lg-align-test「译者拆行章」用例）。
+export async function alignLgResult({ client, book, manifest, resultLines, log = null, rounds = 3, roundDelayMs = 2000, countMismatch = 'fail' }) {
   const lines = resultLines || [];
   const say = (m) => { try { log && log(m); } catch { } };
   const expectedKey = manifest && manifest.book && manifest.book.key;
@@ -320,7 +347,7 @@ export async function alignLgResult({ client, book, manifest, resultLines, log =
         return { lines: conv.lines, converted: true, convertMode: 'strict', note, sitefmt: { chapters: conv.chapters.length, untranslated: conv.untranslated } };
       }
       // 严格模式按绝对行号切片；折叠空行版译文（连续空行被并成 1 个）必然错位 → 回落块序对齐
-      const loose = convertSiteFormatLoose({ zhLines: lines, jpLines, manifest });
+      const loose = convertSiteFormatLoose({ zhLines: lines, jpLines, manifest, countMismatch });
       if (loose.ok) {
         say(`  · 严格对齐未通过（${conv.reason}），改用折叠空行版块序对齐`);
         const note = `已识别站点导出格式（折叠空行版）：按块序 + 非空行映射对齐 ${loose.chapters.length} 章`;

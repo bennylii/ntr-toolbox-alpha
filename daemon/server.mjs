@@ -13,11 +13,12 @@ import { UI_HTML } from './ui.mjs';
 import { createJobQueue } from './job-queue.mjs';
 import { restoreSnapshot, applyProposal } from './glossary-io.mjs';
 import { exportBookSource, splitResultLines, verifyImport, alignLgResult, readImportState } from './lg-align.mjs';
+import { prepareEpubImport, buildEpubReadbackManifest } from './epub-import.mjs';
 import { PRESET_NAMES, presetInfo, readTextPreserveConfig } from './preserve.mjs';
 import { VERSION } from './version.mjs';
 import { createProxyFetch, normalizeProxyConfig, assertProxyConfig, curlAvailable } from './proxy.mjs';
 import { resetSummaryIfBeyond } from './agent-session.mjs';
-import { poolView, poolEnabled, resolveSelections, mergeSavedWorkers, mergeAuthWorkers, findWorker } from './worker-pool.mjs';
+import { poolView, poolEnabled, resolveSelections, mergeSavedWorkers, mergeAuthWorkers, findWorker, normalizeWorkers } from './worker-pool.mjs';
 import { PROFILES, defaultEndpoint } from './llm-protocol.mjs';
 
 const DAEMON_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -32,6 +33,7 @@ const CORS_BASE = {
 };
 
 const cut0 = (s, n) => { const t = String(s == null ? '' : s); return t.length > n ? t.slice(0, n - 1) + '…' : t; };
+const sha1Buf = (buf) => crypto.createHash('sha1').update(buf).digest('hex');
 
 const originAllowed = (origin, extraOrigins = []) => {
   if (!origin) return true;   // curl/Node 直连（无 Origin）
@@ -374,6 +376,42 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
         send(200, { ok: true });
         return;
       }
+      // 端点改名：id 是停用表与三个选择键（llm/agent.llm/workspace）的关联键，
+      // 必须原子迁移，否则改名后选择落空、停用态丢失。
+      if (req.method === 'POST' && url.pathname === '/settings/rename-worker') {
+        const body = await readBody();
+        const from = String(body.from || '').trim();
+        const to = String(body.to || '').trim().slice(0, 200);
+        const workers = store.getConfig('workers') || [];
+        const src = workers.find((w) => w && w.id === from);
+        if (!from || !to) { send(400, { ok: false, error: '缺少 from/to' }); return; }
+        if (!src) { send(404, { ok: false, error: `端点不存在：${from}` }); return; }
+        if (to === from) { send(200, { ok: true, unchanged: true }); return; }
+        if (workers.some((w) => w && w.id === to)) { send(409, { ok: false, error: `已存在同名端点：${to}` }); return; }
+        const renamed = workers.map((w) => (w.id === from ? { ...w, id: to } : w));
+        let off = store.getConfig('workerOff') || {};
+        if (off[from] === true) { off = { ...off, [from]: undefined, [to]: true }; }
+        const fix = (id) => (id === from ? to : id);
+        const llm = llmConfig();
+        if (llm.workerId === from) store.setConfig('llm', { ...llm, workerId: to });
+        const cfgAgent = store.getConfig('agent') || {};
+        const agentLlm = cfgAgent.llm || {};
+        if (agentLlm.workerId === from) store.setConfig('agent', { ...cfgAgent, llm: { ...agentLlm, workerId: to } });
+        const ws = store.getConfig('workspace') || {};
+        if (ws.workerId === from || ws.secondaryWorkerId === from) {
+          store.setConfig('workspace', {
+            ...ws,
+            workerId: fix(ws.workerId),
+            secondaryWorkerId: fix(ws.secondaryWorkerId),
+          });
+        }
+        store.setConfig('workers', renamed);
+        store.setConfig('workerOff', off);
+        applyPool();
+        log.log(`[settings] 端点改名：${from} → ${to}（选择键/停用态已迁移）`);
+        send(200, { ok: true, from, to, selection: currentSelection() });
+        return;
+      }
       // 代理探测：同一目标跑两次（直连 / 走代理），供控制台「测试」按钮判断是否被墙
       if (req.method === 'POST' && url.pathname === '/proxy/test') {
         const body = await readBody();
@@ -671,11 +709,17 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
         send(200, { ok: true, workers: Array.isArray(body.workers) ? body.workers.length : undefined });
         return;
       }
-      // 翻译器测试（工作区页「测试」按钮）：点名直发一次，停用/池外的也能测
+      // 翻译器测试（设置/工作区页「测试」按钮）：点名直发一次，停用/池外的也能测；
+      // 传 worker 对象则不查池直测（批量添加/未保存的新卡片先用后存）
       if (req.method === 'POST' && url.pathname === '/workspace/test-worker') {
         const body = await readBody();
-        const w = findWorker(store.getConfig('workers'), body.id);
-        if (!w) { send(404, { ok: false, error: '翻译器不存在' }); return; }
+        const w = body.worker && typeof body.worker === 'object'
+          ? normalizeWorkers([body.worker])[0] || null
+          : findWorker(store.getConfig('workers'), body.id);
+        if (!w) {
+          send(404, { ok: false, error: body.worker && typeof body.worker === 'object' ? '端点不合法（缺少 API 端点）' : '翻译器不存在' });
+          return;
+        }
         const pool = poolSnapshot();
         const inPool = poolEnabled(pool.workers, pool.off).some((x) => x.id === w.id);
         const target = (inPool && scheduler) || agentScheduler || scheduler;
@@ -689,6 +733,7 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
           model: w.model,
           protocol: r.protocol || (PROFILES.find((p) => p.id === w.profile.id) || PROFILES[0]).protocol,
           workerId: w.id,
+          unsaved: body.worker && typeof body.worker === 'object' ? true : undefined,
         });
         return;
       }
@@ -828,6 +873,7 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
         try {
           if (action === 'start') result = workspaceRunner.start(lane);
           else if (action === 'pause') result = workspaceRunner.pause(lane);
+          else if (action === 'stop-after-book') result = workspaceRunner.setStopAfterBook(lane, body.stop !== false);
           else if (action === 'retry') result = workspaceRunner.retry(task, { top: body.top === true });
           else if (action === 'retry-all') result = workspaceRunner.retryAll({ top: body.top === true });
           else if (action === 'delete') result = workspaceRunner.delete(task);
@@ -924,20 +970,120 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
       }
       if (req.method === 'POST' && url.pathname === '/lg/upload') {
         const body = await readBody();
-        const content = String(body.content == null ? '' : body.content);
-        if (Buffer.byteLength(content, 'utf8') > UPLOAD_MAX_BYTES) { send(400, { ok: false, error: '文件超过 20MB 上限' }); return; }
+        const isEpub = path.extname(String(body.filename || '')).toLowerCase() === '.epub';
+        let buf = null;
+        if (isEpub) {
+          // EPUB 是二进制：前端 base64 送来，落盘前限 20MB（解码后）
+          const raw = String(body.content == null ? '' : body.content);
+          const b64 = raw.includes(',') && raw.startsWith('data:') ? raw.slice(raw.indexOf(',') + 1) : raw;
+          const approx = Math.floor(b64.length * 3 / 4);
+          if (approx > UPLOAD_MAX_BYTES) { send(400, { ok: false, error: 'EPUB 超过 20MB 上限' }); return; }
+          try { buf = Buffer.from(b64, 'base64'); } catch { send(400, { ok: false, error: 'EPUB 内容不是合法 base64' }); return; }
+          if (buf.length > UPLOAD_MAX_BYTES) { send(400, { ok: false, error: 'EPUB 超过 20MB 上限' }); return; }
+        } else {
+          const content = String(body.content == null ? '' : body.content);
+          if (Buffer.byteLength(content, 'utf8') > UPLOAD_MAX_BYTES) { send(400, { ok: false, error: '文件超过 20MB 上限' }); return; }
+          buf = Buffer.from(content, 'utf8');
+        }
         const ext = path.extname(String(body.filename || '')).toLowerCase();
-        if (!['.txt', '.json', '.md'].includes(ext)) { send(400, { ok: false, error: '仅支持 .txt / .json / .md' }); return; }
+        if (!['.txt', '.json', '.md', '.epub'].includes(ext)) { send(400, { ok: false, error: '仅支持 .txt / .json / .md / .epub' }); return; }
         fs.mkdirSync(lgDirsResolved.uploadsDir, { recursive: true });
         const file = path.join(lgDirsResolved.uploadsDir, `upload-${Date.now()}-${safeFilename(body.filename)}`);
-        fs.writeFileSync(file, content, 'utf8');
-        send(200, { ok: true, path: file, bytes: Buffer.byteLength(content, 'utf8') });
+        fs.writeFileSync(file, buf);
+        send(200, { ok: true, path: file, bytes: buf.length });
         return;
       }
+      // EPUB 译文导入：解析 EPUB → 站点目录对齐 → 桥接对齐铺位 → 生成契约 txt + manifest 落 uploads/，
+      // 之后走与 txt 完全相同的 verifyImport / lg-import 断点续跑链路（server 不重复实现校验）。
+      const runEpubPrepare = async (book, epubPath) => {
+        const buffer = fs.readFileSync(epubPath);
+        const fileSha = sha1Buf(buffer);
+        const cachePath = path.join(lgDirsResolved.uploadsDir, `.epub-prep-${book.key.replace(/[^\w.-]/g, '_')}-${fileSha}.json`);
+        const txtPath = cachePath.replace(/\.json$/, '.txt');
+        const manifestPath = `${txtPath}.manifest.json`;
+        const rbTxt = txtPath.replace(/\.txt$/, '.readback.txt');
+        let payload;
+        let cached = false;
+        if (fs.existsSync(txtPath) && fs.existsSync(manifestPath) && fs.existsSync(cachePath)) {
+          payload = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+          cached = true;
+        } else {
+          const prepared = await prepareEpubImport({
+            client: makeClient(book), book, buffer,
+            onProgress: (m) => log.log(`[epub] ${m}`),
+          });
+          fs.writeFileSync(txtPath, prepared.lines.join('\n') + (prepared.lines.length ? '\n' : ''), 'utf8');
+          fs.writeFileSync(manifestPath, JSON.stringify(prepared.manifest, null, 2), 'utf8');
+          payload = {
+            converted: true, convertMode: 'epub', note: `EPUB 导入：对齐 ${prepared.diagnostics.paired} 章，可提交 ${prepared.diagnostics.usable} 章（保留站点旧译 ${prepared.diagnostics.keptSiteTotal} 段 / 并段 ${prepared.diagnostics.mergedTotal} 段）`,
+            diagnostics: prepared.diagnostics, chapters: prepared.chapters,
+          };
+          fs.writeFileSync(cachePath, JSON.stringify(payload), 'utf8');
+        }
+        // 回读全书清单（幂等）：EPUB 契约清单只含可提交章，而 lg-readback 按块数与站点导出硬核对——
+        // 用准备阶段抓到的「站点现有译文」把跳过章补齐（这些章本地切片本就来自站点，回读必然一致）。
+        if (!fs.existsSync(rbTxt) && Array.isArray(payload.chapters) && payload.chapters.some((c) => Array.isArray(c.bridgeLines) && c.bridgeLines.some((l) => String(l).trim() !== ''))) {
+          const rb = buildEpubReadbackManifest({
+            manifest: JSON.parse(fs.readFileSync(manifestPath, 'utf8')),
+            lines: splitResultLines(fs.readFileSync(txtPath, 'utf8')),
+            chapters: payload.chapters,
+          });
+          if (rb) {
+            fs.writeFileSync(rbTxt, rb.lines.join('\n') + (rb.lines.length ? '\n' : ''), 'utf8');
+            fs.writeFileSync(`${rbTxt}.manifest.json`, JSON.stringify(rb.manifest, null, 2), 'utf8');
+          }
+        }
+        return {
+          ...payload, txtPath, manifestPath, cached,
+          readbackTxtPath: fs.existsSync(rbTxt) ? rbTxt : '',
+          readbackManifestPath: fs.existsSync(`${rbTxt}.manifest.json`) ? `${rbTxt}.manifest.json` : '',
+        };
+      };
+      const manifestLinesOf = (prep) => {
+        try { return JSON.parse(fs.readFileSync(prep.manifestPath, 'utf8')).linesTotal || 0; } catch { return 0; }
+      };
       if (req.method === 'POST' && url.pathname === '/lg/verify') {
         const body = await readBody();
         const book = store.getBook(String(body.bookKey || ''));
         if (!book) { send(400, { ok: false, error: 'book 不存在' }); return; }
+        // EPUB 入口：txtPath 指向 .epub（/lg/upload 已按扩展名落盘），没有用户清单——先生成契约 txt + manifest
+        if (/\.epub$/i.test(String(body.txtPath || ''))) {
+          if (body.manifestPath) { send(400, { ok: false, error: 'EPUB 导入不需要清单（daemon 按站点目录自动生成）' }); return; }
+          try {
+            const prep = await runEpubPrepare(book, resolveLgPath(body.txtPath));
+            const verified = await (async () => {
+              const lines = splitResultLines(fs.readFileSync(prep.txtPath, 'utf8'));
+              const manifest = JSON.parse(fs.readFileSync(prep.manifestPath, 'utf8'));
+              const client = makeClient(book);
+              return verifyImport({
+                resultLines: lines, manifest,
+                getChapter: (chapterId, volumeId) => client.getChapterTask(book, chapterId, 'gpt', volumeId),
+              });
+            })();
+            send(200, {
+              ok: true,
+              globalError: verified.globalError,
+              converted: prep.converted, convertMode: prep.convertMode, convertNote: prep.note,
+              cached: !!prep.cached,
+              convertError: '',
+              diagnostics: prep.diagnostics || null,
+              prepChapters: (prep.chapters || []).filter((c) => c.status === 'skip').slice(0, 60).map((c) => ({ chapterId: c.chapterId, title: c.title || '', reason: c.reason || '' })),
+              okCount: verified.okCount, total: verified.total, untranslated: verified.untranslated,
+              needAuth: !!verified.needAuth,
+              linesIn: manifestLinesOf(prep),
+              linesTotal: manifestLinesOf(prep),
+              chapters: verified.chapters.map((c) => ({ chapterId: c.chapterId, title: c.title || '', count: c.count, start: c.start, ok: c.ok, reason: c.reason || '' })),
+              note: verified.globalError ? '校验未通过' : (verified.okCount === verified.total ? '全部章节通过，可提交' : '部分章节未通过，提交时自动跳过'),
+              txtPath: prep.txtPath, manifestPath: prep.manifestPath,
+              readbackTxtPath: prep.readbackTxtPath || '', readbackManifestPath: prep.readbackManifestPath || '',
+            });
+            return;
+          } catch (e) {
+            const code = (e && e.code) === 'need_auth' ? 401 : 400;
+            send(code, { ok: false, error: (e && e.message) || String(e), needAuth: (e && e.code) === 'need_auth' });
+            return;
+          }
+        }
         const txtPath = resolveLgPath(body.txtPath);
         const manifestPath = resolveLgPath(body.manifestPath || `${body.txtPath || ''}.manifest.json`);
         if (!txtPath) { send(400, { ok: false, error: 'txtPath 必须位于 exports/ 或 uploads/ 下' }); return; }

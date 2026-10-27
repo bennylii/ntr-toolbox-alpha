@@ -522,16 +522,22 @@ const server = http.createServer(async (req, res) => {
       res.end(JSON.stringify({ toc: [{ chapterId: 'ch1' }, { chapterId: 'ch2' }] }));
       return;
     }
-    res.end(JSON.stringify({
-      providerId: segs[2] || 'mock', novelId: segs[segs.length - 1] || 'mock-novel',
-      titleZh: 'mock 测试书', titleJp: 'モックテスト',
+      // mock-trans-cat：目录带原文时间（createAt）与书籍同步时间（syncAt）→ 供 list_chapters 的时间字段用例
+      const catalogToc = /mock-trans-cat/.test(url.pathname)
+        ? chaptersFor(/mock-trans[^/]*/.exec(url.pathname)?.[0] || 'mock-trans-cat')
+          .map((id, i) => ({ titleJp: `章 ${id}`, chapterId: id, createAt: 1690000000 + i }))
+        : [];
+      res.end(JSON.stringify({
+        providerId: segs[2] || 'mock', novelId: segs[segs.length - 1] || 'mock-novel',
+        titleZh: 'mock 测试书', titleJp: 'モックテスト',
+        syncAt: /mock-trans-cat/.test(url.pathname) ? 1700000000 : undefined,
       // mock-noted：带站点约定 "译名 #备注" 的术语表（指南合规用例）；mock-check：质检用例术语表
       // PUT 过的书优先回读持久值（glossary-io 回读校验用例）
       glossary: glossaryStore.get(url.pathname.replace(/\/$/, ''))
         || (check
           ? { 'アルテ': '阿尔蒂 #女性', 'ローズ': '罗丝琳 #女性' }
           : (noted ? { 'アルテ': '阿尔蒂 #女性', 'オルト': '欧尔特 #男性' } : {})),
-      volumeJp: (rich || boost) ? [{ volumeId: rich ? 'v1' : 'vb1', total: 2 }] : [], toc: [],
+      volumeJp: (rich || boost) ? [{ volumeId: rich ? 'v1' : 'vb1', total: 2 }] : [], toc: catalogToc,
     }));
     return;
   }

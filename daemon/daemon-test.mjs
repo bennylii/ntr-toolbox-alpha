@@ -30,6 +30,7 @@ const { createJobQueue } = await imp('job-queue.mjs');
 const { WorkspaceRunner } = await imp('workspace-runner.mjs');
 const { parseLgGlossary, planImport, applyImport, toLgGlossary } = await imp('glossary-io.mjs');
 const { collectChapters, buildSourceExport, manifestOf, splitResultLines, verifyImport, createLgImportRunner, createLgReadbackRunner } = await imp('lg-align.mjs');
+const { parseEpub, prepareEpubImport } = await imp('epub-import.mjs');
 const { effectivePreserveRules, presetRules } = await imp('preserve.mjs');
 const { processorFromStore } = await imp('processors.mjs');
 const { checkAligned } = await imp('quality.mjs');
@@ -853,6 +854,58 @@ await t('list_books：返回已登记书目（含 key/进度）', async () => {
   const parsed = await runToolOnce('list_books', {}, { books: true });
   assert.ok(parsed.result.count >= 1, JSON.stringify(parsed));
   assert.ok(parsed.result.books.some((b) => b.key === `web:mock/${TRANS_BOOK}`), JSON.stringify(parsed.result.books.map((b) => b.key)));
+});
+await t('list_chapters：web 目录（章数/chapterId/标题/原文时间/书籍同步时间）', async () => {
+  const catBook = `mock-trans-cat-${RUN}`;
+  store.upsertBook({ key: `web:mock/${catBook}`, kind: 'web', providerId: 'mock', novelId: catBook, origin: MOCK, title: '' });
+  const parsed = await runToolOnce('list_chapters', { book: `web:mock/${catBook}`, limit: 10 }, { books: true });
+  assert.equal(parsed.result.totalChapters, 3, JSON.stringify(parsed.result));
+  assert.equal(parsed.result.count, 3);
+  assert.equal(parsed.result.truncated, false);
+  assert.equal(parsed.result.bookUpdatedAt, 1700000000, JSON.stringify(parsed.result));
+  const first = parsed.result.chapters[0];
+  assert.equal(first.chapterId, 't1', JSON.stringify(first));
+  assert.ok(first.titleJp.includes('章 t1'), JSON.stringify(first));
+  assert.ok(Number.isFinite(Number(first.sourceCreateAt)), JSON.stringify(first));
+});
+await t('list_chapters：分页与截断标记', async () => {
+  const catBook = `mock-trans-cat-${RUN}`;
+  const parsed = await runToolOnce('list_chapters', { book: `web:mock/${catBook}`, offset: 1, limit: 1 }, { books: true });
+  assert.equal(parsed.result.totalChapters, 3);
+  assert.equal(parsed.result.count, 1);
+  assert.equal(parsed.result.truncated, true);
+  assert.equal(parsed.result.chapters[0].chapterId, 't2', JSON.stringify(parsed.result.chapters));
+});
+await t('list_chapters：文库卷过滤（volumeId）', async () => {
+  store.upsertBook({ key: 'wenku:mock-src', kind: 'wenku', providerId: '', novelId: 'mock-src', origin: MOCK, title: '' });
+  const parsed = await runToolOnce('list_chapters', { book: 'wenku:mock-src' }, { books: true });
+  assert.equal(parsed.result.totalChapters, 2, JSON.stringify(parsed.result));
+  assert.ok(parsed.result.chapters.every((c) => c.volumeId === 'v1'), '文库目录带卷归属');
+  const one = await runToolOnce('list_chapters', { book: 'wenku:mock-src', volumeId: 'v1' }, { books: true });
+  assert.equal(one.result.totalChapters, 2, JSON.stringify(one.result));
+  const other = await runToolOnce('list_chapters', { book: 'wenku:mock-src', volumeId: 'v9' }, { books: true });
+  assert.equal(other.result.totalChapters, 0);
+  assert.equal(other.result.count, 0);
+});
+await t('read_chapter：单章原文+译文（按段对齐）', async () => {
+  const catBook = `mock-trans-cat-${RUN}`;
+  store.upsertBook({ key: `web:mock/${catBook}`, kind: 'web', providerId: 'mock', novelId: catBook, origin: MOCK, title: '' });
+  const parsed = await runToolOnce('read_chapter', { book: `web:mock/${catBook}`, chapterId: 't1', limit: 10 }, { books: true });
+  assert.equal(parsed.result.totalParagraphs, 6, JSON.stringify(parsed.result));
+  assert.equal(parsed.result.count, 6);
+  assert.equal(parsed.result.paragraphs[0].n, 1);
+  assert.ok(parsed.result.paragraphs[0].jp.includes('アリス'), JSON.stringify(parsed.result.paragraphs[0]));
+  assert.equal(parsed.result.paragraphs[0].zh, '', '未译章译文为空串');
+  assert.equal(parsed.result.glossaryId, 'g-current');
+  assert.equal(parsed.result.translationCurrent, false, '未译章不是当前术语表译文');
+});
+await t('read_chapter：已译章回读提交内容并判定 translationCurrent', async () => {
+  const catBook = `mock-trans-cat-${RUN}`;
+  store.upsertBook({ key: `web:mock/${catBook}`, kind: 'web', providerId: 'mock', novelId: catBook, origin: MOCK, title: '' });
+  await mkPipeline({}).runBook(`web:mock/${catBook}`);
+  const parsed = await runToolOnce('read_chapter', { book: `web:mock/${catBook}`, chapterId: 't1', limit: 10 }, { books: true });
+  assert.ok(parsed.result.paragraphs[0].zh.includes('模拟译'), JSON.stringify(parsed.result.paragraphs[0]));
+  assert.equal(parsed.result.translationCurrent, true, '已用当前术语表 → translationCurrent=true');
 });
 await t('read_book：文库逐章取文并按行窗口返回（带总行数/截断标记）', async () => {
   store.upsertBook({ key: 'wenku:mock-src', kind: 'wenku', providerId: '', novelId: 'mock-src', origin: MOCK, title: '' });
@@ -2798,6 +2851,66 @@ await t('清理工作区测试数据', () => {
   store.setConfig('workspaceLastImport', null);
   assert.equal(store.listWorkspaceJobs().length, 0);
 });
+await t('/settings/rename-worker：选择键与停用态原子迁移；重名/缺端点拒改', async () => {
+  const saved = [
+    store.getConfig('workers'), store.getConfig('workerOff'),
+    store.getConfig('llm'), store.getConfig('agent'), store.getConfig('workspace'),
+  ];
+  store.setConfig('workers', [
+    { id: 'rn-a', model: 'mock-glossary-1', endpoint: `${MOCK}/v1`, key: 'rn-key-a', concurrency: 1, profile: { id: '', values: {} } },
+    { id: 'rn-b', model: 'mock-glossary-1', endpoint: `${MOCK}/v1`, key: 'rn-key-b', concurrency: 1, profile: { id: '', values: {} } },
+  ]);
+  store.setConfig('workerOff', { 'rn-b': true });
+  store.setConfig('llm', { ...(store.getConfig('llm') || {}), workerId: 'rn-a' });
+  store.setConfig('agent', { ...(store.getConfig('agent') || {}), llm: { ...((store.getConfig('agent') || {}).llm || {}), workerId: 'rn-a' } });
+  store.setConfig('workspace', { ...(store.getConfig('workspace') || {}), workerId: 'rn-a', secondaryWorkerId: '' });
+  try {
+    const dup = await wsPost('/settings/rename-worker', { from: 'rn-a', to: 'rn-b' });
+    assert.equal(dup.status, 409, JSON.stringify(dup));
+    const miss = await wsPost('/settings/rename-worker', { from: '不存在', to: 'x' });
+    assert.equal(miss.status, 404, String(miss.status));
+    const empty = await wsPost('/settings/rename-worker', { from: 'rn-a', to: '' });
+    assert.equal(empty.status, 400, JSON.stringify(empty));
+    const same = await wsPost('/settings/rename-worker', { from: 'rn-a', to: 'rn-a' });
+    assert.equal(same.status, 200, JSON.stringify(same));
+    assert.equal(store.getConfig('workers')[0].id, 'rn-a', '同名改名不写库');
+    const ok = await wsPost('/settings/rename-worker', { from: 'rn-b', to: 'rn-b2' });
+    assert.equal(ok.status, 200, JSON.stringify(ok));
+    assert.deepEqual(store.getConfig('workers').map((w) => w.id), ['rn-a', 'rn-b2']);
+    assert.equal(store.getConfig('workerOff')['rn-b'], undefined, '旧停用键已移除');
+    assert.equal(store.getConfig('workerOff')['rn-b2'], true, '停用态跟到新名');
+    assert.equal(store.getConfig('llm').workerId, 'rn-a', '无关选择不动');
+    assert.equal(((store.getConfig('agent') || {}).llm || {}).workerId, 'rn-a', 'Agent 选择仍是 rn-a（rn-b 已停用、未指向它）');
+    const ok2 = await wsPost('/settings/rename-worker', { from: 'rn-a', to: 'rn-main' });
+    assert.equal(ok2.status, 200, JSON.stringify(ok2));
+    assert.equal(store.getConfig('llm').workerId, 'rn-main', '翻译选择迁移');
+    assert.equal(((store.getConfig('agent') || {}).llm || {}).workerId, 'rn-main', 'Agent 选择迁移');
+    assert.equal((store.getConfig('workspace') || {}).workerId, 'rn-main', '工作区覆盖迁移');
+    assert.deepEqual(ok2.data.selection, { translate: 'rn-main', agent: 'rn-main', workspace: 'rn-main', workspaceOverride: 'rn-main' }, JSON.stringify(ok2.data.selection));
+  } finally {
+    store.setConfig('workers', saved[0]);
+    store.setConfig('workerOff', saved[1]);
+    store.setConfig('llm', saved[2]);
+    store.setConfig('agent', saved[3]);
+    store.setConfig('workspace', saved[4]);
+  }
+});
+await t('/workspace/test-worker：内联 worker（未保存端点）可直测；缺端点 404', async () => {
+  const inline = await wsPost('/workspace/test-worker', {
+    worker: { id: '', model: 'mock-glossary-1', endpoint: `${MOCK}/v1`, key: 'inline-key', profile: { id: '', values: {} } },
+  });
+  assert.equal(inline.status, 200, JSON.stringify(inline));
+  assert.equal(inline.data.ok, true, JSON.stringify(inline.data));
+  assert.equal(inline.data.unsaved, true);
+  const bad = await wsPost('/workspace/test-worker', { worker: { id: '', model: 'm', endpoint: '' } });
+  assert.equal(bad.status, 404, JSON.stringify(bad));
+});
+await t('/workspace/control stop-after-book：未运行 409；lane 校验沿用', async () => {
+  const none = await wsPost('/workspace/control', { action: 'stop-after-book', lane: 0 });
+  assert.equal(none.status, 409, JSON.stringify(none));
+  const badLane = await wsPost('/workspace/control', { action: 'stop-after-book', lane: 5 });
+  assert.equal(badLane.status, 400, JSON.stringify(badLane));
+});
 await t('跨域白名单：内置默认保留 + serve.origins 附加生效', async () => {
   // 未配置附加条目：其它 origin 的 POST 403
   const deny = await fetch(`${C}/auth`, { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: 'https://mirror.example.com' }, body: '{}' });
@@ -3064,6 +3177,106 @@ await t('/run lg-readback：本地某章被改 → 只报该章不一致（带�
   assert.equal(item.stats.mismatches.length, 1, JSON.stringify(item.stats.mismatches));
   assert.equal(item.stats.mismatches[0].chapterId, 't1');
   assert.ok(item.stats.mismatches[0].first && /走样/.test(item.stats.mismatches[0].first.local), JSON.stringify(item.stats.mismatches[0]));
+});
+
+// ---- EPUB 译文导入（GUI）：/lg/upload(.epub base64) → /lg/verify 自动生成契约 txt+manifest → /run lg-import ----
+// mock 书 t1=6 段 / t2=4 段 / t3=2 段；EPUB 译文与 mock 原文同主题、行文不同（模拟「人翻/别的引擎出的 EPUB」）
+const epubChapterXhtml = (title, paras) => `<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml"><head><title>${title}</title></head>
+<body><h1>${title}</h1>${paras.map((p) => `<p>${p}</p>`).join('')}</body></html>`;
+const buildTestEpub = (chapters) => {
+  const crcTable = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1); t[n] = c >>> 0; } return t; })();
+  const crc32 = (buf) => { let c = 0xffffffff; for (const b of buf) c = crcTable[(c ^ b) & 0xff] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
+  const entries = [];
+  const container = `<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`;
+  const manifest = chapters.map((_, i) => `<item id="c${i + 1}" href="Text/ch${String(i + 1).padStart(3, '0')}.xhtml" media-type="application/xhtml+xml"/>`).join('');
+  const spine = chapters.map((_, i) => `<itemref idref="c${i + 1}"/>`).join('');
+  const opf = `<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>EPUB 测试书</dc:title></metadata><manifest>${manifest}</manifest><spine>${spine}</spine></package>`;
+  entries.push({ name: 'mimetype', data: Buffer.from('application/epub+zip') });
+  chapters.forEach((ch, i) => entries.push({ name: `OEBPS/Text/ch${String(i + 1).padStart(3, '0')}.xhtml`, data: Buffer.from(epubChapterXhtml(ch.title, ch.paragraphs), 'utf8') }));
+  entries.push({ name: 'OEBPS/content.opf', data: Buffer.from(opf, 'utf8') });
+  entries.push({ name: 'META-INF/container.xml', data: Buffer.from(container, 'utf8') });
+  const locals = []; const central = []; let off = 0;
+  for (const e of entries) {
+    const nameBuf = Buffer.from(e.name, 'utf8');
+    const crc = crc32(e.data);
+    const lfh = Buffer.alloc(30); lfh.writeUInt32LE(0x04034b50, 0); lfh.writeUInt16LE(20, 4); lfh.writeUInt32LE(crc, 14); lfh.writeUInt32LE(e.data.length, 18); lfh.writeUInt32LE(e.data.length, 22); lfh.writeUInt16LE(nameBuf.length, 26);
+    locals.push(lfh, nameBuf, e.data);
+    const cen = Buffer.alloc(46); cen.writeUInt32LE(0x02014b50, 0); cen.writeUInt16LE(20, 4); cen.writeUInt16LE(20, 6); cen.writeUInt32LE(crc, 16); cen.writeUInt32LE(e.data.length, 20); cen.writeUInt32LE(e.data.length, 24); cen.writeUInt16LE(nameBuf.length, 28); cen.writeUInt32LE(off, 42);
+    central.push(cen, nameBuf);
+    off += 30 + nameBuf.length + e.data.length;
+  }
+  const cenBuf = Buffer.concat(central);
+  const eocd = Buffer.alloc(22); eocd.writeUInt32LE(0x06054b50, 0); eocd.writeUInt16LE(entries.length, 8); eocd.writeUInt16LE(entries.length, 10); eocd.writeUInt32LE(cenBuf.length, 12); eocd.writeUInt32LE(off, 16);
+  return Buffer.concat([...locals, cenBuf, eocd]);
+};
+const EPUB_BOOK = `mock-trans-epub-${RUN}`;
+store.upsertBook({ key: `web:mock/${EPUB_BOOK}`, kind: 'web', providerId: 'mock', novelId: EPUB_BOOK, origin: MOCK, title: 'EPUB 导入测试' });
+// 桥接夹具：mock 的 chapter-task 只有「已提交过译文」才回 oldParagraphZh——先直接上传一版旧译
+// （行文与 EPUB 译文相近但不相同，模拟「站点上已有别的引擎的译文」）
+await t('种桥接：给 mock 书逐章上传一版旧译（供 EPUB 对齐当桥）', async () => {
+  const book = store.getBook(`web:mock/${EPUB_BOOK}`);
+  const client = makeClient(book);
+  for (const [ch, n] of [['t1', 6], ['t2', 4], ['t3', 2]]) {
+    await client.uploadChapter(book, ch, {
+      glossaryId: 'seed-gloss',
+      paragraphsZh: Array.from({ length: n }, (_, i) => `旧译第${i + 1}行：爱丽丝正在阅读魔导书。`),
+    }, 'gpt', '');
+  }
+});
+await t('prepareEpubImport：合成 EPUB 对齐 mock 站点（直接调管线，作 /lg/verify 的预期基线）', async () => {
+  const epub = buildTestEpub([
+    { title: '章 t1', paragraphs: Array.from({ length: 6 }, (_, i) => `EPUB译第${i + 1}行：爱丽丝正在阅读魔导书。`) },
+    { title: '章 t2', paragraphs: Array.from({ length: 4 }, (_, i) => `EPUB译第${i + 1}行：爱丽丝正在阅读魔导书。`) },
+    { title: '章 t3', paragraphs: Array.from({ length: 2 }, (_, i) => `EPUB译第${i + 1}行：爱丽丝正在阅读魔导书。`) },
+  ]);
+  const book = store.getBook(`web:mock/${EPUB_BOOK}`);
+  const prep = await prepareEpubImport({ client: makeClient(book), book, buffer: epub });
+  assert.equal(prep.diagnostics.usable, 3, JSON.stringify(prep.diagnostics));
+  assert.equal(prep.manifest.linesTotal, 12, JSON.stringify(prep.manifest));
+  assert.ok(prep.diagnostics.keptSiteTotal === 0 && prep.diagnostics.mergedTotal === 0, JSON.stringify(prep.diagnostics));
+  globalThis.__epubBuffer = epub;
+});
+await t('/lg/upload：.epub base64 落盘；解码超限被拒', async () => {
+  const up = await lgPost('/lg/upload', { filename: 'test.epub', content: globalThis.__epubBuffer.toString('base64') });
+  assert.equal(up.status, 200, JSON.stringify(up.body));
+  assert.ok(/\.epub$/.test(up.body.path) && fs.existsSync(up.body.path), up.body.path);
+  globalThis.__epubPath = up.body.path;
+  const fake = Buffer.alloc(21 * 1024 * 1024, 7).toString('base64');
+  const over = await lgPost('/lg/upload', { filename: 'big.epub', content: fake });
+  assert.equal(over.status, 400, JSON.stringify(over.body));
+  assert.ok(/20MB/.test(over.body.error), over.body.error);
+  const evil = await lgPost('/lg/verify', { bookKey: `web:mock/${EPUB_BOOK}`, txtPath: 'C:/Windows/win.ini' });
+  assert.equal(evil.status, 400, JSON.stringify(evil.body));
+  const noMf = await lgPost('/lg/verify', { bookKey: `web:mock/${EPUB_BOOK}`, txtPath: globalThis.__epubPath, manifestPath: 'x.json' });
+  assert.equal(noMf.status, 400, JSON.stringify(noMf.body));
+});
+await t('/lg/verify：EPUB → 自动生成契约 txt+manifest → 校验 3/3（缓存命中）', async () => {
+  const r1 = await lgPost('/lg/verify', { bookKey: `web:mock/${EPUB_BOOK}`, txtPath: globalThis.__epubPath });
+  assert.equal(r1.status, 200, JSON.stringify(r1.body));
+  assert.ok(!r1.body.globalError, r1.body.globalError);
+  assert.equal(r1.body.convertMode, 'epub', JSON.stringify(r1.body));
+  assert.equal(r1.body.okCount, 3, JSON.stringify(r1.body));
+  assert.ok(r1.body.txtPath && fs.existsSync(r1.body.txtPath), r1.body.txtPath);
+  assert.ok(r1.body.manifestPath && fs.existsSync(r1.body.manifestPath), r1.body.manifestPath);
+  assert.equal(r1.body.linesTotal, 12, JSON.stringify(r1.body));
+  globalThis.__epubTxt = r1.body.txtPath;
+  globalThis.__epubManifest = r1.body.manifestPath;
+  const r2 = await lgPost('/lg/verify', { bookKey: `web:mock/${EPUB_BOOK}`, txtPath: globalThis.__epubPath });
+  assert.equal(r2.status, 200, JSON.stringify(r2.body));
+  assert.equal(r2.body.cached, true, JSON.stringify(r2.body));
+  assert.equal(r2.body.okCount, 3);
+  assert.equal(r2.body.txtPath, r1.body.txtPath, '缓存命中应返回同一份契约文件');
+});
+await t('/run lg-import：EPUB 生成的契约文件可提交（limit=1 → 只传 t1）', async () => {
+  const run = await lgPost('/run', { bookKey: `web:mock/${EPUB_BOOK}`, job: 'lg-import', options: { txtPath: globalThis.__epubTxt, manifestPath: globalThis.__epubManifest, limit: 1 } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  const item = await lgWait(run.body.id);
+  assert.equal(item && item.state, 'done', JSON.stringify(item && item.stats));
+  assert.equal(item.stats.uploaded, 1, JSON.stringify(item.stats));
+  const stats = await fetch(`${MOCK}/__stats`).then((r) => r.json());
+  assert.equal(stats.lastChapterUpload.chapterId, 't1', JSON.stringify(stats.lastChapterUpload));
+  assert.ok((stats.lastChapterUpload.preview || []).every((l) => /EPUB译/.test(l)), JSON.stringify(stats.lastChapterUpload));
 });
 await t('GET /warnings：质检警告端点（摘要 + 明细）', async () => {
   const r = await fetch(`${LG}/warnings?book=${encodeURIComponent(CHECK_KEY)}&limit=10`).then((x) => x.json());

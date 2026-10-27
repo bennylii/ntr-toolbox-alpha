@@ -239,8 +239,9 @@ daemon 侧：`POST /workspace/snapshot` 归一化（jobs/records 各 ≤500 条 
 侧栏「GPT 工作区」：
 
 - **两张端点卡**：
-  - 端点 1（`#ws-lane-a`）：`#ws-worker` 下拉（「跟随翻译设置」或指定启用端点，存 `config.workspace.workerId`，只影响工作区队列）、`#ws-start-a` / `#ws-pause-a`、`#ws-lane-a-state`、当前任务卡 `#ws-current-a`。
-  - 端点 2（`#ws-lane-b`）：`#ws-worker2` 下拉（空 = 未配置/只跑端点 1；非空存 `config.workspace.secondaryWorkerId`）、`#ws-start-b` / `#ws-pause-b`、`#ws-lane-b-state`、当前任务卡 `#ws-current-b`。未配置时开始按钮禁用；保存时若全局并发上限为 1 会提示已自动调到 2。
+  - 端点 1（`#ws-lane-a`）：`#ws-worker` 下拉（「跟随翻译设置」或指定启用端点，存 `config.workspace.workerId`，只影响工作区队列）、`#ws-start-a` / `#ws-pause-a` / `#ws-stop-after-a`、`#ws-lane-a-state`、当前任务卡 `#ws-current-a`。
+  - 端点 2（`#ws-lane-b`）：`#ws-worker2` 下拉（空 = 未配置/只跑端点 1；非空存 `config.workspace.secondaryWorkerId`）、`#ws-start-b` / `#ws-pause-b` / `#ws-stop-after-b`、`#ws-lane-b-state`、当前任务卡 `#ws-current-b`。未配置时开始按钮禁用；保存时若全局并发上限为 1 会提示已自动调到 2。
+  - **跑完即停**（`POST /workspace/control {action:'stop-after-book', lane}`）：lane 级一次性标记（`WorkspaceRunner.setStopAfterBook`）——当前任务跑完（无论成败）后不再领取下一个，**不中断当前任务**（与「暂停」abort 当前 lane 相区分）；标记随后自动解除，`start`/`pause` 都会清掉它。状态行显示「跑完即停：当前任务结束后不再领取」；等待书锁的 lane 会被立即唤醒。
   - 每张当前任务卡显示书名/任务串、进度条、当前章、请求数与最近 **60** 条结构化日志（自动滚底）；两张卡各自更新，不复用 DOM id（`#ws-current-logs-a|b`）。`llm.maxInFlight===1` 且端点 2 已配置时提示「全局并发上限 1，两端点会被串行」。
 - **共享操作行**：重试未完成/清空已完成/手动同步工作区/按最近快照重新导入/「**端点池（设置）→**」跳转/账号续期状态链接（`#ws-auth-link`，点击跳到设置页「站点与凭据 → 账号自动续期」）；下方显示全局运行状态（运行中 N 个任务 + 两条 lane 的任务串）、站点写回计数（待同步/进行中/失败 + 「重试失败写回」）与浏览器爬虫/Addon 通道状态（spec-16）。
 - **分段设置**：`segLength`（默认 1500）、`segMaxLines`（默认 20）、`prevSegLength`（默认 3000）、`prevSegCount`（默认 2，0–20，0 = 不限段数）、`nextSegCount`（默认 1，0–20，0 = 关闭后文）、`autoImport`，说明 20 行打包/最后一段截断/普通翻译仍是 1500×30。

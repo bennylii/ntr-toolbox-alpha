@@ -349,6 +349,61 @@ await t('暂停只停当前端点：该 job 回 pending，另一端点继续完�
   assert.equal(await waitUntil(() => !r.running, 2000), true, '端点 2 未完成');
   assert.equal(store.getWorkspaceJob(secondTask).state, 'done');
 });
+await t('跑完即停：当前任务结束后不再领取，标记自动解除', async () => {
+  store.db.exec('DELETE FROM workspace_jobs');
+  const started = [];
+  const releases = {};
+  const pipeline = {
+    runBook(bookKey, ctx) {
+      started.push(bookKey);
+      return new Promise((resolve) => {
+        ctx.progress({ phase: 'segment', finished: 0, total: 1, chapterIndex: 1, chaptersTotal: 1, message: '段 1/1' });
+        releases[bookKey] = () => resolve({ stats: { uploaded: 0, skipped: 0, failed: 0, targets: 1 } });
+        ctx.signal.addEventListener('abort', () => resolve({ stats: { aborted: true } }));
+      });
+    },
+  };
+  const r = makeRunner(pipeline);
+  store.addWorkspaceJob({ task: 'web/sa/1?level=all', description: 'A', bookKey: 'web:sa/1', state: 'pending', sortOrder: 1 });
+  store.addWorkspaceJob({ task: 'web/sa/2?level=all', description: 'B', bookKey: 'web:sa/2', state: 'pending', sortOrder: 2 });
+  r.start(0);
+  assert.equal(await waitUntil(() => started.length === 1, 1500), true, '第一个任务未开始');
+  assert.equal(r.setStopAfterBook(0).ok, true);
+  assert.equal(r.state().lanes[0].stopAfterBook, true);
+  assert.equal(r.setStopAfterBook(1).ok, false, '未运行的端点不接受标记');
+  releases['web:sa/1']();
+  assert.equal(await waitUntil(() => !r.running && !r.state().stopping, 2000), true, '第一个任务结束后未停止');
+  assert.equal(store.getWorkspaceJob('web/sa/1?level=all').state, 'done');
+  assert.equal(store.getWorkspaceJob('web/sa/2?level=all').state, 'pending', '第二个任务不应被领取');
+  assert.equal(r.state().lanes[0].stopAfterBook, false, '标记已自动解除');
+});
+await t('跑完即停可取消：恢复领取下一个任务', async () => {
+  store.db.exec('DELETE FROM workspace_jobs');
+  const started = [];
+  const releases = {};
+  const pipeline = {
+    runBook(bookKey, ctx) {
+      started.push(bookKey);
+      return new Promise((resolve) => {
+        releases[bookKey] = () => resolve({ stats: { uploaded: 0, skipped: 0, failed: 0, targets: 1 } });
+        ctx.signal.addEventListener('abort', () => resolve({ stats: { aborted: true } }));
+      });
+    },
+  };
+  const r = makeRunner(pipeline);
+  store.addWorkspaceJob({ task: 'web/sb/1?level=all', description: 'A', bookKey: 'web:sb/1', state: 'pending', sortOrder: 1 });
+  store.addWorkspaceJob({ task: 'web/sb/2?level=all', description: 'B', bookKey: 'web:sb/2', state: 'pending', sortOrder: 2 });
+  r.start(0);
+  assert.equal(await waitUntil(() => started.length === 1, 1500), true, '第一个任务未开始');
+  assert.equal(r.setStopAfterBook(0).ok, true);
+  assert.equal(r.setStopAfterBook(0, false).ok, true, '取消标记');
+  assert.equal(r.state().lanes[0].stopAfterBook, false);
+  releases['web:sb/1']();
+  assert.equal(await waitUntil(() => started.length === 2, 2500), true, '取消后未领取第二个任务');
+  releases['web:sb/2']();
+  assert.equal(await waitUntil(() => !r.running, 2000), true, '运行器未结束');
+  assert.equal(store.getWorkspaceJob('web/sb/2?level=all').state, 'done');
+});
 await t('同 bookKey 不同时跑：第二条保持 pending，等前一条结束后再领取', async () => {
   store.db.exec('DELETE FROM workspace_jobs');
   const started = [];

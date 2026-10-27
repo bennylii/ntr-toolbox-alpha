@@ -527,6 +527,7 @@ export const UI_HTML = `<!doctype html>
         <div class="ws-actions">
           <button class="btn primary" id="ws-start-a">开始端点 1</button>
           <button class="btn" id="ws-pause-a">暂停端点 1</button>
+          <button class="btn" id="ws-stop-after-a" title="当前任务跑完后不再领取下一个，自动停下（不中断当前任务）">跑完即停</button>
           <span class="muted" id="ws-lane-a-state">空闲</span>
         </div>
         <div id="ws-current-a"></div>
@@ -538,6 +539,7 @@ export const UI_HTML = `<!doctype html>
         <div class="ws-actions">
           <button class="btn primary" id="ws-start-b">开始端点 2</button>
           <button class="btn" id="ws-pause-b">暂停端点 2</button>
+          <button class="btn" id="ws-stop-after-b" title="当前任务跑完后不再领取下一个，自动停下（不中断当前任务）">跑完即停</button>
           <span class="muted" id="ws-lane-b-state">未配置端点</span>
         </div>
         <div id="ws-current-b"></div>
@@ -1003,6 +1005,7 @@ function renderWsLaneCard(s, laneIndex) {
     if (!lane) text = '状态不可用';
     else if (!lane.configured) text = '未配置端点';
     else if (lane.stopping) text = '正在暂停…';
+    else if (lane.stopAfterBook) text = '跑完即停：当前任务结束后不再领取';
     else if (lane.running) text = lane.currentTask ? '运行中' : '运行中（等待任务）';
     if (lane && lane.workerId) text += ' · ' + lane.workerId;
     stateEl.textContent = text;
@@ -1011,6 +1014,11 @@ function renderWsLaneCard(s, laneIndex) {
   if (start) start.disabled = !lane || !lane.configured || !!lane.running || !!lane.stopping;
   const pause = $('ws-pause-' + key);
   if (pause) pause.disabled = !lane || !lane.running;
+  const stopAfter = $('ws-stop-after-' + key);
+  if (stopAfter) {
+    stopAfter.disabled = !lane || !lane.running;
+    stopAfter.classList.toggle('primary', !!lane && lane.running && !lane.stopAfterBook && !lane.stopping);
+  }
   const box = $('ws-current-' + key);
   if (!box) return;
   const row = lane && lane.currentTask
@@ -1350,6 +1358,10 @@ async function wsAction(action, task, opts) {
     toast('端点 2 未配置端点：先在卡片里选择第二个端点', true);
     return;
   }
+  if (action === 'stop-after-book' && lane !== null && WS && WS.lanes) {
+    const l = (WS.lanes || [])[lane];
+    if (!l || !l.running) { toast('端点 ' + (lane + 1) + ' 未在运行', true); return; }
+  }
   try {
     const body = { action: action, task: task || '', top: top };
     if (lane !== null) body.lane = lane;
@@ -1359,6 +1371,7 @@ async function wsAction(action, task, opts) {
     const done = {
       start: lane === null ? '已开始：各端点各取一个任务，任务内串行' : ('端点 ' + (lane + 1) + ' 已开始'),
       pause: lane === null ? '正在暂停：已完成的章/段会缓存' : ('端点 ' + (lane + 1) + ' 正在暂停；未到上传点的章不会上传'),
+      'stop-after-book': '端点 ' + (lane + 1) + ' 将在当前任务跑完后停止',
       'retry-all': top ? '已重置未完成任务并置顶' : '已把失败任务与站点未完成记录重置为待处理',
       'clear-done': '已清空已完成任务',
       'clear-queue': '已清空队列（运行中的任务保留）',
@@ -1555,8 +1568,11 @@ function openLgReadbackPanel(card, bookKey, preset = {}) {
   head.innerHTML = '<b>回读校验</b><span class="muted">：把站点已提交的整本译文拉回来（mode=zh），与本地 txt 逐章比对；站点标题与本地译名不同译法也能对上（按块序 + 非空行比对）</span>';
   const txtRow = mkRow();
   const txtLabel = document.createElement('span'); txtLabel.textContent = '本地译文 txt：';
-  const txtInput = document.createElement('input'); txtInput.type = 'file'; txtInput.accept = '.txt,text/plain';
+  const txtInput = document.createElement('input'); txtInput.type = 'file'; txtInput.accept = '.txt,.epub,text/plain';
   txtRow.append(txtLabel, txtInput);
+  const epubHint = document.createElement('span'); epubHint.className = 'muted';
+  epubHint.textContent = '也可选 .epub：daemon 会先按站点目录生成契约译文，再与站点回读比对';
+  txtRow.append(epubHint);
   const mfRow = mkRow();
   const mfLabel = document.createElement('span'); mfLabel.textContent = '清单 json（可选）：';
   const mfInput = document.createElement('input'); mfInput.type = 'file'; mfInput.accept = '.json,application/json';
@@ -1577,13 +1593,32 @@ function openLgReadbackPanel(card, bookKey, preset = {}) {
   runBtn.addEventListener('click', async () => {
     try {
       const txtFile = txtInput.files && txtInput.files[0];
-      if (!txtFile && !state.txtPath) { toast('请先选择本地译文 txt', true); return; }
+      if (!txtFile && !state.txtPath) { toast('请先选择本地译文 txt 或 EPUB', true); return; }
       runBtn.disabled = true;
       report.textContent = '上传并启动…';
-      const uploadFile = async (file) => { const text = await file.text(); const r = await post('/lg/upload', { filename: file.name, content: text }); return r.path; };
+      const uploadFile = async (file) => {
+        if (/\.epub$/i.test(file.name)) {
+          const buf = new Uint8Array(await file.arrayBuffer());
+          let bin = '';
+          const CH = 0x8000;
+          for (let i = 0; i < buf.length; i += CH) bin += String.fromCharCode.apply(null, buf.subarray(i, i + CH));
+          const r = await post('/lg/upload', { filename: file.name, content: btoa(bin) });
+          return r.path;
+        }
+        const text = await file.text();
+        const r = await post('/lg/upload', { filename: file.name, content: text });
+        return r.path;
+      };
       if (txtFile) state.txtPath = await uploadFile(txtFile);
       const mfFile = mfInput.files && mfInput.files[0];
       if (mfFile) state.manifestPath = await uploadFile(mfFile);
+      // EPUB：先让 daemon 生成回读全书清单（校验端点顺带落盘；契约 txt 只含可提交章，块数对不上站点导出）
+      if (/\.epub$/i.test(state.txtPath)) {
+        const prep = await post('/lg/verify', { bookKey, txtPath: state.txtPath });
+        if (prep.globalError || !prep.txtPath) { report.textContent = 'EPUB 转换失败：' + (prep.globalError || '未知错误'); runBtn.disabled = false; return; }
+        state.txtPath = prep.readbackTxtPath || prep.txtPath;
+        state.manifestPath = prep.readbackManifestPath || prep.manifestPath;
+      }
       const r = await post('/run', { bookKey, job: 'lg-readback', options: { txtPath: state.txtPath, manifestPath: state.manifestPath || '' } });
       report.textContent = '已入队 lg-readback #' + r.id + '，等待执行…';
       toast('已入队 lg-readback（#' + r.id + '）');
@@ -1617,13 +1652,16 @@ function openLgImportPanel(card, bookKey) {
   const box = card.querySelector('.proj-detail');
   box.style.display = 'block';
   box.innerHTML = '';
-  const state = { txtPath: '', manifestPath: (LG_LAST[bookKey] || {}).manifestFile || '' };
+  const state = { txtPath: '', manifestPath: (LG_LAST[bookKey] || {}).manifestFile || '', isEpub: false, readbackTxtPath: '', readbackManifestPath: '' };
   const mkRow = () => { const row = document.createElement('div'); row.style.cssText = 'margin:4px 0; display:flex; gap:8px; align-items:center; flex-wrap:wrap'; return row; };
-  // 结果 txt
+  // 结果 txt / EPUB（二选一：选了 .epub 就不需要清单，daemon 按站点目录自动生成契约 txt + manifest）
   const txtRow = mkRow();
   const txtLabel = document.createElement('span'); txtLabel.textContent = 'LG 结果 txt：';
-  const txtInput = document.createElement('input'); txtInput.type = 'file'; txtInput.accept = '.txt,text/plain';
+  const txtInput = document.createElement('input'); txtInput.type = 'file'; txtInput.accept = '.txt,.epub,text/plain';
   txtRow.append(txtLabel, txtInput);
+  const epubHint = document.createElement('span'); epubHint.className = 'muted';
+  epubHint.textContent = '也可选 .epub（daemon 解析并与站点章节/段落自动对齐，无需清单）';
+  txtRow.append(epubHint);
   // 清单
   const mfRow = mkRow();
   const mfLabel = document.createElement('span'); mfLabel.textContent = '清单 json：';
@@ -1633,6 +1671,20 @@ function openLgImportPanel(card, bookKey) {
     ? ('默认用本会话导出时的清单：' + state.manifestPath + '（可另选覆盖）')
     : '未记住清单，请选择导出时生成的 .manifest.json（站点「下载原文」经 LG 翻译的 txt 也可直接选，会按站点格式自动对齐）';
   mfRow.append(mfLabel, mfInput, mfHint);
+  const setEpubMode = (on) => {
+    state.isEpub = on;
+    mfInput.disabled = on;
+    mfLabel.style.opacity = on ? '0.4' : '1';
+    mfHint.textContent = on
+      ? 'EPUB 模式：不需要清单（daemon 生成），忽略此处选择'
+      : (state.manifestPath
+        ? ('默认用本会话导出时的清单：' + state.manifestPath + '（可另选覆盖）')
+        : '未记住清单，请选择导出时生成的 .manifest.json（站点「下载原文」经 LG 翻译的 txt 也可直接选，会按站点格式自动对齐）');
+  };
+  txtInput.addEventListener('change', () => {
+    const f = txtInput.files && txtInput.files[0];
+    setEpubMode(!!f && /\.epub$/i.test(f.name));
+  });
   // 操作行
   const opRow = mkRow();
   const verifyBtn = document.createElement('button'); verifyBtn.className = 'btn'; verifyBtn.textContent = '校验';
@@ -1642,9 +1694,17 @@ function openLgImportPanel(card, bookKey) {
   const readbackBtn = document.createElement('button'); readbackBtn.className = 'btn ghost'; readbackBtn.textContent = '回读校验';
   opRow.append(verifyBtn, limitLabel, limitInput, applyBtn, readbackBtn);
   const report = document.createElement('div'); report.className = 'muted';
-  report.textContent = '选好文件后点「校验」：逐章核对行数/空行模式/源 sha1，再决定提交。站点「下载原文」经 LG 翻译的整本 txt（含 # 标题行）会自动识别并对齐。';
+  report.textContent = '选好文件后点「校验」：逐章核对行数/空行模式/源 sha1，再决定提交。站点「下载原文」经 LG 翻译的整本 txt（含 # 标题行）会自动识别并对齐。注意：提交会覆盖站点现有译文。';
   box.append(txtRow, mfRow, opRow, report);
   const uploadFile = async (file) => {
+    if (/\.epub$/i.test(file.name)) {
+      const buf = new Uint8Array(await file.arrayBuffer());
+      let bin = '';
+      const CH = 0x8000;
+      for (let i = 0; i < buf.length; i += CH) bin += String.fromCharCode.apply(null, buf.subarray(i, i + CH));
+      const r = await post('/lg/upload', { filename: file.name, content: btoa(bin) });
+      return r.path;
+    }
     const text = await file.text();
     const r = await post('/lg/upload', { filename: file.name, content: text });
     return r.path;
@@ -1652,12 +1712,19 @@ function openLgImportPanel(card, bookKey) {
   verifyBtn.addEventListener('click', async () => {
     try {
       const txtFile = txtInput.files && txtInput.files[0];
-      if (!txtFile) { toast('请先选择 LG 结果 txt', true); return; }
+      if (!txtFile) { toast('请先选择 LG 结果 txt 或 EPUB', true); return; }
       report.textContent = '上传并校验中…';
       state.txtPath = await uploadFile(txtFile);
       const mfFile = mfInput.files && mfInput.files[0];
-      if (mfFile) state.manifestPath = await uploadFile(mfFile);
-      const v = await post('/lg/verify', { bookKey, txtPath: state.txtPath, manifestPath: state.manifestPath || undefined });
+      if (mfFile && !state.isEpub) state.manifestPath = await uploadFile(mfFile);
+      const v = await post('/lg/verify', { bookKey, txtPath: state.txtPath, manifestPath: state.isEpub ? undefined : (state.manifestPath || undefined) });
+      // EPUB：daemon 会生成两份文件——导入用契约 txt（只含可提交章）+ 回读用全书清单（跳过章补站点现有译文）
+      if (state.isEpub) {
+        if (v.txtPath) state.txtPath = v.txtPath;
+        if (v.manifestPath) state.manifestPath = v.manifestPath;
+        state.readbackTxtPath = v.readbackTxtPath || '';
+        state.readbackManifestPath = v.readbackManifestPath || '';
+      }
       if (v.globalError) {
         applyBtn.disabled = true;
         report.innerHTML = '<div class="bad">' + esc(v.globalError) + '</div>' +
@@ -1668,9 +1735,12 @@ function openLgImportPanel(card, bookKey) {
       const rows = (v.chapters || []).map((c) =>
         '<div>' + (c.ok ? '<span class="ok">✓</span>' : '<span class="bad">✗</span>') + ' ' +
         esc(c.title || c.chapterId) + '（' + c.count + ' 段）' + (c.ok ? '' : '：' + esc(c.reason)) + '</div>').join('');
-      const convNote = v.converted ? ('<div class="muted">↻ ' + esc(v.convertNote || '已识别站点导出格式并自动对齐') + '</div>') : '';
+      const convNote = v.converted ? ('<div class="muted">↻ ' + esc(v.convertNote || '已识别文件格式并自动对齐') + '</div>') : '';
+      const diag = v.diagnostics ? ('<div class="muted">EPUB 诊断：条目 ' + v.diagnostics.epubItems + ' / 站点 ' + v.diagnostics.siteItems +
+        ' · 对齐 ' + v.diagnostics.paired + ' 章 · 保留站点旧译 ' + v.diagnostics.keptSiteTotal + ' 段 · 并段 ' + v.diagnostics.mergedTotal + ' 段' +
+        (v.cached ? '（本次命中转换缓存）' : '') + '</div>') : '';
       const authNote = v.needAuth ? '<div class="bad">凭据失效（401）：点「重新同步凭据」后再校验/提交</div>' : '';
-      report.innerHTML = convNote + authNote + '<div><b>校验：' + v.okCount + '/' + v.total + ' 章通过 · 疑似未翻 ' + v.untranslated + ' 行</b>（' + esc(v.note) + '）</div>' + rows;
+      report.innerHTML = convNote + diag + authNote + '<div><b>校验：' + v.okCount + '/' + v.total + ' 章通过 · 疑似未翻 ' + v.untranslated + ' 行</b>（' + esc(v.note) + '）</div>' + rows;
       applyBtn.disabled = !(v.okCount > 0);
       toast('校验完成：' + v.okCount + '/' + v.total + ' 章通过');
     } catch (e) { report.textContent = '校验失败：' + e.message; applyBtn.disabled = true; }
@@ -1737,7 +1807,10 @@ function openLgImportPanel(card, bookKey) {
     } catch (e) { toast(e.message, true); applyBtn.disabled = false; }
   };
   applyBtn.addEventListener('click', () => { submitImport(); });
-  readbackBtn.addEventListener('click', () => openLgReadbackPanel(card, bookKey, { txtPath: state.txtPath, manifestPath: state.manifestPath }));
+  readbackBtn.addEventListener('click', () => openLgReadbackPanel(card, bookKey, {
+    txtPath: state.readbackTxtPath || state.txtPath,
+    manifestPath: state.readbackManifestPath || state.manifestPath,
+  }));
 }
 async function toggleProjectDetail(card) {
   const box = card.querySelector('.proj-detail');
@@ -1823,7 +1896,7 @@ function workerCard(container, w) {
     return i;
   };
 
-  // 标题行：显示名称(=id) + 启用 + 删。标题显示 id 而不是模型：id 才是选择/停用的关联键，
+  // 标题行：显示名称(=id) + 启用 + 改名 + 删。标题显示 id 而不是模型：id 才是选择/停用的关联键，
   // 也和站点 GPT 工作区的「显示名称」一致；新建时默认拿模型名当 id。
   const isNew = !init.id;
   const head = document.createElement('div');
@@ -1840,8 +1913,31 @@ function workerCard(container, w) {
   const test = document.createElement('button');
   test.className = 'btn ghost';
   test.textContent = '测试';
-  test.title = '直发一次 ping（停用/池外的端点也能测）';
-  test.disabled = isNew;
+  test.title = '直发一次 ping（未保存/停用/池外的端点也能测，当前表单值即发即测）';
+  const rename = document.createElement('button');
+  rename.className = 'btn ghost';
+  rename.textContent = '改名';
+  rename.title = '显示名称是端点的关联键：改名会同步迁移停用状态与翻译/Agent/工作区选择';
+  rename.disabled = isNew;
+  rename.addEventListener('click', async () => {
+    const from = card.dataset.id;
+    if (!from) return;
+    if (POOL_DIRTY) { toast('端点池有未保存改动：先「保存端点池」再改名（改名会重载整池）', true); return; }
+    const input = prompt('显示名称（翻译/Agent/工作区的选择会跟着迁移）', from);
+    if (input == null) return;
+    const to = input.trim();
+    if (!to || to === from) return;
+    if (to.length > 200) { toast('名称最长 200 字', true); return; }
+    rename.disabled = true;
+    try {
+      await post('/settings/rename-worker', { from: from, to: to });
+      card.dataset.id = to;
+      name.textContent = to;
+      POOL_DIRTY = false;
+      toast('已改名：' + from + ' → ' + to + '（选择与停用态已迁移）');
+      loadSettings();
+    } catch (e) { toast(e.message, true); rename.disabled = false; }
+  });
   const del = document.createElement('button');
   del.className = 'btn danger';
   del.textContent = '删';
@@ -1853,7 +1949,7 @@ function workerCard(container, w) {
     role.textContent = init.role;
     head.appendChild(role);
   }
-  head.append(spacer, test, del);
+  head.append(spacer, rename, test, del);
   card.appendChild(head);
 
   // 观测：协议 + 两个调度器的请求/失败/最近使用（控制台只读，端点池仍是唯一编辑处）
@@ -1866,12 +1962,29 @@ function workerCard(container, w) {
   card.appendChild(stats);
   const testOut = document.createElement('div');
   testOut.className = 'muted';
+  testOut.dataset.f = 'testOut';
   card.appendChild(testOut);
   test.addEventListener('click', async () => {
     test.disabled = true;
     testOut.textContent = '测试中…';
     try {
-      const r = await post('/workspace/test-worker', { id: card.dataset.id });
+      // 未保存的新卡片：拿当前表单值内联直测（服务端不查池）；已保存的按 id 测
+      let r;
+      if (card.dataset.id) {
+        r = await post('/workspace/test-worker', { id: card.dataset.id });
+      } else {
+        const vals = {};
+        for (const el of Array.from(card.querySelectorAll('[data-f^="pvalue:"]'))) vals[el.dataset.f.slice(7)] = el.value;
+        r = await post('/workspace/test-worker', {
+          worker: {
+            id: '',
+            model: (card.querySelector('[data-f="model"]') || {}).value || '',
+            endpoint: (card.querySelector('[data-f="endpoint"]') || {}).value || '',
+            key: (card.querySelector('[data-f="key"]') || {}).value || '',
+            profile: { id: (card.querySelector('[data-f="profile"]') || {}).value || '', values: vals },
+          },
+        });
+      }
       if (r.ok) testOut.innerHTML = '<span class="ok">通过</span> · ' + esc(r.model || '') + ' · ' + esc(r.protocol || '') + ' · ' + (Number(r.latencyMs) || 0) + 'ms · ' + esc(String(r.content || '').slice(0, 60));
       else testOut.innerHTML = '<span class="bad">失败：' + esc(r.error || '未知错误') + '</span>';
     } catch (e) {
@@ -2125,7 +2238,7 @@ $('bulk-profile').addEventListener('change', () => {
   if (!$('bulk-endpoint').value.trim()) $('bulk-endpoint').value = profileById($('bulk-profile').value).endpoint || '';
 });
 $('bulk-endpoint').addEventListener('input', (e) => { if (e.target.value.trim()) $('bulk-hint').textContent = '端点已手工指定，生成后不会随接口格式变化'; });
-$('pool-bulk-add').addEventListener('click', () => {
+$('pool-bulk-add').addEventListener('click', async () => {
   $('pool-empty').style.display = 'none';
   const pid = $('bulk-profile').value;
   const endpoint = $('bulk-endpoint').value.trim() || profileById(pid).endpoint || '';
@@ -2138,6 +2251,7 @@ $('pool-bulk-add').addEventListener('click', () => {
   if (!keys.length) { toast('请至少输入一个 Key'); return; }
   if (new Set(keys).size !== keys.length) { toast('存在重复的 Key'); return; }
   const used = new Set(Array.from($('pool-list').children).map((c) => c.dataset.id || ''));
+  const created = [];
   let n = 0;
   for (const model of models) {
     for (const key of keys) {
@@ -2148,12 +2262,34 @@ $('pool-bulk-add').addEventListener('click', () => {
       const card = workerCard($('pool-list'), { id, model, endpoint, key, profile: { id: pid, values: {} }, off: false, concurrency: 1 });
       const ki = card.querySelector('[data-f="key"]');
       if (ki) ki.value = key;   // 明文只在页面内存里；保存后服务器换回掩码
+      created.push(card);
       n += 1;
     }
   }
-  $('bulk-hint').textContent = '已生成 ' + n + ' 个，记得点「保存端点池」';
+  $('bulk-hint').textContent = '已生成 ' + n + ' 个（自动测试中…），记得点「保存端点池」';
   POOL_DIRTY = true;
-  toast('已添加 ' + n + ' 个端点，记得保存');
+  toast('已添加 ' + n + ' 个端点，正在逐个测试');
+  // 生成后逐个直发一次（用表单值内联测，不要求先保存），结果写在各自卡片的测试行
+  let okCount = 0;
+  for (const card of created) {
+    const btn = Array.from(card.querySelectorAll('button')).find((b) => b.textContent === '测试');
+    if (!btn) continue;
+    btn.click();
+    const settled = await new Promise((res) => {
+      let waited = 0;
+      const timer = setInterval(() => {
+        const out = card.querySelector('[data-f="testOut"]');
+        const text = out ? out.textContent : '';
+        if (text.indexOf('通过') === 0 || text.indexOf('失败：') === 0 || waited > 20000) {
+          clearInterval(timer);
+          res(text.indexOf('通过') === 0);
+        }
+        waited += 100;
+      }, 100);
+    });
+    if (settled) okCount += 1;
+  }
+  $('bulk-hint').textContent = '已生成 ' + n + ' 个，测试通过 ' + okCount + ' / ' + n + '；记得点「保存端点池」';
 });
 $('pool-save').addEventListener('click', async () => {
   try {
@@ -2413,8 +2549,10 @@ $('job-run').addEventListener('click', async () => {
 // GPT 工作区按钮（轮询由导航切换控制；手动同步只置位，等油猴推快照）
 $('ws-start-a').addEventListener('click', function () { wsAction('start', '', { lane: 0 }); });
 $('ws-pause-a').addEventListener('click', function () { wsAction('pause', '', { lane: 0 }); });
+$('ws-stop-after-a').addEventListener('click', function () { wsAction('stop-after-book', '', { lane: 0 }); });
 $('ws-start-b').addEventListener('click', function () { wsAction('start', '', { lane: 1 }); });
 $('ws-pause-b').addEventListener('click', function () { wsAction('pause', '', { lane: 1 }); });
+$('ws-stop-after-b').addEventListener('click', function () { wsAction('stop-after-book', '', { lane: 1 }); });
 $('ws-retry-all').addEventListener('click', function (ev) { wsAction('retry-all', '', { top: !!(ev.ctrlKey || ev.metaKey) }); });
 $('ws-clear-done').addEventListener('click', function () { wsAction('clear-done'); });
 $('ws-reimport').addEventListener('click', function () { wsAction('reimport'); });

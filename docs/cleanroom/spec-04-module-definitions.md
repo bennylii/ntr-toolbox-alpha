@@ -29,7 +29,7 @@
   - `wenkus`（/wenku 列表页）：对每个 `TaskUtils.wenkuIds()` 的 id → `script.fetch(origin + /api/wenku/{id}, r18)`（失败重试 3 次、间隔 1s，错误文案 **Sakura 带句号、GPT 带冒号**）→ `wenkuLinkBuilder(id, volumeId, translateMode)` 任务（desc=卷id）→ `StorageUtils.addJobs(各自的键, results)`。
   - `wenku`（详情页）：`clickButtons(cnMode)` + `clickButtons('排队Sakura'/'排队GPT')` —— 借用站点页面自己的排队按钮。
   - `novels`（/novel 列表页）：`webSearchApi(webCatchLimit)` → fetch → `items` 映射 `{url: /{providerId}/{novelId}, description: titleZh??titleJp, total, sakura/gpt 进度}` → 智能/固定切分 → addJobs；失败 → errorFlag + error『Failed to fetch web search results.』。
-  - `novel`（详情页）：找 `span.n-text` 里匹配 `总计 N / 百度 N / 有道 N / GPT N / Sakura N` 的统计条 → 取 total 与 GPT/Sakura 进度；`document.title` 含『轻小说机翻机器人』 → 报『小说页尚未载入』；单本切分 → addJobs；失败 errorFlag + `Failed to fetch data for ${title}.`。
+  - `novel`（详情页）：找 `span.n-text` 里匹配 `总计 N (/ 百度 N)? / 有道 N / GPT N / Sakura N` 的统计条（「百度」段可选——上游 2026-05 `d5f259b2` 移除百度翻译入口后真站已无此段，兼容两种格式；可选组下 total/GPT/Sakura 的捕获组索引不变）→ 取 total 与 GPT/Sakura 进度；`document.title` 含『轻小说机翻机器人』 → 报『小说页尚未载入』；单本切分 → addJobs；失败 errorFlag + `Failed to fetch data for ${title}.`。
   - `favorite-web`（收藏夹网页）：folderId = pathname 以 `/web` 结尾 → `'default'` 否则末段；分页拉 `/api/user/favored-web/{id}?page=N&pageSize=90&sort=update` 直到不足 90 条；每页切分 → addJobs → toast（**Sakura：`成功排队 ${3p+1}-${3p+3}页, 共N个任务`；GPT：`...共N本小说`**，N 一个是任务数一个是本数——上游古怪差异，钉住）；请求异常 console.log + error toast，**重试 4 次后**放弃该页（tries++ 后比较）。
   - `favorite-wenku`：folderId 同理（`/wenku` 结尾 → default）；分页拉 `/api/user/favored-wenku/{id}?pageSize=72&sort=update` → 每本书再拉卷目录 → 任务 → addJobs → toast `成功排队 ...页, 共N本小说`（两模块相同）；异常重试比较 `tries > 3` 但 **tries 从不自增 → 理论上无限重试**（上游 quirk，钉住）。
   - default（其他页）：什么都不做。
@@ -60,7 +60,7 @@
 3. 首页 0 条 → warning『未在当前页面找到小说条目』；confirm 文案：`确定要为当前页面的 N 本小说追加/填充术语表吗？\n(包含 M 个术语)` + 翻页时附『将自动翻到第 1/{maxPages} 页…』；拒绝 → 结束（无 toast）。
 4. 可视化反馈开 → 先清页面旧 `.ntr-glossary-badge`；每个条目按 pending（⏳）/success（✅）/fail（❌）挂徽章（插到容器 `n-flex`/`.n-flex`/自身的第一个子元素前），title 写明细。
 5. 每条目：追加模式先 GET `/api/novel/{p}/{id}` 取旧表合并（新值优先：`Object.assign({}, 旧, 新)`）→ PUT `/api/novel/{p}/{id}/glossary`（Content-Type json）→ ok 成功徽章/否则 HTTP 状态徽章；异常 → fail 徽章『术语表填充失败: 网络错误』。
-6. 自动翻页（分叉）：`while pagesProcessed < maxPages`：找下一页（可见 `.n-pagination` 的最后一个 `.n-pagination-item--button`；回落文本含『下』『›』或 aria next）；禁用判定（disabled 属性/`n-pagination-item--disabled` class）→ 停；点前记页面签名（条目数|首|末 id），点了 10s 内签名没变 → 停（stuck，防重复填同一页）；翻了 → 400ms 后继续。stoppedReason 文案映射：no-next=已到末页/disabled=下一页按钮不可用/max-pages=达到翻页上限/empty=翻到空白页/stuck=列表没有翻动。
+6. 自动翻页（分叉）：`while pagesProcessed < maxPages`：找下一页走共享 `SitePagination`（模块作用域，SiteCheck 同源）——**两种分页结构**（docs/upstream-sync.md 2026-10-25 ③）：旧 naive-ui `.n-pagination` 的最后一个 `.n-pagination-item--button`（回落文本含『下』『›』或 aria next）/ 2026-10 起 web-kit XPagination 的 `nav[aria-label="分页"]` 内文本『下一页』或 aria next 的原生 `<button>`；禁用判定（disabled 属性/`n-pagination-item--disabled` class）→ 停；点前记页面签名（条目数|首|末 id），点了 10s 内签名没变 → 停（stuck，防重复填同一页）；翻了 → 400ms 后继续。stoppedReason 文案映射：no-next=已到末页/disabled=下一页按钮不可用/max-pages=达到翻页上限/empty=翻到空白页/stuck=列表没有翻动。
 7. 收尾：全成功 → success『成功填充 N 本小说的术语表(，翻页 X 页（停止：…）)』；有失败 → warning『填充完成: X 成功, Y 失败…』。
 
 ## 9. 与旧实现的刻意差异

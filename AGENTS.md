@@ -145,6 +145,7 @@ CDP_PORT=9334 node tools/.run-suite.mjs tools/.e2e-xxx.js "http://127.0.0.1:8789
 ## 已知陷阱
 
 - **站点会话键换过**：2026-10 起是 `web-kit:session:v1`（`{token, adminMode}`，无旧键迁移），旧键 `auth-v2` 只作回落。读 token 一律走 `readSiteToken()`（user.js）/ `SITE_SESSION_SOURCES`，**别再写死 `auth-v2`**——写死会让 daemon 拿不到凭据、全线 401。核对结论见 `docs/upstream-sync.md` ①。
+- **站点列表分页是双结构、统计文案没有「百度」段**（2026-10-25 核对，`docs/upstream-sync.md` ③④）：`/novel` 列表页 2026-10 起用 web-kit **XPagination**（`nav[aria-label="分页"]` + 原生 `<button>`「上一页/下一页」，禁用=原生 `disabled`），评论区残留 naive-ui `.n-pagination`（禁用=class `--disabled`）——找下一页一律走共享 `SitePagination`（先 `.n-pagination` 再 nav），**别删任一回落**；详情页统计 span 自 2026-05（上游 `d5f259b2` 移除百度翻译）就是「总计 N / 有道 N / GPT N / Sakura N」，`statsRe` 的「百度」段是**可选组**（可选组下 total/GPT/Sakura 捕获组索引不变）。
 - **旧 GPT 工作区已删除（2026-10 上游 `fd90b2d4`）**：`/workspace/gpt` 重定向到 `/workspace/gpt-pipeline`，`/workspace` 默认重定向到 `/workspace/sakura-pipeline`。GPT 翻译器**只在 `workspace-gpt-pipeline`**，任务队列仍与 `workspace-gpt` 共用；按路径取键一律用 `StorageUtils.keysForPath()`（过渡路径 `/workspace/gpt` 也映射到 pipeline workers）。普通链路只走 `readWorkspaceGptWorkers()`，**别再读 `workspace-gpt.workers`**——那是死数据，唯一入口是「合并旧工作区翻译器」模块。「复制翻译器到 BETA 工作区」「工作区翻译器自动同步」两个模块已删除（`docs/upstream-sync.md` ①②）。
 - **队列 init 的 2.5s 定时器**：初始化后约 2.5 秒会把 `running` 任务改成 `pending`（不受「自动续跑」设置门控），并可能触发 `runLoop()`。测试套件要么在内存里把「自动续跑」置 false 并还原，要么在开头 `await sleep(2800)` 等它先跑完。
 - **`secondaryWorkerId` 是端点 2，不是章级并行**：`config.workspace.secondaryWorkerId` 表示第二条 job lane 用哪个端点；**不要再传给 `translate-pipeline`**（管线已删除该参数，单 job 内章节/分段严格串行）。跨 job 并行只发生在 `WorkspaceRunner` 的两条 lane 之间，每个端点一个。

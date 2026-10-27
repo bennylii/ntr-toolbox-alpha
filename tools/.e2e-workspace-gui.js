@@ -333,8 +333,9 @@ try {
   check('设置页端点卡片渲染出 id/协议/统计/角色', await waitFor(() => poolBox.textContent.includes('gui-w0') && poolBox.textContent.includes('anthropic-messages') && poolBox.textContent.includes('翻译 + Agent') && poolBox.textContent.includes('请求 0'), 4000), poolBox.textContent.slice(0, 220));
   check('端点卡片的模型字段回显模型名', poolModel() === 'mock-glossary-1', poolModel());
   check('端点卡片明文 key 不出现', !poolBox.textContent.includes('gui-key-1111'), poolBox.textContent.slice(0, 120));
-  const testBtn = poolBox.querySelector('button.btn.ghost');
+  const testBtn = Array.from(poolBox.querySelectorAll('button.btn.ghost')).find((b) => b.textContent === '测试');
   check('端点卡片有测试按钮', !!testBtn, null);
+  check('端点卡片有改名按钮', Array.from(poolBox.querySelectorAll('button.btn.ghost')).some((b) => b.textContent === '改名'), null);
   if (testBtn) testBtn.click();
   check('点「测试」在卡片内显示结果', await waitFor(() => poolBox.textContent.includes('通过') || poolBox.textContent.includes('失败'), 8000), poolBox.textContent.slice(0, 200));
   document.querySelector('#side-nav button[data-tab="workspace"]').click();
