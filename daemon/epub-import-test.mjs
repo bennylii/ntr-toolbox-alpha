@@ -234,6 +234,33 @@ section('alignEpubChapters：分组锚点 / 首段多余条目 / 结构不符拒
     { title: 'y', paragraphs: ['2'] },
   ], [{ chapterId: 'c1' }, { chapterId: 'c2' }, { chapterId: 'c3' }]);
   ok('结构不符整本拒绝', r2.errors.length === 1 && r2.pairs.length === 0);
+
+  // EPUB 结构页比站点分组项多：web 目录每项都有 chapterId（无分组条目），
+  // EPUB 里的「目录/分卷页」空正文条目只是结构页——降级 extras，不让段循环越界崩溃
+  // （回归：爱鸟少女 EPUB 108 条目含 1 个「目录」页 vs web 105 章无分组 → 曾经 reading '0' 崩溃）
+  const r3 = alignEpubChapters([
+    { title: '书名页', paragraphs: ['封面'] },
+    { title: '简介', paragraphs: ['简介文字'] },
+    { title: '目录', paragraphs: [] },
+    { title: '章1', paragraphs: ['a'] },
+    { title: '章2', paragraphs: ['b'] },
+  ], [{ chapterId: 'c1', titleJp: '章1' }, { chapterId: 'c2', titleJp: '章2' }]);
+  ok('多余结构页降级 extras（不崩溃）', r3.errors.length === 0 && r3.pairs.length === 2);
+  ok('结构页登记在 extras', r3.extras.some((x) => x.epubIndex === 2 && /结构页/.test(x.reason)));
+  ok('配对正确（c1/c2）', eq(r3.pairs.map((p) => p.chapterId), ['c1', 'c2']));
+
+  // 反向：站点分组项比 EPUB 空正文条目多（EPUB 没做分卷页）→ 段数不齐 = 结构不符，仍拒绝
+  const r4 = alignEpubChapters([
+    { title: '章1', paragraphs: ['a'] },
+    { title: '章2', paragraphs: ['b'] },
+    { title: '章3', paragraphs: ['c'] },
+  ], [
+    { chapterId: '', titleJp: '第一卷' },
+    { chapterId: 'c1' }, { chapterId: 'c2' },
+    { chapterId: '', titleJp: '第二卷' },
+    { chapterId: 'c3' },
+  ]);
+  ok('站点分组多出 = 结构不符拒绝（不猜）', r4.errors.length === 1 && r4.pairs.length === 0);
 }
 
 // ------------------------------------------------ 段落对齐 ----

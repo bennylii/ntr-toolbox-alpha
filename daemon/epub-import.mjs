@@ -301,10 +301,22 @@ export function alignEpubChapters(epubItems, siteItems) {
   const missing = [];
   const errors = [];
 
+  const isEpubGroup = (i) => !epub[i].paragraphs || epub[i].paragraphs.length === 0;
   const epubGroups = [];
   epub.forEach((c, i) => { if (!c.paragraphs || c.paragraphs.length === 0) epubGroups.push(i); });
   const siteGroups = [];
   site.forEach((s, i) => { if (!s.chapterId) siteGroups.push(i); });
+
+  // EPUB 空正文条目有两种身份：站点有对应分组项（无 chapterId 条目）时是「分组锚点」；
+  // 站点没有（web 目录每项都有 chapterId，天然没有分组条目）就只是封面/分卷页等结构页。
+  // 组数对不上时不能让段循环越界（站点段少 → siteSegs[s] 为 undefined），也不能硬切段：
+  // 先把 EPUB 多余的组边界 pop 掉（从最大下标开始），被 pop 的条目降级为 extras；
+  // 收敛后按内容条目数配对，仍对不齐才报结构错误（整本拒绝）。
+  const poppedGroups = [];
+  while (epubGroups.length > siteGroups.length) poppedGroups.push(epubGroups.pop());
+  for (const i of poppedGroups) {
+    extras.push({ epubIndex: i, title: epub[i].title || '', paragraphs: 0, reason: 'EPUB 结构页（站点目录无对应分组条目，已跳过）' });
+  }
 
   const segment = (groupIdx, total) => {
     const segs = [];
@@ -318,6 +330,7 @@ export function alignEpubChapters(epubItems, siteItems) {
   const siteSegs = segment(siteGroups, site.length);
   const contentOf = (list, isContent) => {
     const out = [];
+    if (!list) return out;
     for (let i = list[0]; i <= list[1]; i += 1) {
       if (i < 0 || i >= (isContent.total || 0)) continue;
       if (isContent.test(i)) out.push(i);
@@ -341,15 +354,25 @@ export function alignEpubChapters(epubItems, siteItems) {
     }
   };
 
-  for (let s = 0; s < epubSegs.length; s += 1) {
-    const eContent = contentOf(epubSegs[s], { total: epub.length, test: (i) => epub[i] && epub[i].paragraphs && epub[i].paragraphs.length > 0 });
+  for (let s = 0; s < siteSegs.length; s += 1) {
+    // EPUB 侧段数可能仍多于站点段（真实结构差异）——循环以站点段为准，EPUB 多出的段整体报错
+    const eSeg = epubSegs[s];
+    const eContent = contentOf(eSeg, { total: epub.length, test: (i) => epub[i] && epub[i].paragraphs && epub[i].paragraphs.length > 0 });
     const sContent = contentOf(siteSegs[s], { total: site.length, test: (i) => site[i] && site[i].chapterId });
+    if (!eSeg) {
+      // EPUB 段已耗尽而站点还有带内容章的段：结构根本对不上（如站点有分组条目而 EPUB
+      // 没做分卷页）。绝不空对空放行——那会让整本 0 配对还「看起来成功」。
+      if (sContent.length) errors.push(`第 ${s + 1} 段在 EPUB 里没有对应分组段：站点有 ${sContent.length} 个可上传章（拒绝错位上传）`);
+      break;
+    }
     if (eContent.length === sContent.length) {
       pairUp(eContent, sContent);
       continue;
     }
     if (eContent.length > sContent.length && s === 0) {
-      // 卷首多出来的条目（常见：站点导出 txt 转 EPUB 时的「书名/作者/简介」头部）→ 跳过并上报
+      // 卷首多出来的条目（常见：站点导出 txt 转 EPUB 时的「书名/作者/简介」头部）→ 跳过并上报。
+      // 站点首段是分组条目（无内容章）时 sContent 为空、全部 EPUB 内容进 extras——这是合法场景；
+      // 结构是否真的对不上由后续段兜底（EPUB 段耗尽而站点段还有内容章 → 结构错误）。
       const diff = eContent.length - sContent.length;
       const rest = eContent.slice(diff);
       if (rest.length === sContent.length) {
@@ -361,6 +384,9 @@ export function alignEpubChapters(epubItems, siteItems) {
       }
     }
     errors.push(`第 ${s + 1} 段结构对不上：EPUB 有 ${eContent.length} 个正文章 / 站点有 ${sContent.length} 个可上传章（拒绝错位上传）`);
+    // 一段失配后后续段的对齐基准已失效（EPUB 侧可能已无对应段），再循环只会产生
+    // 「EPUB 有 0 个正文章」这类噪音——整本反正要拒绝，报第一处就够定位问题。
+    break;
   }
   // 任一段对不上就整本拒绝：只交出部分配对会让后面的章整体错位上传
   if (errors.length) return { pairs: [], extras, missing, errors };

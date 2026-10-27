@@ -6,6 +6,17 @@ All notable changes 按版本记录；版本号跟随油猴脚本 `@version`。
 
 本轮只改 daemon（油猴脚本未改）：Agent 新增 **`sync_source`** 写工具（官方爬虫同步源站原文）。
 
+### 修复
+
+- **`alignEpubChapters` 段循环越界崩溃**（EPUB 导入 hameln 真机首次触发）：EPUB 空正文条目（结构页/分卷页）比站点分组项多时段数不一致，`siteSegs[s]` 为 `undefined` → `reading '0'` 崩溃。修复：EPUB 多余组边界 pop 掉、对应结构页降级为 extras（「站点目录无对应分组条目，已跳过」）；`contentOf` 加 `!list` 保护；段循环以站点段为准，**EPUB 段耗尽而站点段还有内容章时报结构错误**（不再空对空误判成功 → 0 配对假成功）；一段失配后终止循环（后续段已无对齐基准，只报第一处）。
+- 配套回归 3 例（`epub-import-test` 58→**62/0**）：多余结构页降级 extras（hameln 场景复现：108 条目含「目录」页 vs web 105 章无分组）、结构页登记 extras + 配对正确、站点分组多出 = 结构不符拒绝（不猜）。
+
+### 真机验证（书 `web:hameln/312927`，EPUB《爱鸟少女与禁翼生活的建议》0.78MB）
+
+- EPUB 108 条目（书名页 1 段 + 简介 5 段 + 目录空页 + 105 正文章）→ 修复后 `paired=105 / usable=100`；5 章 skip（36/47/48/83/104：站点现有译文与原文段数不一致，按设计跳过不猜）；3 个结构页进 extras。
+- `/lg/verify` 通过（契约 txt 20961 行落 `uploads/.epub-prep-*`）→ lg-import 试跑 2 章成功 → 全量 run **98/98 上传、0 失败**（共 100 章全部可提交章）。
+- 整本回读 **105/105 章一致**（mode=contract，站点侧假名残留 17 行提示；回读清单 105 章 21604 行，5 个 skip 章用站点 mode=zh 当前块内容构造——它们的 `bridgeLines` 为 null，`buildEpubReadbackManifest` 不自动生成）。
+
 ### 功能
 
 - **`sync_source({book, scope, chapterId?, force?})`**（Agent 写工具，需审批）：站点原文为空/目录缺章时，用官方爬虫（外部 auto-novel GPL crawler，运行时动态加载）抓源站并写回站点——**只同步原文，不翻译不上传译文**。`scope=meta`：抓源站元数据写目录（非 sync 语义：仅追加、已有条目变化拒绝、空目录拒绝）；`scope=chapter`：抓单章正文写回（`force=false` 默认：站点已有源文则返回 `exists` 跳过不覆盖；`force=true`：先 PUT、404 再 POST，审批预览明示「会覆盖」）。守卫：仅 web 六源站；`scope=chapter` 必填 `chapterId`、`scope=meta` 禁传；爬虫未装配报配置指引。空章节（0 段）在写站点前拒绝（`crawler_empty_chapter`），写回 `error` 归一 `site_write_failed`，**不静默回退站点服务端同步**。
