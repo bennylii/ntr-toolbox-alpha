@@ -529,6 +529,19 @@ await t('verifySubmitted：站点格式本地文件 vs 站点译文 → 全一�
   // 夹具的「译文」是【译】+原文（仍含假名）→ 假名残留计数应等于站点侧非空行数（指标本身工作）
   assert.equal(r.kanaLines, 9);
 });
+await t('verifySubmitted：假名残留只数假名字母（・/ー 等排版符号不算）', async () => {
+  // 中文译名里的 ・(U+30FB) 与长音符 ー(U+30FC) 是正常排版（迷宫・海斯洛斯 / 啦ー），
+  // 只有真正的假名字母（あ行 / カタカナ）才算残留——否则整本报警全是误报。
+  const siteLines = ['# 章一', '迷宫・海斯洛斯', '啦ー', 'あいうえお', ''];
+  const client = { getBookZhText: async () => siteLines.join('\n'), getTranslateTasks: async () => [] };
+  const manifest = { version: 1, linesTotal: 3, chapters: [{ chapterId: 'k1', title: '章一', start: 0, count: 3, jpSha1: '' }] };
+  const r = await verifySubmitted({
+    client, book: { key: 'web:mock/x', kind: 'web', providerId: 'mock', novelId: 'x' },
+    resultLines: ['迷宫・海斯洛斯', '啦ー', 'あいうえお'], manifest,
+  });
+  assert.equal(r.ok, true);
+  assert.equal(r.kanaLines, 1, '只有含平假名的那一行计入');
+});
 await t('verifySubmitted：本地某章被改 → 只报该章不一致（带首差行）', async () => {
   const siteZh = siteFormat((ch) => translate(ch.paragraphs));
   const local = siteFormat((ch) => (ch.chapterId === 't2' ? translate(ch.paragraphs).map((l, i) => (i === 0 ? `【改】${l}` : l)) : translate(ch.paragraphs)));

@@ -669,7 +669,11 @@ export async function verifySubmitted({ client, book, resultLines, manifest = nu
       return empty({ globalError: `本地文件的章节块数 ${localChapters.length} 与章节数 ${entries.length} 不符，无法逐章比对` });
     }
   }
-  const kana = /[\u3040-\u309f\u30a0-\u30ff]/;
+  // 假名残留指标：只数「假名字母」（平假名 U+3041-3096 / 片假名 U+30A1-30FA）。
+  // 不能用 U+30A0-30FF 整段：・(U+30FB 中点)、ー(U+30FC 长音)、ヽヾ(U+30FD/FE) 在中文
+  // 译名/拟声里是正常排版符号（如「迷宫・海斯洛斯」「啦〜」），整段会让指标全是误报
+  // （实测 n5731ie：2646 行报警里 2516 行只是・/ー，真假名 130 行）。
+  const kana = /[\u3041-\u3096\u30a1-\u30fa]/;
   const ne = (a) => (a || []).filter((l) => String(l).trim() !== '');
   // 整章只有一行「翻译缺失」标记 == 该章没有译文：保留标记文本再比（同标记才算一致；
   // 「本地百度翻译缺失。 vs 站点 GPT翻译缺失。」这类不同标记要如实报不一致，不折叠成空蒙混过关）
