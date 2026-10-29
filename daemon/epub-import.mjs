@@ -19,8 +19,10 @@
 //   - 桥接文本缺失（该章站点还没有任何译文）→ 无法定位，整章跳过并上报（不猜）。
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
+import { isRetryableFetchError, FETCH_RETRY_ROUNDS, FETCH_RETRY_DELAY_MS } from './lg-align.mjs';
 
 const sha1 = (text) => crypto.createHash('sha1').update(String(text == null ? '' : text), 'utf8').digest('hex');
+const sleep = (ms) => new Promise((r) => setTimeout(r, Math.max(0, Number(ms) || 0)));
 
 // ---------------------------------------------------------------- ZIP ----
 // 只依赖内置 zlib：解析中央目录，按需读取单项（stored / deflate），不落盘、不解出整本。
@@ -680,6 +682,7 @@ export function buildChapterParagraphs({ epubParas, jp, bridge, minCoverage = 0.
 export async function prepareEpubImport({
   client, book, buffer, translator = 'gpt', onProgress = null,
   minCoverage = 0.5, floor, gap, maxChapters = 20000,
+  fetchRetryRounds = FETCH_RETRY_ROUNDS, fetchRetryDelayMs = FETCH_RETRY_DELAY_MS,
 } = {}) {
   const say = (m) => { try { onProgress && onProgress(m); } catch { } };
   const parsed = parseEpub(buffer, { maxChapters });
@@ -712,31 +715,74 @@ export async function prepareEpubImport({
   const chapters = [];
   let cursor = 0;
   let needAuth = false;
+
+  // 抓取阶段：先把每章 chapter-task 抓齐，再统一铺位。
+  // 抓取失败（传输层重试已耗尽 / 5xx）不算「跳过」，先在收尾重拉几轮——EPUB 校验常要十几分钟，
+  // 为几章链路抖动整本重跑太贵。仍失败才记 status:'skip' 并带上 fetch 标记（诊断里单列）。
+  const fetchChapter = async (p) => {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        return { dto: await client.getChapterTask(book, p.chapterId, translator, p.volumeId, { sync: false }) };
+      } catch (e) {
+        const msg = String((e && e.message) || e);
+        if (/401|未授权|凭据/.test(msg)) return { needAuth: true, err: e };
+        if (attempt === 0) { await sleep(1000); continue; }
+        return { err: e };
+      }
+    }
+    return { err: new Error('章节获取失败（未知）') };
+  };
+  const fetched = new Array(align.pairs.length).fill(null);
+  for (let i = 0; i < align.pairs.length; i += 1) {
+    const r = await fetchChapter(align.pairs[i]);
+    if (r.needAuth) { needAuth = true; break; }
+    fetched[i] = r;
+    if ((i + 1) % 20 === 0) say(`抓取站点原文 ${i + 1}/${align.pairs.length}…`);
+  }
+  let fetchRounds = 0;
+  const maxRounds = Math.max(0, Number(fetchRetryRounds) || 0);
+  for (let round = 1; !needAuth && round <= maxRounds; round += 1) {
+    const pending = [];
+    for (let i = 0; i < fetched.length; i += 1) {
+      const r = fetched[i];
+      if (r && r.err && isRetryableFetchError(r.err)) pending.push(i);
+    }
+    if (!pending.length) break;
+    fetchRounds = round;
+    say(`连接失败 ${pending.length} 章，重试第 ${round}/${maxRounds} 轮…`);
+    await sleep((Number(fetchRetryDelayMs) || 0) * round);
+    for (const i of pending) {
+      const r = await fetchChapter(align.pairs[i]);
+      if (r.needAuth) { needAuth = true; break; }
+      fetched[i] = r;
+    }
+  }
+  if (needAuth) {
+    const e = new Error('凭据失效（401）：EPUB 导入准备阶段被站点拒绝——重新同步凭据后重试');
+    e.code = 'need_auth';
+    throw e;
+  }
+
   for (let i = 0; i < align.pairs.length; i += 1) {
     const p = align.pairs[i];
     const epubItem = parsed.items[p.epubIndex];
-    let dto = null;
-    let reason = '';
-    for (let attempt = 0; attempt < 2 && !dto; attempt += 1) {
-      try {
-        dto = await client.getChapterTask(book, p.chapterId, translator, p.volumeId, { sync: false });
-      } catch (e) {
-        const msg = String((e && e.message) || e);
-        if (/401|未授权|凭据/.test(msg)) { needAuth = true; reason = `凭据失效（401）：${msg.slice(0, 120)}`; break; }
-        reason = attempt === 0 ? '' : `章节获取失败：${msg.slice(0, 160)}`;
-        if (attempt === 0) await new Promise((r) => setTimeout(r, 1000));
-      }
-    }
     const base = {
       chapterId: p.chapterId,
       volumeId: p.volumeId,
       title: p.title || '',
       epubTitle: p.epubTitle || '',
     };
-    if (reason) {
-      chapters.push({ ...base, status: 'skip', reason, needAuth: /凭据失效/.test(reason), bridgeLines: null });
+    const got = fetched[i] || { err: new Error('章节获取失败（未知）') };
+    if (got.err) {
+      const retryable = isRetryableFetchError(got.err);
+      const msg = String((got.err && got.err.message) || got.err).slice(0, 160);
+      const reason = retryable
+        ? `连接失败${fetchRounds ? `（已重试 ${fetchRounds} 轮）` : ''}：${msg}`
+        : `获取失败（不可重试）：${msg}`;
+      chapters.push({ ...base, status: 'skip', fetch: true, retryable, reason, bridgeLines: null });
       continue;
     }
+    const dto = got.dto;
     const jp = (dto.paragraphJp || []).map((x) => String(x == null ? '' : x));
     const bridge = Array.isArray(dto.oldParagraphZh) ? dto.oldParagraphZh.map((x) => String(x == null ? '' : x)) : [];
     // 回读全书清单用：跳过章的站点现有译文就是 mode=zh 导出的块内容，原样保留（长度与 jp 不符也不影响回读）
@@ -762,11 +808,6 @@ export async function prepareEpubImport({
     chapters.push({ ...base, status: built.status, reason: built.reason, stats: built.stats });
     if ((i + 1) % 20 === 0) say(`铺位中 ${i + 1}/${align.pairs.length}…`);
   }
-  if (needAuth) {
-    const e = new Error('凭据失效（401）：EPUB 导入准备阶段被站点拒绝——重新同步凭据后重试');
-    e.code = 'need_auth';
-    throw e;
-  }
 
   const manifest = {
     version: 1,
@@ -790,6 +831,9 @@ export async function prepareEpubImport({
       extras: align.extras,
       usable: entries.length,
       rejected: chapters.filter((c) => c.status === 'skip').length,
+      fetchRounds,
+      fetchFailed: chapters.filter((c) => c.fetch)
+        .map((c) => ({ chapterId: c.chapterId, title: c.title || '', reason: c.reason, retryable: !!c.retryable })),
       keptSiteTotal: chapters.reduce((a, c) => a + ((c.stats && c.stats.keptSite) || 0), 0),
       mergedTotal: chapters.reduce((a, c) => a + ((c.stats && c.stats.merged) || 0), 0),
     },

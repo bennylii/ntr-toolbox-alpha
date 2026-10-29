@@ -21,6 +21,8 @@
 附加统计：`疑似未翻` = 结果行 === 原文行且非空（LG 空译文回退原文的特性）——dry-run 报告先看这个数再提交。
 通过章携带 `{glossaryId(站点当前), paragraphsZh}` 供提交；未过章 `paragraphsZh=null`。
 
+**未过章分两型（2026-10-29 追加）**：`status:'mismatch'`（行数/空模式/源 sha1 对不上——内容问题，重拉也一样）与 `status:'fetch'`（**连接失败**：`HTTP 5xx|429` 或传输层耗尽后的 `fetch failed`/ECONNRESET/超时/代理错误）。判据见 `isRetryableFetchError`：凭据 `unauthorized` / 权限 `forbidden` / 4xx 一律不重试，其余连接类在校验阶段**只重拉失败章 2 轮**（`FETCH_RETRY_ROUNDS=2`，间隔 2s 递增；成功章不重拉）——仍失败才算 `fetch`。报告用 `mismatchCount` / `fetchFailed[]` / `fetchRounds` 分账，不再用「未过校验 = total - ok」把链路抖动算成译文错误；有 `fetch` 章时 run 记 `failed` 并提示「重跑即续传（已上传章不重复）」。
+
 ### 2.1 站点「下载原文」格式（mode=jp）自动对齐
 
 站点简介页「下载原文」拿到的是另一种 txt：头部（书名/作者/标签/统计）→ `############` → 简介，之后每章 = **两个空行 + `# 标题`** + 1 结构空行 + 逐段正文，章块之间还有结构空行；卷/分组标题自身也占「`# 标题` + 空行」两行（它们没有章条目）。经 LinguaGacha 翻译后仍是同格式（LG 保行数），所以可以折回契约行数组：
@@ -42,7 +44,7 @@
 ## 3. 提交（import-lg --apply / /run job=lg-import / import_lg_result）
 
 - 逐章 `uploadChapter`（spec 契约：`{glossaryId, paragraphsZh, sakuraVersion:'0.9'}`，段落数严格一致）→ 站点与 daemon 均视为「GPT 工作区已译」；
-- `limit N` 限量；失败章记录并继续；`未过校验` 章跳过；
+- `limit N` 限量；失败章记录并继续；`mismatch`/`fetch`（内容不符 / 连接失败）章跳过上传；**连接类失败在提交阶段再兜 1 轮**（只重传失败章，`PUT chapter` 幂等，仍失败进 `fetchFailed` 提示重跑续传）；
 - **GUI 路径**：`/lg/export` → 用户在 LG 翻完 → 面板上传结果 txt（`/lg/upload`：≤20MB、扩展名 txt/json/md、文件名消毒 → `uploads/`）→ `/lg/verify` 渲染逐章报告 → 「提交通过章」入队 `lg-import`；
 - 队列 runner（`createLgImportRunner`）：读文件 → 校验（复检）→ 逐章提交（进度经 job-queue `progress` 通道：verify → 提交中 x/y（失败继续）→ done 摘要）→ run 记录落库；
 - 单队列与翻译互斥；文件路径白名单：`exports/` 与 `uploads/` 之下（防任意文件读）。

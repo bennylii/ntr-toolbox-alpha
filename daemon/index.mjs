@@ -576,17 +576,20 @@ switch (command) {
       resultLines: ioAligned.lines,
       manifest: ioManifest,
       getChapter: (chapterId, volumeId) => ioClient.getChapterTask(ioBook, chapterId, 'gpt', volumeId),
+      onFetchRetry: (round, total, pending) => log.log(`  连接失败 ${pending} 章，重试第 ${round}/${total} 轮…`),
     });
     if (ioReport.needAuth) { log.error(`${ioReport.globalError}——凭据重同步后重跑（GUI 的导入面板会按断点跳过已完成章）`); break; }
     if (ioReport.globalError) { log.error(ioReport.globalError); break; }
     for (const c of ioReport.chapters) {
-      log.log(`  ${c.ok ? '✓' : '✗'} ${c.title || c.chapterId}（${c.count} 段）${c.ok ? '' : '：' + c.reason}`);
+      log.log(`  ${c.ok ? '✓' : (c.status === 'fetch' ? '⚠' : '✗')} ${c.title || c.chapterId}（${c.count} 段）${c.ok ? '' : '：' + c.reason}`);
     }
-    log.log(`校验：${ioReport.okCount}/${ioReport.total} 章通过；疑似未翻译 ${ioReport.untranslated} 行`);
+    const ioConn = (ioReport.fetchFailed || []).length;
+    log.log(`校验：${ioReport.okCount}/${ioReport.total} 章通过；内容不符 ${ioReport.mismatchCount || 0}${ioConn ? `；连接失败 ${ioConn}（已重试 ${ioReport.fetchRounds || 0} 轮）` : ''}；疑似未翻译 ${ioReport.untranslated} 行`);
     if (flags.apply !== true) { log.log('dry-run：未提交（加 --apply 上传到 gpt 端）'); break; }
     const applied = await applyImportReport(ioClient, ioBook, ioReport, {
       limit: Math.max(0, Number(flags.limit) || 0),
       onProgress: (n, c) => log.log(`  已提交 ${n}：${c.title || c.chapterId}`),
+      onFetchRetry: (round, total, pending) => log.log(`  提交连接失败 ${pending} 章，重试第 ${round}/${total} 轮…`),
     });
     for (const r of applied.results) {
       if (r.status === 'failed') log.error(`  提交失败：${r.title || r.chapterId}：${r.error}`);
@@ -595,7 +598,8 @@ switch (command) {
       log.error(`提交中断：401 未授权（本批已停止，已提交 ${applied.uploaded} 章）——凭据重同步后重跑；GUI 的导入面板会按断点跳过已完成章`);
       break;
     }
-    log.log(`提交完成：成功 ${applied.uploaded}，失败 ${applied.failed}，未过校验 ${ioReport.total - ioReport.okCount}`);
+    log.log(`提交完成：成功 ${applied.uploaded}，失败 ${applied.failed}，内容不符 ${ioReport.mismatchCount || 0}${(applied.fetchFailed || []).length ? `，连接失败 ${applied.fetchFailed.length}（已重试 1 轮）` : ''}${(ioReport.fetchFailed || []).length ? `，校验连接失败 ${ioReport.fetchFailed.length}` : ''}`);
+    if (((ioReport.fetchFailed || []).length + (applied.fetchFailed || []).length) > 0) log.log('网络/代理问题：重跑即续传（已上传章不重复）');
     break;
   }
   case 'translate': {

@@ -478,6 +478,83 @@ section('契约格式与 verifyImport 兼容');
   ok('回读清单 source 标记', rb.manifest.source === 'epub-readback');
 }
 
+section('抓取连接失败：重试轮把链路抖动挡在「跳过」之外');
+{
+  const { prepareEpubImport } = await import('./epub-import.mjs');
+  const siteToc = [
+    { volumeId: '', chapterId: '', titleJp: '卷一' },
+    { volumeId: '', chapterId: 'c1', titleJp: '章1' },
+    { volumeId: '', chapterId: 'c2', titleJp: '章2' },
+  ];
+  const jpByChapter = { c1: ['jp1-1', 'jp1-2', 'jp1-3'], c2: ['jp2-1', '', 'jp2-2', 'jp2-3'] };
+  const zhByChapter = { c1: ['zh1-1', 'zh1-2', 'zh1-3'], c2: ['zh2-1', '', 'zh2-2', 'zh2-3'] };
+  const epub = buildEpub({
+    items: [
+      { title: '卷一', paragraphs: [] },
+      { title: '章1', paragraphs: ['zh1-1', 'zh1-2', 'zh1-3'] },
+      { title: '章2', paragraphs: ['zh2-1', 'zh2-2', 'zh2-3'] },
+    ],
+  });
+  // c2 前两次抓取失败（= 单章内部两次尝试），第三次（外层第 1 轮重试）成功
+  let c2Calls = 0;
+  const client = {
+    async getTranslateTasks() { return [{ volumeId: '', toc: siteToc }]; },
+    async getChapterTask(book, chapterId) {
+      if (chapterId === 'c2') {
+        c2Calls += 1;
+        if (c2Calls <= 2) throw new Error('fetch failed（代理 ECONNRESET）');
+      }
+      return { paragraphJp: jpByChapter[chapterId], oldParagraphZh: zhByChapter[chapterId], glossaryId: 'g1' };
+    },
+  };
+  const progress = [];
+  const prep = await prepareEpubImport({
+    client, book: { key: 'web:test/n1', kind: 'web', providerId: 'test', novelId: 'n1' }, buffer: epub,
+    fetchRetryRounds: 2, fetchRetryDelayMs: 0, onProgress: (m) => progress.push(m),
+  });
+  ok('连接失败重试后两章都可提交', prep.diagnostics.usable === 2, JSON.stringify(prep.chapters.map((c) => [c.chapterId, c.status, c.reason])));
+  ok('诊断记录重试轮数 fetchRounds=1', prep.diagnostics.fetchRounds === 1);
+  ok('诊断无 fetchFailed（已恢复）', prep.diagnostics.fetchFailed.length === 0);
+  ok('进度里出现「连接失败 1 章，重试第 1/2 轮」', progress.some((m) => /连接失败 1 章，重试第 1\/2 轮/.test(m)), JSON.stringify(progress));
+  ok('c2 被重拉（共 3 次抓取）', c2Calls === 3, String(c2Calls));
+}
+{
+  const { prepareEpubImport } = await import('./epub-import.mjs');
+  const siteToc = [
+    { volumeId: '', chapterId: '', titleJp: '卷一' },
+    { volumeId: '', chapterId: 'c1', titleJp: '章1' },
+    { volumeId: '', chapterId: 'c2', titleJp: '章2' },
+  ];
+  const jpByChapter = { c1: ['jp1-1', 'jp1-2', 'jp1-3'], c2: ['jp2-1', '', 'jp2-2', 'jp2-3'] };
+  const zhByChapter = { c1: ['zh1-1', 'zh1-2', 'zh1-3'], c2: ['zh2-1', '', 'zh2-2', 'zh2-3'] };
+  const epub = buildEpub({
+    items: [
+      { title: '卷一', paragraphs: [] },
+      { title: '章1', paragraphs: ['zh1-1', 'zh1-2', 'zh1-3'] },
+      { title: '章2', paragraphs: ['zh2-1', 'zh2-2', 'zh2-3'] },
+    ],
+  });
+  const client = {
+    async getTranslateTasks() { return [{ volumeId: '', toc: siteToc }]; },
+    async getChapterTask(book, chapterId) {
+      if (chapterId === 'c2') throw new Error('HTTP 502 Bad Gateway');
+      return { paragraphJp: jpByChapter[chapterId], oldParagraphZh: zhByChapter[chapterId], glossaryId: 'g1' };
+    },
+  };
+  const prep = await prepareEpubImport({
+    client, book: { key: 'web:test/n1', kind: 'web', providerId: 'test', novelId: 'n1' }, buffer: epub,
+    fetchRetryRounds: 2, fetchRetryDelayMs: 0,
+  });
+  const c2 = prep.chapters.find((c) => c.chapterId === 'c2');
+  ok('持续连接失败章标 skip', c2.status === 'skip', JSON.stringify(c2));
+  ok('章记录带 fetch 标记 + 「连接失败（已重试 2 轮）」文案', c2.fetch === true && /连接失败（已重试 2 轮）/.test(c2.reason), c2.reason);
+  ok('诊断 fetchFailed 单列该章（retryable）', prep.diagnostics.fetchFailed.length === 1
+    && prep.diagnostics.fetchFailed[0].chapterId === 'c2' && prep.diagnostics.fetchFailed[0].retryable === true, JSON.stringify(prep.diagnostics.fetchFailed));
+  ok('诊断 fetchRounds=2', prep.diagnostics.fetchRounds === 2);
+  ok('另一章仍可提交（契约只含它）', prep.diagnostics.usable === 1 && prep.manifest.linesTotal === 3);
+  ok('跳过章无 bridgeLines（回读清单按缺失标记补）', c2.bridgeLines === null, JSON.stringify(c2.bridgeLines));
+}
+
 section('完成');
 console.log(`\n结果：${pass} 通过 / ${fail} 失败`);
 if (fail > 0) {

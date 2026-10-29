@@ -1733,14 +1733,18 @@ function openLgImportPanel(card, bookKey) {
         return;
       }
       const rows = (v.chapters || []).map((c) =>
-        '<div>' + (c.ok ? '<span class="ok">✓</span>' : '<span class="bad">✗</span>') + ' ' +
+        '<div>' + (c.ok ? '<span class="ok">✓</span>' : (c.status === 'fetch' ? '<span style="color:#8a5a00">⚠</span>' : '<span class="bad">✗</span>')) + ' ' +
         esc(c.title || c.chapterId) + '（' + c.count + ' 段）' + (c.ok ? '' : '：' + esc(c.reason)) + '</div>').join('');
       const convNote = v.converted ? ('<div class="muted">↻ ' + esc(v.convertNote || '已识别文件格式并自动对齐') + '</div>') : '';
       const diag = v.diagnostics ? ('<div class="muted">EPUB 诊断：条目 ' + v.diagnostics.epubItems + ' / 站点 ' + v.diagnostics.siteItems +
         ' · 对齐 ' + v.diagnostics.paired + ' 章 · 保留站点旧译 ' + v.diagnostics.keptSiteTotal + ' 段 · 并段 ' + v.diagnostics.mergedTotal + ' 段' +
         (v.cached ? '（本次命中转换缓存）' : '') + '</div>') : '';
       const authNote = v.needAuth ? '<div class="bad">凭据失效（401）：点「重新同步凭据」后再校验/提交</div>' : '';
-      report.innerHTML = convNote + diag + authNote + '<div><b>校验：' + v.okCount + '/' + v.total + ' 章通过 · 疑似未翻 ' + v.untranslated + ' 行</b>（' + esc(v.note) + '）</div>' + rows;
+      const vConn = (v.fetchFailed || []).length;
+      const vMis = v.mismatchCount != null ? v.mismatchCount : Math.max(0, v.total - v.okCount - vConn);
+      report.innerHTML = convNote + diag + authNote + '<div><b>校验：' + v.okCount + '/' + v.total + ' 章通过 · 内容不符 ' + vMis +
+        (vConn ? ' · 连接失败 ' + vConn + (v.fetchRounds ? '（已重试 ' + v.fetchRounds + ' 轮）' : '') : '') +
+        ' · 疑似未翻 ' + v.untranslated + ' 行</b>（' + esc(v.note) + '）</div>' + rows;
       applyBtn.disabled = !(v.okCount > 0);
       toast('校验完成：' + v.okCount + '/' + v.total + ' 章通过');
     } catch (e) { report.textContent = '校验失败：' + e.message; applyBtn.disabled = true; }
@@ -1779,7 +1783,15 @@ function openLgImportPanel(card, bookKey) {
             const list = (s.results || []).map((x) =>
               '<div>' + (x.status === 'uploaded' ? '<span class="ok">✓</span>' : '<span class="bad">✗</span>') + ' ' +
               esc(x.title || x.chapterId) + (x.status === 'uploaded' ? '（' + x.count + ' 段）' : '：' + esc(x.error || '')) + '</div>').join('');
-            results = '<div>上传 ' + s.uploaded + ' · 失败 ' + s.failed + ' · 断点跳过 ' + (s.skipped || 0) + ' · 未过校验 ' + (s.total - s.ok) + ' · 疑似未翻 ' + s.untranslated + ' 行</div>' + list;
+            const connCount = ((s.fetchFailed && s.fetchFailed.count) || 0) + ((s.uploadFetchFailed && s.uploadFetchFailed.count) || 0);
+            const mismatch = s.mismatch != null ? s.mismatch : Math.max(0, (s.total - s.ok) - connCount);
+            // 连接失败的章单列（⚠）：原因写清是网络/代理问题，别和「内容不符」混在一张表里
+            const connRows = [
+              ...(((s.fetchFailed && s.fetchFailed.chapters) || [])),
+              ...(((s.uploadFetchFailed && s.uploadFetchFailed.chapters) || [])),
+            ].slice(0, 20).map((x) =>
+              '<div><span style="color:#8a5a00">⚠</span> ' + esc(x.title || x.chapterId) + '：' + esc(x.reason || x.error || '') + '</div>').join('');
+            results = '<div>上传 ' + s.uploaded + ' · 失败 ' + s.failed + ' · 断点跳过 ' + (s.skipped || 0) + ' · 内容不符 ' + mismatch + (connCount ? ' · 连接失败 ' + connCount : '') + ' · 疑似未翻 ' + s.untranslated + ' 行</div>' + connRows + list;
           }
           progressBox.innerHTML = '<div><b>' + head + '</b> ' + body + '</div>' + results;
           if (needAuth) {

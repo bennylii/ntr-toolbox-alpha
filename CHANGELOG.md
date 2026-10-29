@@ -8,6 +8,9 @@ All notable changes 按版本记录；版本号跟随油猴脚本 `@version`。
 
 ### 修复
 
+- **导入链路的「连接失败」不再冒充「内容不符」**（n5731ie 试跑时 3 章「未过校验」实为逐章抓取瞬时失败的观感问题）：`verifyImport` 改为三态 `status: 'ok' | 'mismatch' | 'fetch'`，新增 `isRetryableFetchError`「还值不值得再兜一轮」分类器（凭据 `unauthorized` / 权限 `forbidden` / 4xx 一律不重试；`HTTP 5xx|429` 与传输层耗尽类（`fetch failed`/ECONNRESET/AbortError 超时/代理错误）重试）。校验阶段对**只失败的章**追加 2 轮重试（`FETCH_RETRY_ROUNDS=2`、间隔 2s 递增；成功章不重拉，检查轮 449 章十几分钟、重试轮秒级），仍失败记 `status:'fetch'` + 「连接失败（已重试 N 轮）」；内容不符（sha 漂移/行数/空模式）**不重试**——重拉一百次也一样。返回值新增 `mismatchCount` / `fetchFailed[]` / `fetchRounds`（`ok` 布尔保留）。
+- 上传阶段同样兜 **1 轮**（`applyImportReport` 收尾只重传连接类失败章；`PUT chapter` 幂等，重传安全，`401` 走 need-auth 不在此列），仍失败进 `fetchFailed`。`prepareEpubImport`（EPUB 准备）也拆成「抓取阶段（含重试轮）+ 铺位阶段」，失败章诊断里单列 `fetchFailed`/`fetchRounds`，不再混进普通 skip。
+- 观感与落库：runner/`/lg/verify`/CLI/UI 文案从「未过校验 N」改为「**内容不符 N · 连接失败 M**」（`⚠` 与 `✗` 分型日志），`log.log` 里连接失败章用 `⚠`；连接失败章存在时 run 标 **`failed`** 并提示「重跑即续传（已上传章不重复）」（用户选定：不标 done 假装成功，也不自动无限重试）。
 - **`alignEpubChapters` 段循环越界崩溃**（EPUB 导入 hameln 真机首次触发）：EPUB 空正文条目（结构页/分卷页）比站点分组项多时段数不一致，`siteSegs[s]` 为 `undefined` → `reading '0'` 崩溃。修复：EPUB 多余组边界 pop 掉、对应结构页降级为 extras（「站点目录无对应分组条目，已跳过」）；`contentOf` 加 `!list` 保护；段循环以站点段为准，**EPUB 段耗尽而站点段还有内容章时报结构错误**（不再空对空误判成功 → 0 配对假成功）；一段失配后终止循环（后续段已无对齐基准，只报第一处）。
 - 配套回归 3 例（`epub-import-test` 58→**62/0**）：多余结构页降级 extras（hameln 场景复现：108 条目含「目录」页 vs web 105 章无分组）、结构页登记 extras + 配对正确、站点分组多出 = 结构不符拒绝（不猜）。
 - **`alignEpubChapters` 尾段尾部多余条目**（EPUB 导入 n4022fq 真机触发）：EPUB 书尾有站点目录没收的「后记/番外」时，尾段内容章数不齐整本拒绝。修复：**最后一段**且站点侧确有内容章时，从尾部剥离多余条目进 extras（「站点目录里没有对应章节」），其余正常配对——与卷首多余分支对称的启发式。纯结构层面无法区分「尾部多余」与「中间插入」，错位由下游兜底：已译章桥接相似度低 → 整章跳过；未译章直铺要求逐章非空段数全等。`epub-import-test` 62→**75/0**（尾剥/后记进 extras/中间插入按尾剥+已知局限/站点尾段多出拒绝 4 例）。
@@ -26,8 +29,9 @@ All notable changes 按版本记录；版本号跟随油猴脚本 `@version`。
 
 - **EPUB 尾部数据缺陷 → 结构对齐整本拒绝**：EPUB 465 条目 / 站点 465 项（13 个分卷分组）前 13 段逐段等长，仅末段 EPUB 39 章 vs 站点 40 章。内容级排查（对站点旧译做桥接覆盖率）定位三处：①「迷宫・海斯洛斯」在 EPUB 里有**两个译本**（384 段 / 400 段，非包含关系，覆盖率 0.93 / 0.96）；②「海斯洛斯的洗礼」有一条 **1 段「该章节缺失。」占位**（站点缺译标记混进 EPUB）与一条真内容（380 段，0.96）；③站点比 EPUB 多 3 章（#450–#452，站点侧 `oldParagraphZh` 全空 = 从未译，EPUB 也没有）。按「不猜」原则未改库代码，用「过滤 EPUB 侧重复版(460)/占位(461) + 站点目录截到 #449」喂给库自带 `alignEpubChapters` 完成配对（462→#447、463→#448、464→#449，其余 34 章按序），契约 `uploads/.epub-vira-n5731ie.txt`：**449 章 / 232915 行、0 跳过**（保留站点旧译 14055 段、并段 6026 段）。
 - 说明：该 EPUB 与站点原有译本是**同一原文的另一版译文**（多数段落一致、少数用词不同，如「鼹鼠村」vs「莫尔村」），按用户要求以 EPUB 版覆盖 #1–#449 的站点译文；#450–#452 保持未译现状。
-- lg-import：试跑 3 章（376/345/347 行）后全量 **432/432 上传、0 失败**（另 17 章命中断点跳过 = 与既有 chunk 内容 sha 相同），校验阶段 449/449 全过（首轮试跑的 3 章「未过校验」为逐章抓取瞬时失败，重跑自愈）。
+- lg-import：试跑 3 章（376/345/347 行）后全量 **432/432 上传、0 失败**（另 17 章命中断点跳过 = 与既有 chunk 内容 sha 相同），校验阶段 449/449 全过（首轮试跑的 3 章「未过校验」为逐章抓取瞬时失败，重跑自愈；**这一观感问题已由本轮「连接失败 vs 内容不符」分账 + 校验/上传重试修掉**）。
 - 整本回读：站点导出 452 块 vs 回读清单 449 章 → 把 #450–#452 按站点实际内容（各 1 行 `Gpt翻译缺失。`）补进清单后 **452/452 章一致**（mode=contract，修正 kana 判定后假名残留 **41 行**，全部为书中刻意引用的日文）。
+- **「连接失败 vs 内容不符」分账真机复跑**（契约 `.epub-vira-n5731ie.txt` 切前 40 章 / 20115 行 → `/lg/verify`，真实代理链路）：**40/40 通过、内容不符 0、连接失败 0、重试轮 0**（91.7s，约 2.3s/章），应答带 `mismatchCount/fetchFailed/fetchRounds` 与「全部章节通过，可提交」——确认新分账不会把链路抖动误报成内容错、成功路径也不会触发多余重拉。
 
 ### 功能
 
@@ -40,6 +44,8 @@ All notable changes 按版本记录；版本号跟随油猴脚本 `@version`。
 
 - `agent-test` 34→**46/0**（sync_source 段：单章 created/exists/写回 error、meta updated、空章节拒绝、六源站与参数守卫、爬虫未装配、书锁冲突不发起抓取、异常后锁释放、需审批 + preview 只读本地状态不触发抓取；read_chapter 段：`sourceEmpty` 空数组/全空白判据与非空回归）。
 - 回归：`crawler-test` 12/0、`workspace-test` 59/0、`locks-test` 18/0、`daemon-test` 206/1（1 例基线既有）、`.e2e-workspace-gui` **93/93**。
+- **连接失败分账 + 重试**：`lg-align-test` 53→**61/0**（分类器 5xx/429 重试 vs 4xx/凭据/权限不重试；校验连接失败 → 只重拉失败章且不计 mismatch；持续失败 `status:'fetch'`/`mismatchCount:0`/`fetchRounds:2`；sha 漂移与 HTTP 404 不触发重试（断言调用次数）；上传重试成功后 `uploaded=3/failed=0`；上传持续失败 `fetchFailed` 单列；4xx 上传不重试；runner 文案含「连接失败」不含「未过校验」且 run=`failed`、续跑只补该章）；`epub-import-test` 75→**86/0**（EPUB 抓取重试轮成功 → `fetchRounds=1`、进度文案「连接失败 1 章，重试第 1/2 轮」、被重拉 3 次；持续失败 → 章 `status:'skip'+fetch`、诊断 `fetchFailed`/`fetchRounds` 单列、其余章照常可提交）。
+- 回归：`daemon-test` 205→**206/1**（`/lg/verify` 应答新增 `status/mismatchCount/fetchFailed/fetchRounds`；1 例 `POST /proxy/test 死代理` 为本机 `no_proxy` 环境所致基线既有，非本轮改动）、`quality-test` 38/0。
 
 ## 未发布（daemon v0.8.0-alpha.15）
 

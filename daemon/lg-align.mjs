@@ -16,6 +16,27 @@ const isUnauthorized = (e) => !!(e && (e.code === 'unauthorized'
 const sleep = (ms) => new Promise((r) => setTimeout(r, Math.max(0, Number(ms) || 0)));
 const AUTH_RETRY_ATTEMPTS = 2;
 const AUTH_RETRY_DELAY_MS = 8000;
+// 连接类失败的外层重试：SiteClient 传输层只按「站点请求重试」（config.site.retries）兜过一轮，
+// 且 HTTP 状态错误（含 5xx/429）被标 noRetry 不再重试；重试耗尽后这里只重拉失败章（几章，秒级），
+// 不能让它冒充「内容不符」——那种说法会让人以为译文错了，实际只是链路抖了一下。
+export const FETCH_RETRY_ROUNDS = 2;
+export const FETCH_RETRY_DELAY_MS = 2000;
+// 「还值不值得在外层再兜一轮」：
+//   · 凭据/权限（unauthorized / forbidden）：重试无意义
+//   · HTTP 5xx / 429：传输层按 noRetry 跳过了，外层兜
+//   · 其余带 noRetry 的（400/404 等）：确定性错误，不重试
+//   · 不带 noRetry 的（fetch failed / ECONNRESET / AbortError 超时 / 代理错误）：传输层已耗尽，外层兜
+export function isRetryableFetchError(e) {
+  if (!e) return false;
+  if (isUnauthorized(e)) return false;
+  if (e.code === 'forbidden') return false;
+  const msg = String(e.message || e);
+  if (/^HTTP\s+(?:5\d\d|429)\b/.test(msg)) return true;
+  // 其余 HTTP 状态码（400/404 等）都是确定性错误：重试只是白等
+  if (/^HTTP\s+\d{3}\b/.test(msg)) return false;
+  if (e.noRetry) return false;
+  return true;
+}
 // 断点续跑的稳定性口径：清单指纹（章 id/段数/原文 sha1）+ 逐章译文内容 sha
 export function manifestFingerprint(manifest) {
   const entries = (manifest && manifest.chapters) || [];
@@ -367,8 +388,15 @@ export async function alignLgResult({ client, book, manifest, resultLines, log =
 // 校验 + 行号映射：
 //   getChapter(chapterId, volumeId) → 章节 DTO（paragraphJp + glossaryId）
 //   401 抖动自动退避重试（authRetryAttempts/authRetryDelayMs），仍 401 立即中止并返回 needAuth:true
-//   返回 { ok, globalError, needAuth?, chapters:[{...entry, ok, reason, paragraphsZh, glossaryId}], untranslated, okCount, total }
-export async function verifyImport({ resultLines, manifest, getChapter, authRetryAttempts = AUTH_RETRY_ATTEMPTS, authRetryDelayMs = AUTH_RETRY_DELAY_MS, onRetry = null }) {
+//   连接类失败（传输层重试已耗尽 / 5xx / 429）→ 只重拉失败章 fetchRetryRounds 轮，仍失败记 status:'fetch'
+//   （与「内容不符」分开：前者是可重跑的链路问题，后者是译文/清单真的对不上）
+//   返回 { ok, globalError, needAuth?, chapters:[{...entry, ok, status, reason, paragraphsZh, glossaryId}],
+//          untranslated, okCount, total, mismatchCount, fetchFailed, fetchRounds }
+export async function verifyImport({
+  resultLines, manifest, getChapter,
+  authRetryAttempts = AUTH_RETRY_ATTEMPTS, authRetryDelayMs = AUTH_RETRY_DELAY_MS, onRetry = null,
+  fetchRetryRounds = FETCH_RETRY_ROUNDS, fetchRetryDelayMs = FETCH_RETRY_DELAY_MS, onFetchRetry = null,
+}) {
   const lines = resultLines || [];
   const total = manifest.linesTotal || 0;
   if (lines.length !== total) {
@@ -376,70 +404,145 @@ export async function verifyImport({ resultLines, manifest, getChapter, authRetr
     const wenkuHint = ((manifest.book && manifest.book.kind) || '') === 'wenku'
       ? '（若是站点导出的文库 txt：站点对文库禁用 mode=jp、下载按卷且未译章写成「// 该分段翻译缺失。」——请改用本工具「导出原文」得到的契约格式 txt）'
       : '';
-    return { ok: false, globalError: `行数不符：结果 ${lines.length} 行，清单 ${total} 行（行号无法对齐，拒绝导入）${wenkuHint}`, chapters: [], untranslated: 0, okCount: 0, total: (manifest.chapters || []).length };
+    return { ok: false, globalError: `行数不符：结果 ${lines.length} 行，清单 ${total} 行（行号无法对齐，拒绝导入）${wenkuHint}`, chapters: [], untranslated: 0, okCount: 0, total: (manifest.chapters || []).length, mismatchCount: 0, fetchFailed: [], fetchRounds: 0 };
   }
-  const out = [];
-  let untranslated = 0;
-  let okCount = 0;
   const entries = manifest.chapters || [];
-  for (let ei = 0; ei < entries.length; ei += 1) {
-    const entry = entries[ei];
+  const authRounds = Math.max(0, Number(authRetryAttempts) || 0);
+  const maxFetchRounds = Math.max(0, Number(fetchRetryRounds) || 0);
+  let fetchRounds = 0;
+
+  // 单章抓取（401 退避重试）；返回 { dto } | { err } | { needAuth:true }
+  const fetchOne = async (entry) => {
+    for (let attempt = 0; attempt <= authRounds; attempt += 1) {
+      try {
+        return { dto: await getChapter(entry.chapterId, entry.volumeId) };
+      } catch (e) {
+        if (!isUnauthorized(e)) return { err: e };
+        if (attempt >= authRounds) return { needAuth: true };
+        if (onRetry) { try { onRetry(attempt + 1, e, entry); } catch { } }
+        await sleep(authRetryDelayMs);
+      }
+    }
+    return { err: new Error('章节获取失败（未知）') };
+  };
+
+  // 内容校验（纯函数式：dto 已在手，不碰网络）
+  const evaluate = (entry, dto) => {
     const range = lines.slice(entry.start, entry.start + entry.count);
     let reason = '';
-    let dto = null;
-    for (let attempt = 0; attempt <= Math.max(0, Number(authRetryAttempts) || 0); attempt += 1) {
-      try {
-        dto = await getChapter(entry.chapterId, entry.volumeId);
-        reason = '';
-        break;
-      } catch (e) {
-        if (isUnauthorized(e)) {
-          if (attempt < Math.max(0, Number(authRetryAttempts) || 0)) {
-            if (onRetry) { try { onRetry(attempt + 1, e, entry); } catch { } }
-            await sleep(authRetryDelayMs);
-            continue;
-          }
-          return {
-            ok: false, needAuth: true, chapters: out, untranslated, okCount, total: out.length,
-            globalError: `401 未授权：站点凭据失效（已校验 ${out.length}/${entries.length} 章）——重新同步凭据后可续跑`,
-          };
-        }
-        reason = `章节获取失败：${String((e && e.message) || e).slice(0, 160)}`;
-        break;
+    let untranslated = 0;
+    const jp = (dto && dto.paragraphJp) || null;
+    if (!Array.isArray(jp) || jp.length !== entry.count) {
+      reason = `段落行数不符：站点 ${jp ? jp.length : '?'} 段，清单 ${entry.count} 段`;
+    } else if (sha1(jp.join('\n')) !== entry.jpSha1) {
+      reason = '站点原文与导出时不一致（源站更新/漂移）';
+    } else {
+      let dstAllEmpty = true;
+      let srcHasContent = false;
+      for (let i = 0; i < entry.count; i += 1) {
+        const srcEmpty = String(jp[i] || '').trim() === '';
+        const dstEmpty = String(range[i] || '').trim() === '';
+        if (!dstEmpty) dstAllEmpty = false;
+        if (!srcEmpty) srcHasContent = true;
+        if (srcEmpty !== dstEmpty) { reason = `第 ${entry.start + i + 1} 行空/非空模式不一致（疑似行错位）`; break; }
+        if (!srcEmpty && range[i] === jp[i]) untranslated += 1;
       }
-    }
-    if (!reason) {
-      const jp = (dto && dto.paragraphJp) || null;
-      if (!Array.isArray(jp) || jp.length !== entry.count) {
-        reason = `段落行数不符：站点 ${jp ? jp.length : '?'} 段，清单 ${entry.count} 段`;
-      } else if (sha1(jp.join('\n')) !== entry.jpSha1) {
-        reason = '站点原文与导出时不一致（源站更新/漂移）';
-      } else {
-        let dstAllEmpty = true;
-        let srcHasContent = false;
-        for (let i = 0; i < entry.count; i += 1) {
-          const srcEmpty = String(jp[i] || '').trim() === '';
-          const dstEmpty = String(range[i] || '').trim() === '';
-          if (!dstEmpty) dstAllEmpty = false;
-          if (!srcEmpty) srcHasContent = true;
-          if (srcEmpty !== dstEmpty) { reason = `第 ${entry.start + i + 1} 行空/非空模式不一致（疑似行错位）`; break; }
-          if (!srcEmpty && range[i] === jp[i]) untranslated += 1;
-        }
-        // 整章都没译文（站点导出里就是一行「X翻译缺失。」占位）：说清楚，别报成行错位
-        if (reason && dstAllEmpty && srcHasContent) reason = '该章没有译文（站点导出里是「翻译缺失」标记），跳过上传';
-      }
+      // 整章都没译文（站点导出里就是一行「X翻译缺失。」占位）：说清楚，别报成行错位
+      if (reason && dstAllEmpty && srcHasContent) reason = '该章没有译文（站点导出里是「翻译缺失」标记），跳过上传';
     }
     const ok = reason === '';
-    if (ok) okCount += 1;
-    out.push({
-      ...entry,
-      ok,
-      reason,
+    return {
+      ...entry, ok, status: ok ? 'ok' : 'mismatch', reason,
       glossaryId: dto && dto.glossaryId ? dto.glossaryId : '',
       paragraphsZh: ok ? range : null,
-    });
+      untranslated,
+    };
+  };
+
+  // 抓取失败的槽位 → 章记录（连接类失败与不可重试的获取失败文案分开）
+  // 判据是槽位上有没有 err（不是 dto 是否为真：客户端返回 undefined/空对象也算拿到了响应，交给内容校验去报不符）
+  const materialize = (slots) => slots.map((slot) => {
+    if (slot && !('err' in slot)) return evaluate(slot.entry, slot.dto);
+    const entry = slot.entry;
+    const err = slot.err || new Error('章节获取失败（未知）');
+    const msg = String((err && err.message) || err).slice(0, 160);
+    const retryable = isRetryableFetchError(err);
+    const reason = retryable
+      ? `连接失败${fetchRounds ? `（已重试 ${fetchRounds} 轮）` : ''}：${msg}`
+      : `获取失败（不可重试）：${msg}`;
+    return {
+      ...entry, ok: false, status: 'fetch', retryable, reason,
+      glossaryId: '', paragraphsZh: null, untranslated: 0,
+    };
+  });
+
+  const summarize = (chapters) => {
+    let okCount = 0;
+    let untranslated = 0;
+    for (const c of chapters) {
+      if (c.ok) okCount += 1;
+      untranslated += Number(c.untranslated) || 0;
+    }
+    return {
+      okCount, untranslated,
+      mismatchCount: chapters.filter((c) => c.status === 'mismatch').length,
+      fetchFailed: chapters.filter((c) => c.status === 'fetch')
+        .map((c) => ({ chapterId: c.chapterId, title: c.title || '', reason: c.reason, retryable: c.retryable !== false })),
+    };
+  };
+
+  const slots = new Array(entries.length).fill(null);
+  for (let ei = 0; ei < entries.length; ei += 1) {
+    const entry = entries[ei];
+    const r = await fetchOne(entry);
+    if (r.needAuth) {
+      const done = materialize(slots.slice(0, ei).filter(Boolean));
+      const s = summarize(done);
+      return {
+        ok: false, needAuth: true, chapters: done, untranslated: s.untranslated, okCount: s.okCount, total: done.length,
+        mismatchCount: s.mismatchCount, fetchFailed: s.fetchFailed, fetchRounds,
+        globalError: `401 未授权：站点凭据失效（已校验 ${done.length}/${entries.length} 章）——重新同步凭据后可续跑`,
+      };
+    }
+    slots[ei] = r.err ? { entry, err: r.err } : { entry, dto: r.dto };
   }
-  return { ok: okCount === out.length, globalError: '', chapters: out, untranslated, okCount, total: out.length };
+
+  // 只重拉「连接类失败」的章（内容不符不重试：那是译文/清单问题，重拉一百次也一样）
+  for (let round = 1; round <= maxFetchRounds; round += 1) {
+    const pending = [];
+    for (let ei = 0; ei < slots.length; ei += 1) {
+      const slot = slots[ei];
+      if (slot && slot.err && isRetryableFetchError(slot.err)) pending.push(ei);
+    }
+    if (!pending.length) break;
+    fetchRounds = round;
+    if (onFetchRetry) { try { onFetchRetry(round, maxFetchRounds, pending.length); } catch { } }
+    await sleep((Number(fetchRetryDelayMs) || 0) * round);
+    let needAuth = false;
+    for (const ei of pending) {
+      const entry = entries[ei];
+      const r = await fetchOne(entry);
+      if (r.needAuth) { needAuth = true; break; }
+      slots[ei] = r.err ? { entry, err: r.err } : { entry, dto: r.dto };
+    }
+    if (needAuth) {
+      const done = materialize(slots.filter(Boolean));
+      const s = summarize(done);
+      return {
+        ok: false, needAuth: true, chapters: done, untranslated: s.untranslated, okCount: s.okCount, total: done.length,
+        mismatchCount: s.mismatchCount, fetchFailed: s.fetchFailed, fetchRounds,
+        globalError: `401 未授权：站点凭据失效（已校验 ${done.length}/${entries.length} 章）——重新同步凭据后可续跑`,
+      };
+    }
+  }
+
+  const chapters = materialize(slots);
+  const s = summarize(chapters);
+  return {
+    ok: s.okCount === chapters.length, globalError: '', chapters,
+    untranslated: s.untranslated, okCount: s.okCount, total: chapters.length,
+    mismatchCount: s.mismatchCount, fetchFailed: s.fetchFailed, fetchRounds,
+  };
 }
 
 // ---- GUI / CLI 共用：导出 / 应用 / 队列 runner ----
@@ -462,16 +565,19 @@ export async function exportBookSource(client, book, { outFile = '', exportsDir 
 
 // 逐章提交（只传 ok 章；limit>0 限量）；上传契约与站点 GPT 工作区一致。
 // 401：原地退避重试几次，仍失败即停止本批（stopped:'need-auth'，不再逐章发无效请求）；
+// 连接类失败：本批跑完后只对失败章再兜 fetchRetryRounds 轮（PUT 幂等，重传安全），仍失败才算 failed。
 // onUploaded(c) 在每章提交成功后回调（runner 用它落断点状态）。
 export async function applyImportReport(client, book, report, {
   limit = 0, onProgress = null, onUploaded = null,
   authRetryAttempts = AUTH_RETRY_ATTEMPTS, authRetryDelayMs = AUTH_RETRY_DELAY_MS, onRetry = null,
+  fetchRetryRounds = 1, fetchRetryDelayMs = FETCH_RETRY_DELAY_MS, onFetchRetry = null,
 } = {}) {
   let uploaded = 0;
   let failed = 0;
   let stopped = '';
   const results = [];
   const okTotal = report.chapters.filter((c) => c.ok).length;
+  const byId = new Map(report.chapters.map((c) => [c.chapterId, c]));
   for (const c of report.chapters) {
     if (!c.ok) continue;
     if (limit > 0 && uploaded >= limit) break;
@@ -492,8 +598,9 @@ export async function applyImportReport(client, book, report, {
           results.push({ chapterId: c.chapterId, title: c.title || '', status: 'failed', error: '401 未授权（已停止本批，同步凭据后可续跑）' });
           break;
         }
+        const retryable = isRetryableFetchError(e);
         failed += 1;
-        results.push({ chapterId: c.chapterId, title: c.title || '', status: 'failed', error: String((e && e.message) || e).slice(0, 200) });
+        results.push({ chapterId: c.chapterId, title: c.title || '', status: 'failed', fetch: retryable, error: String((e && e.message) || e).slice(0, 200) });
         if (onProgress) onProgress(uploaded, { ...c, failed: true }, { failed });
         break;
       }
@@ -505,7 +612,43 @@ export async function applyImportReport(client, book, report, {
     if (onUploaded) { try { onUploaded(c); } catch { } }
     if (onProgress) onProgress(uploaded, c, { failed });
   }
-  return { uploaded, failed, pending: okTotal - uploaded - failed, stopped, results };
+  // 连接类失败收尾重试：只重传失败的章（PUT chapter 幂等）
+  const maxRounds = Math.max(0, Number(fetchRetryRounds) || 0);
+  let fetchRounds = 0;
+  for (let round = 1; round <= maxRounds && !stopped; round += 1) {
+    const targets = results.filter((r) => r.status === 'failed' && r.fetch);
+    if (!targets.length) break;
+    fetchRounds = round;
+    if (onFetchRetry) { try { onFetchRetry(round, maxRounds, targets.length); } catch { } }
+    await sleep((Number(fetchRetryDelayMs) || 0) * round);
+    for (const r of targets) {
+      const c = byId.get(r.chapterId);
+      if (!c) continue;
+      try {
+        await client.uploadChapter(book, c.chapterId, { glossaryId: c.glossaryId, paragraphsZh: c.paragraphsZh }, 'gpt', c.volumeId);
+        r.status = 'uploaded';
+        r.error = '';
+        r.count = c.count;
+        r.fetch = false;
+        uploaded += 1;
+        failed -= 1;
+        if (onUploaded) { try { onUploaded(c); } catch { } }
+        if (onProgress) onProgress(uploaded, c, { failed });
+      } catch (e) {
+        if (isUnauthorized(e)) {
+          stopped = 'need-auth';
+          r.error = '401 未授权（已停止本批，同步凭据后可续跑）';
+          break;
+        }
+        r.error = String((e && e.message) || e).slice(0, 200);
+        r.fetch = isRetryableFetchError(e);
+      }
+    }
+  }
+  const fetchFailed = results
+    .filter((r) => r.status === 'failed' && r.fetch)
+    .map((r) => ({ chapterId: r.chapterId, title: r.title || '', error: r.error || '' }));
+  return { uploaded, failed, pending: Math.max(0, okTotal - uploaded - failed), stopped, results, fetchFailed, fetchRounds };
 }
 
 // 断点状态（chunks 表；forgetBook 会一并清掉）：{ manifestId, done:{ [chapterId]: {sha, at} }, updatedAt }
@@ -559,9 +702,18 @@ export function createLgImportRunner({ store, makeClient, log = console }) {
           getChapter: (chapterId, volumeId) => client.getChapterTask(book, chapterId, 'gpt', volumeId),
           authRetryAttempts: options.authRetryAttempts,
           authRetryDelayMs: options.authRetryDelayMs,
+          fetchRetryRounds: options.fetchRetryRounds,
+          fetchRetryDelayMs: options.fetchRetryDelayMs,
           onRetry: (n, e) => {
             log.log(`  401 抖动，重试 ${n}：${(e && e.message) || e}`);
             report({ phase: 'verify', message: `凭据 401（抖动），${Math.round(AUTH_RETRY_DELAY_MS / 1000)}s 后重试 ${n}/${AUTH_RETRY_ATTEMPTS}…` });
+          },
+          onFetchRetry: (round, totalRounds, pending) => {
+            log.log(`  连接失败 ${pending} 章，重试第 ${round}/${totalRounds} 轮…`);
+            report({
+              phase: 'verify',
+              message: `连接失败 ${pending} 章（网络/代理），重试第 ${round}/${totalRounds} 轮…`,
+            });
           },
         });
         if (verified.needAuth) return finishNeedAuth(verified.globalError, { total: verified.total, ok: verified.okCount, uploaded: 0, skipped: 0 });
@@ -571,7 +723,8 @@ export function createLgImportRunner({ store, makeClient, log = console }) {
             : verified.globalError);
         }
         for (const c of verified.chapters) {
-          if (!c.ok) log.log(`  ✗ ${c.title || c.chapterId}：${c.reason}`);
+          if (c.ok) continue;
+          log.log(`  ${c.status === 'fetch' ? '⚠' : '✗'} ${c.title || c.chapterId}：${c.reason}`);
         }
         // 断点续跑：该章已按同一内容提交过 → 跳过（内容变了 sha 变，自然重传）
         state.manifestId = state.manifestId || manifestFingerprint(manifest);
@@ -585,14 +738,21 @@ export function createLgImportRunner({ store, makeClient, log = console }) {
         }
         const okTotal = verified.chapters.filter((c) => c.ok).length;
         const effectiveTotal = limit > 0 ? Math.min(limit, todo.length) : todo.length;
+        const verifyNote = [
+          verified.mismatchCount ? `内容不符 ${verified.mismatchCount} 章` : '',
+          verified.fetchFailed.length ? `连接失败 ${verified.fetchFailed.length} 章` : '',
+        ].filter(Boolean).join('，');
         report({
           phase: 'apply', uploaded: 0, failed: 0, total: effectiveTotal, okTotal, skipped, untranslated: verified.untranslated,
-          message: `校验通过 ${verified.okCount}/${verified.total} 章，待提交 ${todo.length} 章${skipped ? `（断点跳过已完成 ${skipped} 章）` : ''}…`,
+          message: `校验通过 ${verified.okCount}/${verified.total} 章${verifyNote ? `（${verifyNote}）` : ''}，待提交 ${todo.length} 章${skipped ? `（断点跳过已完成 ${skipped} 章）` : ''}…`,
         });
+        let uploadProgress = { uploaded: 0, failed: 0 };
         const applied = await applyImportReport(client, book, { chapters: todo }, {
           limit: Math.max(0, Number(limit) || 0),
           authRetryAttempts: options.authRetryAttempts,
           authRetryDelayMs: options.authRetryDelayMs,
+          fetchRetryRounds: options.uploadFetchRetryRounds === undefined ? 1 : options.uploadFetchRetryRounds,
+          fetchRetryDelayMs: options.fetchRetryDelayMs,
           onUploaded: (c) => {
             state.done[c.chapterId] = { sha: chapterContentSha(c.paragraphsZh), at: Date.now() };
             state.updatedAt = Date.now();
@@ -600,10 +760,18 @@ export function createLgImportRunner({ store, makeClient, log = console }) {
           },
           onRetry: (n, e) => {
             log.log(`  401 抖动，重试 ${n}：${(e && e.message) || e}`);
-            report({ phase: 'apply', uploaded: 0, failed: 0, total: effectiveTotal, okTotal, skipped, message: `凭据 401（抖动），${Math.round(AUTH_RETRY_DELAY_MS / 1000)}s 后重试 ${n}/${AUTH_RETRY_ATTEMPTS}…` });
+            report({ phase: 'apply', uploaded: uploadProgress.uploaded, failed: uploadProgress.failed, total: effectiveTotal, okTotal, skipped, message: `凭据 401（抖动），${Math.round(AUTH_RETRY_DELAY_MS / 1000)}s 后重试 ${n}/${AUTH_RETRY_ATTEMPTS}…` });
+          },
+          onFetchRetry: (round, totalRounds, pending) => {
+            log.log(`  提交连接失败 ${pending} 章，重试第 ${round}/${totalRounds} 轮…`);
+            report({
+              phase: 'apply', uploaded: uploadProgress.uploaded, failed: uploadProgress.failed, total: effectiveTotal, okTotal, skipped,
+              message: `提交连接失败 ${pending} 章（网络/代理），重试第 ${round}/${totalRounds} 轮…`,
+            });
           },
           onProgress: (n, c, extra) => {
             const processed = n + ((extra && extra.failed) || 0);
+            uploadProgress = { uploaded: n, failed: (extra && extra.failed) || 0 };
             log.log(`  已提交 ${n}：${c.title || c.chapterId}${c.failed ? '（失败）' : ''}`);
             report({
               phase: 'apply', uploaded: n, failed: (extra && extra.failed) || 0, processed, total: effectiveTotal, okTotal, skipped,
@@ -612,14 +780,30 @@ export function createLgImportRunner({ store, makeClient, log = console }) {
             });
           },
         });
+        const connCount = verified.fetchFailed.length + applied.fetchFailed.length;
         const stats = {
           total: verified.total, ok: verified.okCount, untranslated: verified.untranslated,
           uploaded: applied.uploaded, failed: applied.failed, pending: applied.pending,
           skipped, converted: aligned.converted,
+          mismatch: verified.mismatchCount,
+          fetchFailed: { count: verified.fetchFailed.length, rounds: verified.fetchRounds, chapters: verified.fetchFailed.slice(0, 50) },
+          uploadFetchFailed: { count: applied.fetchFailed.length, rounds: applied.fetchRounds, chapters: applied.fetchFailed.slice(0, 50) },
         };
         if (applied.stopped === 'need-auth') return finishNeedAuth(`401 未授权：站点凭据失效（本批已停止，已提交 ${applied.uploaded} 章）`, stats);
-        report({ phase: 'done', uploaded: applied.uploaded, failed: applied.failed, total: effectiveTotal, okTotal, skipped, untranslated: verified.untranslated, message: `完成：上传 ${applied.uploaded}，失败 ${applied.failed}，断点跳过 ${skipped}，未过校验 ${verified.total - verified.okCount}` });
-        store.finishRun(runId, applied.uploaded === 0 && applied.failed > 0 ? 'failed' : 'done', stats);
+        const parts = [
+          `上传 ${applied.uploaded}`, `失败 ${applied.failed}`, `断点跳过 ${skipped}`,
+          `内容不符 ${verified.mismatchCount}`,
+        ];
+        if (verified.fetchFailed.length) parts.push(`连接失败 ${verified.fetchFailed.length}${verified.fetchRounds ? `（校验已重试 ${verified.fetchRounds} 轮）` : ''}`);
+        if (applied.fetchFailed.length) parts.push(`提交连接失败 ${applied.fetchFailed.length}${applied.fetchRounds ? `（已重试 ${applied.fetchRounds} 轮）` : ''}`);
+        const ids = [...verified.fetchFailed, ...applied.fetchFailed].slice(0, 12).map((r) => `#${r.chapterId}`).join(' ');
+        const suffix = connCount ? ` —— 网络/代理问题，重跑即续传（已上传章不重复）${ids ? `：${ids}` : ''}` : '';
+        report({
+          phase: 'done', uploaded: applied.uploaded, failed: applied.failed, total: effectiveTotal, okTotal, skipped,
+          untranslated: verified.untranslated, mismatch: verified.mismatchCount, connectionFailed: connCount,
+          message: `完成${connCount ? '（部分）' : ''}：${parts.join('，')}${suffix}`,
+        });
+        store.finishRun(runId, (connCount > 0 || (applied.uploaded === 0 && applied.failed > 0)) ? 'failed' : 'done', stats);
         if (book.state === 'need-auth') store.setBookState(bookKey, 'done');
         return {
           stats: { ...stats, results: applied.results.slice(0, 100) },

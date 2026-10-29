@@ -1067,13 +1067,20 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
               cached: !!prep.cached,
               convertError: '',
               diagnostics: prep.diagnostics || null,
-              prepChapters: (prep.chapters || []).filter((c) => c.status === 'skip').slice(0, 60).map((c) => ({ chapterId: c.chapterId, title: c.title || '', reason: c.reason || '' })),
+              prepChapters: (prep.chapters || []).filter((c) => c.status === 'skip').slice(0, 60).map((c) => ({ chapterId: c.chapterId, title: c.title || '', reason: c.reason || '', fetch: !!c.fetch })),
               okCount: verified.okCount, total: verified.total, untranslated: verified.untranslated,
               needAuth: !!verified.needAuth,
+              mismatchCount: verified.mismatchCount || 0,
+              fetchFailed: verified.fetchFailed || [],
+              fetchRounds: verified.fetchRounds || 0,
               linesIn: manifestLinesOf(prep),
               linesTotal: manifestLinesOf(prep),
-              chapters: verified.chapters.map((c) => ({ chapterId: c.chapterId, title: c.title || '', count: c.count, start: c.start, ok: c.ok, reason: c.reason || '' })),
-              note: verified.globalError ? '校验未通过' : (verified.okCount === verified.total ? '全部章节通过，可提交' : '部分章节未通过，提交时自动跳过'),
+              chapters: verified.chapters.map((c) => ({ chapterId: c.chapterId, title: c.title || '', count: c.count, start: c.start, ok: c.ok, status: c.status || (c.ok ? 'ok' : 'mismatch'), reason: c.reason || '' })),
+              note: verified.globalError
+                ? '校验未通过'
+                : (verified.okCount === verified.total
+                  ? '全部章节通过，可提交'
+                  : `部分章节未通过，提交时自动跳过（内容不符 ${verified.mismatchCount || 0} · 连接失败 ${(verified.fetchFailed || []).length}）`),
               txtPath: prep.txtPath, manifestPath: prep.manifestPath,
               readbackTxtPath: prep.readbackTxtPath || '', readbackManifestPath: prep.readbackManifestPath || '',
             });
@@ -1112,10 +1119,17 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
             total: report.total,
             untranslated: report.untranslated,
             needAuth: !!report.needAuth,
+            mismatchCount: report.mismatchCount || 0,
+            fetchFailed: report.fetchFailed || [],
+            fetchRounds: report.fetchRounds || 0,
             linesIn: lines.length,
             linesTotal: manifest.linesTotal || 0,
-            chapters: report.chapters.map((c) => ({ chapterId: c.chapterId, title: c.title || '', count: c.count, start: c.start, ok: c.ok, reason: c.reason || '' })),
-            note: report.globalError ? '行数无法对齐，拒绝导入' : (report.okCount === report.total ? '全部章节通过，可提交' : '部分章节未通过，提交时自动跳过'),
+            chapters: report.chapters.map((c) => ({ chapterId: c.chapterId, title: c.title || '', count: c.count, start: c.start, ok: c.ok, status: c.status || (c.ok ? 'ok' : 'mismatch'), reason: c.reason || '' })),
+            note: report.globalError
+              ? '行数无法对齐，拒绝导入'
+              : (report.okCount === report.total
+                ? '全部章节通过，可提交'
+                : `部分章节未通过，提交时自动跳过（内容不符 ${report.mismatchCount || 0} · 连接失败 ${(report.fetchFailed || []).length}）`),
           });
         } catch (e) {
           send(400, { ok: false, error: (e && e.message) || String(e) });
