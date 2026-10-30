@@ -1000,7 +1000,9 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
       // v4：parseEpub 支持 nav 子锚点切分（分组文件 → 空正文分组项 + 逐章小节）——旧缓存是
       // 「一文件一条目」的 40 条目契约（对不上站点的 40 分组 + 201 章），必须失效。
       // v5：桥接残缺但段数完全相等时改走直铺（部分槽位有旧译的章不再整章跳过）。
-      const EPUB_PREP_CACHE_VERSION = 'v5';
+      // v6：切分守卫加「nav 裸父条目 + 锚点严格递增」，NCX 嵌套 navPoint 不再漏条目
+      //     （回归：poison sugar cookies 把一章切成 351+262 并丢掉中间小节）。
+      const EPUB_PREP_CACHE_VERSION = 'v6';
       const runEpubPrepare = async (book, epubPath) => {
         const buffer = fs.readFileSync(epubPath);
         const fileSha = sha1Buf(buffer);

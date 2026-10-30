@@ -105,15 +105,18 @@ const sectionedXhtml = (title, head, sections, prefix, orphanIds = false) => `<?
 <html xmlns="http://www.w3.org/1999/xhtml"><head><title>${title}</title></head>
 <body>${head.map((p) => `<p>${p}</p>`).join('')}<h1>${title}</h1>${sections.map((s, i) => `<h2${orphanIds ? '' : ` id="${prefix}-s${i + 1}"`}>${s.title}</h2>${s.paragraphs.map((p) => `<p>${p}</p>`).join('')}`).join('')}</body></html>`;
 
-function buildEpub({ items, method = 0, opfExtra = '', orphanIds = false } = {}) {
+function buildEpub({ items, method = 0, opfExtra = '', orphanIds = false, ncx = false, bareParent = true, reversedAnchors = false } = {}) {
   const container = `<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
 <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`;
   const spine = items.map((_, i) => `<itemref idref="c${i + 1}"/>`).join('');
   const manifest = items.map((_, i) => `<item id="c${i + 1}" href="Text/ch${String(i + 1).padStart(3, '0')}.xhtml" media-type="application/xhtml+xml"/>`).join('');
+  const navFile = ncx
+    ? `<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>`
+    : `<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>`;
   const opf = `<?xml version="1.0" encoding="utf-8"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
 <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>测试书</dc:title><dc:language>zh-CN</dc:language>${opfExtra}</metadata>
-<manifest>${manifest}<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/></manifest>
-<spine>${spine}</spine></package>`;
+<manifest>${manifest}${navFile}</manifest>
+<spine${ncx ? ' toc="ncx"' : ''}>${spine}</spine></package>`;
   const navLi = (it, i) => {
     const file = `Text/ch${String(i + 1).padStart(3, '0')}.xhtml`;
     const self = `<a href="${file}">${it.navTitle || it.title || `第${i + 1}章`}</a>`;
@@ -122,6 +125,26 @@ function buildEpub({ items, method = 0, opfExtra = '', orphanIds = false } = {})
     return `<li>${self}<ol>${subs}</ol></li>`;
   };
   const nav = `<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"><body><nav><ol>${items.map(navLi).join('')}</ol></nav></body></html>`;
+  // NCX 形态（真实回归样本 poison sugar cookies）：父 navPoint 里嵌套子 navPoint；
+  // bareParent=false 时只剩一串兄弟锚点（同一章内的小标题，没有「裸父条目」）。
+  let ncxXml = '';
+  if (ncx) {
+    let seq = 0;
+    const point = (file, label, subs = '') => {
+      seq += 1;
+      return `<navPoint id="np${seq}" playOrder="${seq}"><navLabel><text>${label}</text></navLabel><content src="${file}"/>${subs}</navPoint>`;
+    };
+    const points = items.map((it, i) => {
+      const file = `Text/ch${String(i + 1).padStart(3, '0')}.xhtml`;
+      const label = it.navTitle || it.title || `第${i + 1}章`;
+      if (!it.sections) return point(file, label);
+      const idxs = it.sections.map((_, k) => k);
+      const order = reversedAnchors ? [...idxs].reverse() : idxs;
+      const subs = order.map((k) => point(`${file}#ch${i + 1}-s${k + 1}`, it.sections[k].title)).join('');
+      return bareParent ? point(file, label, subs) : subs;
+    }).join('');
+    ncxXml = `<?xml version="1.0" encoding="UTF-8"?><ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1"><head/><docTitle><text>测试书</text></docTitle><navMap>${points}</navMap></ncx>`;
+  }
   const entries = [{ name: 'mimetype', data: Buffer.from('application/epub+zip'), method: 0 }];
   for (let i = 0; i < items.length; i += 1) {
     const it = items[i];
@@ -131,7 +154,8 @@ function buildEpub({ items, method = 0, opfExtra = '', orphanIds = false } = {})
     entries.push({ name: `OEBPS/Text/ch${String(i + 1).padStart(3, '0')}.xhtml`, data: Buffer.from(body, 'utf8'), method: it.method ?? method });
   }
   entries.push({ name: 'OEBPS/content.opf', data: Buffer.from(opf, 'utf8'), method: 0 });
-  entries.push({ name: 'OEBPS/nav.xhtml', data: Buffer.from(nav, 'utf8'), method: 0 });
+  if (ncx) entries.push({ name: 'OEBPS/toc.ncx', data: Buffer.from(ncxXml, 'utf8'), method: 0 });
+  else entries.push({ name: 'OEBPS/nav.xhtml', data: Buffer.from(nav, 'utf8'), method: 0 });
   entries.push({ name: 'META-INF/container.xml', data: Buffer.from(container, 'utf8'), method: 0 });
   return buildZip(entries);
 }
@@ -260,6 +284,60 @@ section('parseEpub：nav 子锚点切分（分组文件 → 分组空项 + 逐�
   const brokenParsed = parseEpub(broken);
   ok('锚点在正文里找不到 → 不切分', brokenParsed.items.length === 1);
   ok('不切分时正文完整保留', eq(brokenParsed.items[0].paragraphs, ['x', 'y']));
+}
+
+// 真实回归（poison sugar cookies 百合短編集，2026-10-31）：NCX 里父 navPoint 内嵌套子 navPoint。
+// 旧实现用惰性正则取块，父块会吃到第一个子 </navPoint>，中间的兄弟条目整个漏掉 → 3 个小节只切出 2 个。
+// 另：该书的 3 个锚点全是同一文件的 #fragment（没有裸父条目）= 章内小标题，不是「一章一文件」的分组形态。
+section('parseEpub：NCX 嵌套 navPoint / 无裸父条目不切分');
+{
+  const epub = buildEpub({
+    ncx: true,
+    items: [
+      { title: '第1章', sections: [
+        { title: '１', paragraphs: ['s1a', 's1b'] },
+        { title: '２', paragraphs: ['s2a'] },
+        { title: '３', paragraphs: ['s3a', 's3b'] },
+      ] },
+    ],
+  });
+  const parsed = parseEpub(epub);
+  ok('NCX 嵌套：分组项 + 3 小节都在', parsed.items.length === 4);
+  ok('NCX 嵌套：小节标签不丢、取 navLabel 文本', eq(parsed.items.slice(1).map((i) => i.title), ['１', '２', '３']));
+  ok('NCX 嵌套：段数合计等于原文', parsed.items.reduce((a, b) => a + b.paragraphs.length, 0) === 5);
+  ok('NCX 嵌套：标签无前导 >', parsed.items.slice(1).every((i) => !i.title.startsWith('>')));
+
+  // 只有子锚点、没有裸父条目（章内小标题）→ 不切分，整章保留
+  const flat = buildEpub({
+    ncx: true,
+    bareParent: false,
+    items: [
+      { title: '第1章', sections: [
+        { title: '１', paragraphs: ['s1a', 's1b'] },
+        { title: '２', paragraphs: ['s2a'] },
+        { title: '３', paragraphs: ['s3a', 's3b'] },
+      ] },
+    ],
+  });
+  const flatParsed = parseEpub(flat);
+  ok('无裸父条目 → 不切分（保持 1 条）', flatParsed.items.length === 1);
+  ok('无裸父条目 → 段数不丢', flatParsed.items[0].paragraphs.length === 5);
+
+  // 锚点顺序与正文顺序相反（nav 乱序）→ 不切分（切片会重叠/丢段）
+  const rev = buildEpub({
+    ncx: true,
+    reversedAnchors: true,
+    items: [
+      { title: '第1章', sections: [
+        { title: '１', paragraphs: ['s1a', 's1b'] },
+        { title: '２', paragraphs: ['s2a'] },
+        { title: '３', paragraphs: ['s3a', 's3b'] },
+      ] },
+    ],
+  });
+  const revParsed = parseEpub(rev);
+  ok('锚点乱序 → 不切分', revParsed.items.length === 1);
+  ok('锚点乱序 → 段数不丢', revParsed.items[0].paragraphs.length === 5);
 }
 
 // ------------------------------------------------ 相似度 ----

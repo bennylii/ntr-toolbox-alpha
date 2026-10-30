@@ -200,9 +200,13 @@ export function parseEpub(buffer, { maxChapters = 20000, maxBytes = 64 * 1024 * 
   // 的各章会被合并进一个 xhtml（每组一个文件），只在 nav 里留子锚点、正文里留 <hN id="…">。
   // 按锚点切回逐章 + 给文件本身补一个空正文分组项，两边的分组数才对得上（见 alignEpubChapters）。
   const navSections = new Map();
+  // 分组导出形态的父条目：nav 里对该文件还有一条「不带 #fragment」的顶层链接。
+  // 只有「裸父条目 + 若干子锚点」才是「一个文件 = 站点一个分组」，见下面的切分守卫。
+  const navBare = new Set();
   const addSection = (abs, href, label) => {
     const at = String(href || '').indexOf('#');
-    if (at < 0 || !label) return;
+    if (at < 0) { if (abs) navBare.add(abs); return; }
+    if (!label) return;
     const frag = String(href).slice(at + 1).trim();
     if (!frag) return;
     if (!navSections.has(abs)) navSections.set(abs, []);
@@ -232,15 +236,30 @@ export function parseEpub(buffer, { maxChapters = 20000, maxBytes = 64 * 1024 * 
     if (ncxRaw) {
       const ncx = ncxRaw.toString('utf8');
       const ncxDir = ncxItem.href.includes('/') ? ncxItem.href.slice(0, ncxItem.href.lastIndexOf('/') + 1) : '';
-      const pointRe = /<navPoint\b([^>]*)([\s\S]*?)<\/navPoint\s*>/gi;
-      let pm;
-      while ((pm = pointRe.exec(ncx)) !== null) {
-        const blk = pm[2];
+      // navPoint 可以嵌套（父章带子章），必须按标签配对切块：用惰性正则会把父块吃到
+      // 第一个子 </navPoint>，中间的兄弟条目整个漏掉（回归：poison sugar cookies 的
+      // 「１」小节消失，613 段被切成 351+262）。
+      const blocks = [];
+      const tagRe = /<navPoint\b[^>]*>|<\/navPoint\s*>/gi;
+      const stack = [];
+      let tm;
+      while ((tm = tagRe.exec(ncx)) !== null) {
+        if (tm[0][1] === '/') {
+          const start = stack.pop();
+          if (start === undefined) continue;
+          blocks.push({ start, end: tm.index });
+        } else {
+          stack.push(tm.index);
+        }
+      }
+      blocks.sort((a, b) => a.start - b.start);
+      for (const b of blocks) {
+        const blk = ncx.slice(b.start, b.end);
         const srcM = /<content\b([^>]*)\/?>/i.exec(blk);
-        const labM = /<text\b([^>]*)([\s\S]*?)<\/text\s*>/i.exec(blk);
+        const labM = /<navLabel\b[^>]*>([\s\S]*?)<\/navLabel\s*>/i.exec(blk);
         if (!srcM || !labM) continue;
         const src = attrOf(srcM[0], 'src');
-        const label = decodeEntities(labM[2].replace(/<[^>]*>/g, '')).replace(/[\s　]+/g, ' ').trim();
+        const label = decodeEntities(labM[1].replace(/<[^>]*>/g, '')).replace(/[\s　]+/g, ' ').trim();
         const abs = resolvePath(ncxDir, src);
         addSection(abs, src, label);
         if (src && label && !navTitles.has(abs)) navTitles.set(abs, label);
@@ -266,9 +285,15 @@ export function parseEpub(buffer, { maxChapters = 20000, maxBytes = 64 * 1024 * 
     // 一个文件里有多节（nav 子锚点）时按锚点切回逐章：站点侧每个分组下是独立章节，
     // 不切就只能拿「文件」当章用，分组数对不上 → alignEpubChapters 整本拒绝。
     // 文件本身补一个空正文条目当分组锚点（与站点「无 chapterId 的分组项」一一对应）。
+    // 切分守卫（宁可整本拒绝，也不要错位切段）：
+    //   ① nav 里该文件必须还有「裸父条目」——分组导出形态是「父条目 + 子锚点」；
+    //      只有一串 #fragment（章内小标题，如 poison sugar cookies 的 3 个 TOC_ 锚点）
+    //      → 那是同一章的层级结构，切了会把一章拆成多章；
+    //   ② 锚点必须全部能在正文里定位到，且位置严格递增（否则切片会重叠/丢段）。
     const anchors = navSections.get(item.href) || [];
     const positions = anchors.length > 1 ? anchors.map((a) => anchorAt(html, a.frag)) : [];
-    if (anchors.length > 1 && positions.every((p) => p >= 0)) {
+    const monotonic = positions.every((p, i) => p >= 0 && (i === 0 || p > positions[i - 1]));
+    if (anchors.length > 1 && navBare.has(item.href) && monotonic) {
       items.push({
         href: item.href,
         title: navTitles.get(item.href) || xhtmlTitle(html) || '',
