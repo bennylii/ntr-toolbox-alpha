@@ -189,6 +189,7 @@ CDP_PORT=9334 node tools/.run-suite.mjs tools/.e2e-xxx.js "http://127.0.0.1:8789
 - 工作区上下文是**每章重置**的「原文 user + 译文 assistant」成对消息；`segLength` 默认 **1500**、`segMaxLines` 默认 **20**、`prevSegLength` 默认 **3000**（预算按原文+译文两边字符数计，0=关闭）；普通翻译仍是 1500 字/30 行。改默认值会改变段缓存键，`translate-test` 有逐字兼容用例。
 - **daemon 自动续期**：daemon 用用户名密码登录 `auth.novelia.cc`，保存的是 **auth 服务的 HttpOnly refresh-token**（不是站点 API cookie）。密码/refresh 用 AES-256-GCM 加密存 `config.auth`，密钥 `daemon/.auth-key`（已 gitignore）。**日志、`/settings`、`/auth/status`、测试夹具绝不出现密码或 refresh token**；页面推送的 token 只有比当前更晚过期才接受（`acceptPushedToken`），否则会覆盖刚刷新的 token。
 - **浏览器爬虫的 GPL 边界**：解析器是外部 `auto-novel/packages/crawler`（GPL-3.0），**只动态加载、不复制进仓库、不加 npm 依赖**；`ky` 从该包自己的 node_modules 解析。加载不到时回退站点服务端 `chapter-task?sync=true`。Addon 桥只允许六源站 + pximg 的 GET/HEAD/POST，**别为调试放开白名单**；页面必须开着 n.novelia.cc 且装 addon，否则 `auto` 走 direct。
+- **`git pull` 上游爬虫后必须重建 `packages/crawler/dist`**：`crawler-service.mjs` 动态 import 的是 **`dist/index.js`**（包 `exports` 指向 dist），`src/` 改了不 build 就完全不生效（2026-10-30 就踩过：clone 快进到 `ef1deeeb` 拿到 alphapolis `isPublic === false` 修复，但 dist 还是 2026-10-20 的旧产物）。命令：`cd <clone>/packages/crawler && ./node_modules/.bin/rslib build`（包内自带 rslib/ky）。验证：`dist/index.js` 里 `grep isPublic` 有命中 + `node daemon/crawler-test.mjs` 12/0。
 
 ## 上游与许可
 

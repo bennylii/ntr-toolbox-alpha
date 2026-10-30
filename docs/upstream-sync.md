@@ -64,7 +64,7 @@
 ### ⑤ 【记录】`packages/` 变化：无影响（crawler 有收益）
 
 - `packages/translator`：只有 `translation_pipeline.ts`（`highWaterMark:'auto'`）、`segment/segment_queue.ts`（`setHighWaterMark`）、`types.ts`（接口加方法）——daemon 自建管线，**无关**；`package.json` 未变。
-- `packages/crawler`：只有 `src/web/alphapolis.ts` 增加 `isPublic === false` 过滤（锁定话跳过、不阻断后续免费话）+ fixture/测试。daemon 动态加载该包，属**收益**；但本地 clone 仍在 `1975630d`，需自行 `git -C C:\Users\bennyli\auto-novel pull` 才吃到（本仓库不复制其源码）。
+- `packages/crawler`：只有 `src/web/alphapolis.ts` 增加 `isPublic === false` 过滤（锁定话跳过、不阻断后续免费话）+ fixture/测试。daemon 动态加载该包，属**收益**；本仓库不复制其源码。**2026-10-30 已在本机生效**：本地 clone 快进 `1975630d → ef1deeeb`（`--ff-only`，本地 `CONTRIBUTING.md`/`README.md` 改动与未跟踪文件均无冲突、原样保留），并用包内 `rslib build` 重建 `dist/`——daemon 加载的是 `dist/index.js` 而非 `src/`，**只 pull 不 build 不生效**（当时 dist 还是 2026-10-20 的旧产物）。`crawler-test` 12/0、包内 `alphapolis.test.ts` 6 passed/2 skipped。
 
 ### ⑥ 【记录】路由与「/workspace/toolbox」
 
@@ -336,7 +336,7 @@
 - **旧 GPT 仓成为孤儿键**：上游不再有页面维护 `workspace-gpt.workers`，但键本身仍被 pipeline 复用为任务队列。我们只保留它、不主动删除；其中的 `workers` 只能通过「合并旧工作区翻译器」手动迁移。若用户从不清，键会一直留着（无害，最多几 KB）。
 - **旧备份里的 GPT 翻译器被忽略**：v1 备份格式不变，但 `gpt.workers` 不再导入，只给提示；需要迁移时必须用模块。这样避免「恢复一份旧备份」把已退役的翻译器又悄悄写回新仓。
 - **pipeline 页 DOM 无浏览器级覆盖**：mock 没有 `/workspace/gpt-pipeline` 页面，`keysForPath` 的双仓分写只有 API 级用例（`.e2e-workspace-backup.js` B0）；真机验证靠 `tools/.probe-wb-live.js`（已改到 `/workspace/gpt-pipeline`，workers 写 pipeline、jobs 写 `workspace-gpt`）。
-- **工作区两套 DOM 会长期共存**：新页（`*-pipeline`）是 `.task-item` + `aria-label` 自绘卡，老页（`/workspace/sakura`，上游标「待废弃」）仍是 naive-ui。凡是按工作区 DOM 做判断的功能，必须两个分支都写（`TaskUtils.workspaceFlavor()` 已封装），**别只测一条**。上游一旦真删 legacy 页，`legacy` 分支可整段删；只要有 `.task-item` 就优先走新分支。
+- **工作区两套 DOM 会长期共存**：新页（`*-pipeline`）是 `.task-item` + `aria-label` 自绘卡，老页（`/workspace/sakura`，上游标「待废弃」）仍是 naive-ui。凡是按工作区 DOM 做判断的功能，必须两个分支都写（`TaskUtils.workspaceFlavor()` 已封装），**别只测一条**。上游一旦真删 legacy 页，`legacy` 分支可整段删；只要有 `.task-item` 就优先走新分支。（真机核对 2026-10-30：`/workspace/sakura` 仍是 `.n-list-item`×3 + 「重试未完成任务」，legacy 分支未误伤。）
 - **新页没有 records 区块**：`uncompletedJobs` 仍写进 localStorage（daemon 同步还在用），但页面不再渲染，所以「未完成条目」这个概念在新 UI 只能按任务卡进度条 / `jobs.finishAt` 推断——不要试图在新页找「未完成」字样。
 - **新页的 icon-only 按钮拿不到文案**：`WorkspaceActionButton` 在 `icon-only` 时只把文案写进 `aria-label`，`textContent` 为空；按文字找按钮一律加 `[aria-label="…"]` 回落（本轮新增的 `重试失败`/`移至队首` 选择器都是这么写的）。
 
