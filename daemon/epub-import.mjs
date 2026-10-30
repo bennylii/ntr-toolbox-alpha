@@ -312,9 +312,21 @@ export function alignEpubChapters(epubItems, siteItems) {
   // EPUB 空正文条目有两种身份：站点有对应分组项（无 chapterId 条目）时是「分组锚点」；
   // 站点没有（web 目录每项都有 chapterId，天然没有分组条目）就只是封面/分卷页等结构页。
   // 组数对不上时不能让段循环越界（站点段少 → siteSegs[s] 为 undefined），也不能硬切段：
-  // 先把 EPUB 多余的组边界 pop 掉（从最大下标开始），被 pop 的条目降级为 extras；
+  // 先把 EPUB 多余的组边界 pop 掉，被 pop 的条目降级为 extras；
   // 收敛后按内容条目数配对，仍对不齐才报结构错误（整本拒绝）。
+  // 摘除方向不能一律从尾部：front matter 里的「目录 / nav 页」也是空正文条目（它排在最前面，
+  // 站点侧只有卷标题），从尾部 pop 会误删真正的卷边界，把后面所有段错开一位整本拒绝
+  // （回归：鼬先生和飞猫先生 EPUB 190 条目 = 书名页 + 目录 + 13 卷 vs 站点 13 个卷条目）。
+  const isTocPage = (it) => {
+    const href = String((it && it.href) || '');
+    const title = String((it && it.title) || '').trim();
+    return /(^|\/)(nav|toc|contents?)([-_.][^/]*)?\.x?html?$/i.test(href)
+      || /^(目录|目次|目錄|contents?|table of contents|toc|nav)$/i.test(title);
+  };
   const poppedGroups = [];
+  while (epubGroups.length > siteGroups.length && epubGroups.length && isTocPage(epub[epubGroups[0]])) {
+    poppedGroups.push(epubGroups.shift());
+  }
   while (epubGroups.length > siteGroups.length) poppedGroups.push(epubGroups.pop());
   for (const i of poppedGroups) {
     extras.push({ epubIndex: i, title: epub[i].title || '', paragraphs: 0, reason: 'EPUB 结构页（站点目录无对应分组条目，已跳过）' });
@@ -571,11 +583,21 @@ export function alignParagraphs(epubParas, slotTexts, opts = {}) {
 }
 
 // ------------------------------------------------ 铺位 ----
+// 段落匹配下限（EPUB 译文 ↔ 站点现有译文）。默认 0.20 而不是 0.35：
+// 同一本日文小说的两次独立翻译，逐句措辞不同（「其中之一，便是天生的容貌。」vs
+// 「其中一道，就是与生俱来的容貌。」相似度 0.27），0.35 会把大量正确同句判成配不上 →
+// 整章「对齐置信度不足」被跳过。实测 鼬先生和飞猫先生（175 章，站点旧译 vs EPUB 另一译本）：
+// floor 0.35 只有 38 章可提交；0.20 时抽样覆盖率 39%→66% / 47%→77% / 26%→60%，
+// 抽检 0.20~0.35 的低分对全部是正确同句。低于 0.15 开始出现跨句错配，故取 0.20。
+// 注意：alignParagraphs 的默认 floor 仍是 0.35（LG 对齐等调用方按原语义），只有 EPUB 铺位走这里。
+export const EPUB_MATCH_FLOOR = 0.20;
+
 // jp:      站点原文段落数组（长度 = 站点要求的槽位数，含空段）
 // bridge:  站点该章现有译文数组（长度同 jp；缺失/为空 → 无法定位该槽位）
 // epubParas: EPUB 该章的正文段落
 // 返回 { status:'ok'|'skip', paragraphsZh, reason, stats }
 export function buildChapterParagraphs({ epubParas, jp, bridge, minCoverage = 0.5, floor, gap } = {}) {
+  const floorOpt = floor === undefined || floor === null ? EPUB_MATCH_FLOOR : floor;
   const jpList = (jp || []).map((p) => String(p == null ? '' : p));
   const total = jpList.length;
   const paras = (epubParas || []).map((p) => String(p == null ? '' : p));
@@ -624,7 +646,7 @@ export function buildChapterParagraphs({ epubParas, jp, bridge, minCoverage = 0.
 
   // 451 章逐章对齐太慢时退回位置对齐的前提：先看数量——EPUB 段数与正文槽位数完全相等时
   // 桥接相似度只做抽查验证（低相似比例过高说明两者不是同一渲染来源，仍按模糊对齐走）。
-  const aligned = alignParagraphs(paras, slotTexts, { floor, gap });
+  const aligned = alignParagraphs(paras, slotTexts, { floor: floorOpt, gap });
   const paragraphsZh = new Array(total).fill('');
   const slotOf = new Array(contentIdx.length).fill(-1);
   for (const [e, s] of aligned.pairs) {

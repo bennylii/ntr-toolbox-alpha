@@ -249,6 +249,27 @@ section('alignEpubChapters：分组锚点 / 首段多余条目 / 结构不符拒
   ok('结构页登记在 extras', r3.extras.some((x) => x.epubIndex === 2 && /结构页/.test(x.reason)));
   ok('配对正确（c1/c2）', eq(r3.pairs.map((p) => p.chapterId), ['c1', 'c2']));
 
+  // EPUB 的「目录 / nav 页」排在卷标题之前：多余的组边界要从前部摘掉，不能从尾部 pop
+  // （回归：鼬先生和飞猫先生 EPUB = 书名页 + 目录 + 13 卷 vs 站点 13 个卷条目，
+  //  旧实现从尾部摘掉最后一卷 → 第 2 段起全部错位 → 整本「结构对不上」拒绝）
+  const r3b = alignEpubChapters([
+    { title: '', href: 'OEBPS/titlepage.xhtml', paragraphs: ['书名'] },
+    { title: '目录', href: 'OEBPS/nav.xhtml', paragraphs: [] },
+    { title: '第一卷', paragraphs: [] },
+    { title: '章1', paragraphs: ['a'] },
+    { title: '章2', paragraphs: ['b'] },
+    { title: '第二卷', paragraphs: [] },
+    { title: '章3', paragraphs: ['c'] },
+  ], [
+    { chapterId: '', titleJp: '第一卷' },
+    { chapterId: 'c1' }, { chapterId: 'c2' },
+    { chapterId: '', titleJp: '第二卷' },
+    { chapterId: 'c3' },
+  ]);
+  ok('卷首目录页不占卷边界（不整本拒绝）', r3b.errors.length === 0);
+  ok('卷首目录页登记在 extras', r3b.extras.some((x) => x.epubIndex === 1 && /结构页/.test(x.reason)));
+  ok('跨卷配对正确（c1/c2/c3）', eq(r3b.pairs.map((p) => p.chapterId), ['c1', 'c2', 'c3']));
+
   // 反向：站点分组项比 EPUB 空正文条目多（EPUB 没做分卷页）→ 段数不齐 = 结构不符，仍拒绝
   const r4 = alignEpubChapters([
     { title: '章1', paragraphs: ['a'] },
@@ -406,6 +427,18 @@ section('buildChapterParagraphs：槽位铺回 / 空段模式 / 并段 / 拒绝'
   });
   ok('minCoverage=0 放行', r7.status === 'ok');
   ok('放行后长度与空模式合法', r7.paragraphsZh.length === 4);
+
+  // 另一译本：同一日文原文的两次独立翻译，措辞不同（相似度 0.20~0.30）。
+  // 默认门槛 0.20 时整章仍能铺位；显式 floor 0.35（旧行为 / LG 对齐语义）仍保守跳过。
+  // 回归：鼬先生和飞猫先生（站点旧译 vs EPUB 另一译本）曾因 0.35 只过 38/175 章。
+  const paraJp = ['原文一', '原文二', '原文三'];
+  const oldZh = ['其中之一，便是天生的容貌。', '那孩子成绩优秀，运动万能，和大家的交往也还算顺利。', '冲洗、晾干、梳理。'];
+  const otherZh = ['其中一道，就是与生俱来的容貌。', '那家伙学习好，运动也棒，跟大家的相处也还算不错。', '洗头，擦干，梳头。'];
+  const r8 = buildChapterParagraphs({ epubParas: otherZh, jp: paraJp, bridge: oldZh });
+  ok('另一译本（相似度 0.2~0.3）默认门槛下仍可铺位', r8.status === 'ok' && r8.stats.matched === 3);
+  ok('铺位内容来自 EPUB 新译本', eq(r8.paragraphsZh, otherZh));
+  const r9 = buildChapterParagraphs({ epubParas: otherZh, jp: paraJp, bridge: oldZh, floor: 0.35 });
+  ok('显式 floor 0.35 保持旧行为（跳过）', r9.status === 'skip' && /置信度不足/.test(r9.reason));
 }
 
 // ------------------------------------------------ 端到端（prepareEpubImport + verifyImport 合同）----

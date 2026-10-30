@@ -995,10 +995,13 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
       }
       // EPUB 译文导入：解析 EPUB → 站点目录对齐 → 桥接对齐铺位 → 生成契约 txt + manifest 落 uploads/，
       // 之后走与 txt 完全相同的 verifyImport / lg-import 断点续跑链路（server 不重复实现校验）。
+      // 缓存键带上版本号：对齐算法/门槛（floor 0.20、卷首目录页）改动后旧缓存必须失效，
+      // 否则同一份 EPUB 会一直复用旧契约（曾经改完门槛仍拿到 38 章的旧结果）。
+      const EPUB_PREP_CACHE_VERSION = 'v2';
       const runEpubPrepare = async (book, epubPath) => {
         const buffer = fs.readFileSync(epubPath);
         const fileSha = sha1Buf(buffer);
-        const cachePath = path.join(lgDirsResolved.uploadsDir, `.epub-prep-${book.key.replace(/[^\w.-]/g, '_')}-${fileSha}.json`);
+        const cachePath = path.join(lgDirsResolved.uploadsDir, `.epub-prep-${book.key.replace(/[^\w.-]/g, '_')}-${fileSha}.${EPUB_PREP_CACHE_VERSION}.json`);
         const txtPath = cachePath.replace(/\.json$/, '.txt');
         const manifestPath = `${txtPath}.manifest.json`;
         const rbTxt = txtPath.replace(/\.txt$/, '.readback.txt');
