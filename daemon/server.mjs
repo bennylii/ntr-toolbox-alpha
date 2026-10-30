@@ -997,7 +997,10 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
       // 之后走与 txt 完全相同的 verifyImport / lg-import 断点续跑链路（server 不重复实现校验）。
       // 缓存键带上版本号：对齐算法/门槛（floor 0.32 + 长度先验、卷首目录页）改动后旧缓存必须失效，
       // 否则同一份 EPUB 会一直复用旧契约（曾经改完门槛仍拿到 38 章的旧结果）。
-      const EPUB_PREP_CACHE_VERSION = 'v3';
+      // v4：parseEpub 支持 nav 子锚点切分（分组文件 → 空正文分组项 + 逐章小节）——旧缓存是
+      // 「一文件一条目」的 40 条目契约（对不上站点的 40 分组 + 201 章），必须失效。
+      // v5：桥接残缺但段数完全相等时改走直铺（部分槽位有旧译的章不再整章跳过）。
+      const EPUB_PREP_CACHE_VERSION = 'v5';
       const runEpubPrepare = async (book, epubPath) => {
         const buffer = fs.readFileSync(epubPath);
         const fileSha = sha1Buf(buffer);

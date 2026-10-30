@@ -100,7 +100,12 @@ const chapterXhtml = (title, paras) => `<?xml version="1.0" encoding="utf-8"?>
 <html xmlns="http://www.w3.org/1999/xhtml"><head><title>${title}</title></head>
 <body><h1>${title}</h1>${paras.map((p) => `<p>${p}</p>`).join('')}</body></html>`;
 
-function buildEpub({ items, method = 0, opfExtra = '' } = {}) {
+// 分组文件：一个 xhtml 里含多个带 id 的 <h2> 小节（站点「分组 + 多个内容章」导出成 EPUB 的形态）
+const sectionedXhtml = (title, head, sections, prefix, orphanIds = false) => `<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml"><head><title>${title}</title></head>
+<body>${head.map((p) => `<p>${p}</p>`).join('')}<h1>${title}</h1>${sections.map((s, i) => `<h2${orphanIds ? '' : ` id="${prefix}-s${i + 1}"`}>${s.title}</h2>${s.paragraphs.map((p) => `<p>${p}</p>`).join('')}`).join('')}</body></html>`;
+
+function buildEpub({ items, method = 0, opfExtra = '', orphanIds = false } = {}) {
   const container = `<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
 <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`;
   const spine = items.map((_, i) => `<itemref idref="c${i + 1}"/>`).join('');
@@ -109,10 +114,21 @@ function buildEpub({ items, method = 0, opfExtra = '' } = {}) {
 <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>测试书</dc:title><dc:language>zh-CN</dc:language>${opfExtra}</metadata>
 <manifest>${manifest}<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/></manifest>
 <spine>${spine}</spine></package>`;
-  const nav = `<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"><body><nav><ol>${items.map((it, i) => `<li><a href="Text/ch${String(i + 1).padStart(3, '0')}.xhtml">${it.navTitle || it.title || `第${i + 1}章`}</a></li>`).join('')}</ol></nav></body></html>`;
+  const navLi = (it, i) => {
+    const file = `Text/ch${String(i + 1).padStart(3, '0')}.xhtml`;
+    const self = `<a href="${file}">${it.navTitle || it.title || `第${i + 1}章`}</a>`;
+    if (!it.sections) return `<li>${self}</li>`;
+    const subs = it.sections.map((s, k) => `<li><a href="${file}#ch${i + 1}-s${k + 1}">${s.title}</a></li>`).join('');
+    return `<li>${self}<ol>${subs}</ol></li>`;
+  };
+  const nav = `<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"><body><nav><ol>${items.map(navLi).join('')}</ol></nav></body></html>`;
   const entries = [{ name: 'mimetype', data: Buffer.from('application/epub+zip'), method: 0 }];
   for (let i = 0; i < items.length; i += 1) {
-    entries.push({ name: `OEBPS/Text/ch${String(i + 1).padStart(3, '0')}.xhtml`, data: Buffer.from(chapterXhtml(items[i].title || `第${i + 1}章`, items[i].paragraphs), 'utf8'), method: items[i].method ?? method });
+    const it = items[i];
+    const body = it.sections
+      ? sectionedXhtml(it.title || `第${i + 1}章`, it.head || [], it.sections, `ch${i + 1}`, orphanIds)
+      : chapterXhtml(it.title || `第${i + 1}章`, it.paragraphs);
+    entries.push({ name: `OEBPS/Text/ch${String(i + 1).padStart(3, '0')}.xhtml`, data: Buffer.from(body, 'utf8'), method: it.method ?? method });
   }
   entries.push({ name: 'OEBPS/content.opf', data: Buffer.from(opf, 'utf8'), method: 0 });
   entries.push({ name: 'OEBPS/nav.xhtml', data: Buffer.from(nav, 'utf8'), method: 0 });
@@ -193,6 +209,57 @@ section('parseEpub：spine 顺序 / nav 标题 / 空正文');
   let threw = '';
   try { parseEpub(bad); } catch (e) { threw = e.message; }
   ok('非 EPUB 报错', /ZIP|EPUB/.test(threw));
+}
+
+// 站点形态「分组项 + 多个内容章」导出成 EPUB 时，一个 xhtml 里塞了多节（nav 子锚点 + <h2 id>）。
+// 不切分 → 1 个文件条目 vs 站点 1 分组 + 5 章 → alignEpubChapters 整本拒绝（真实回归：
+// ひなととーか EPUB 40 文件 / 201 小节 vs 站点 40 分组 + 201 章）。
+section('parseEpub：nav 子锚点切分（分组文件 → 分组空项 + 逐章）');
+{
+  const epub = buildEpub({
+    items: [
+      { title: '第1章 开场', head: ['书名', '作者'], sections: [
+        { title: '小话一', paragraphs: ['a1', 'a2'] },
+        { title: '小话二', paragraphs: ['b1'] },
+        { title: '小话三', paragraphs: ['c1', 'c2', 'c3'] },
+      ] },
+      { title: '第2章 继续', sections: [
+        { title: '小话一', paragraphs: ['d1'] },
+        { title: '小话二', paragraphs: ['e1'] },
+      ] },
+    ],
+  });
+  const parsed = parseEpub(epub);
+  ok('切成 2 组 + 5 章', parsed.items.length === 7);
+  ok('每组前是空正文分组项', parsed.items[0].paragraphs.length === 0 && parsed.items[4].paragraphs.length === 0);
+  ok('分组项标题取 nav 顶层', parsed.items[0].title === '第1章 开场');
+  ok('小节标题取 nav 子锚点', parsed.items[1].title === '小话一');
+  ok('小节段落切开', eq(parsed.items[1].paragraphs, ['a1', 'a2']) && eq(parsed.items[3].paragraphs, ['c1', 'c2', 'c3']));
+  ok('href 带锚点便于追溯', parsed.items[2].href.endsWith('ch001.xhtml#ch1-s2'));
+  ok('首个锚点前的头部被单独记账', parsed.droppedHeads.length === 1 && parsed.droppedHeads[0].paragraphs === 2);
+
+  // 切分后与「分组 + 内容章」的站点目录能直接对齐
+  const site = [
+    { chapterId: '', titleJp: '第1章' },
+    { chapterId: 'c1' }, { chapterId: 'c2' }, { chapterId: 'c3' },
+    { chapterId: '', titleJp: '第2章' },
+    { chapterId: 'c4' }, { chapterId: 'c5' },
+  ];
+  const al = alignEpubChapters(parsed.items, site);
+  ok('切分后可对齐（零错误）', al.errors.length === 0 && al.pairs.length === 5);
+  ok('配对按序', eq(al.pairs.map((p) => p.chapterId), ['c1', 'c2', 'c3', 'c4', 'c5']));
+
+  // 守卫：锚点在正文里找不到（nav 只是站内链接 / id 写法不符）→ 不切分，退回原文整体条目，
+  // 由 alignEpubChapters 照旧判定结构（宁可整本拒绝，也不要错位切段）
+  const broken = buildEpub({
+    items: [
+      { title: '第1章', sections: [{ title: '小话一', paragraphs: ['x'] }, { title: '小话二', paragraphs: ['y'] }] },
+    ],
+    orphanIds: true,
+  });
+  const brokenParsed = parseEpub(broken);
+  ok('锚点在正文里找不到 → 不切分', brokenParsed.items.length === 1);
+  ok('不切分时正文完整保留', eq(brokenParsed.items[0].paragraphs, ['x', 'y']));
 }
 
 // ------------------------------------------------ 相似度 ----
@@ -444,9 +511,23 @@ section('buildChapterParagraphs：槽位铺回 / 空段模式 / 并段 / 拒绝'
   ok('ok（EPUB 多一段）', r2.status === 'ok');
   ok('多余段并入首槽', r2.paragraphsZh[0].startsWith('新译的第一段') && /EPUB 特有的一段说明/.test(r2.paragraphsZh[0]));
 
-  // 站点还没译（bridge 有空槽）→ 整章跳过
+  // 站点还没译（bridge 有空槽）+ 段数对不上 → 整章跳过
   const r3 = buildChapterParagraphs({ epubParas: ['新译的第一段内容'], jp, bridge: ['旧译的第一段', '', '', '', ''] });
   ok('空桥接槽位整章跳过', r3.status === 'skip' && /没有译文|无法定位/.test(r3.reason));
+
+  // 站点只有部分槽位有译文，但 EPUB 非空段数与原文非空段数完全相等 → 直铺（不因桥接残缺白丢）
+  // 回归：ひなととーか 201 章段数逐章相等，站点 21 章只有部分槽位有旧译 → 旧逻辑整章跳过（180/201）
+  const r3b = buildChapterParagraphs({
+    epubParas: ['新译的第一段', '新译的第二段', '新译的第三段', '新译的第四段'],
+    jp, bridge: ['旧译的第一段', '', '', '', ''],
+  });
+  ok('部分桥接 + 段数相等 → 直铺 ok', r3b.status === 'ok');
+  ok('直铺覆盖旧译', r3b.paragraphsZh[0] === '新译的第一段' && r3b.paragraphsZh[2] === '新译的第二段' && r3b.paragraphsZh[4] === '新译的第四段');
+  ok('直铺空段槽位保持空', r3b.paragraphsZh[1] === '');
+  ok('直铺标记 directFill', r3b.stats.directFill === true && r3b.stats.coverage === 1);
+  // 段数不等则仍拒绝（不猜）
+  const r3c = buildChapterParagraphs({ epubParas: ['新译的第一段', '新译的第二段'], jp, bridge: ['旧译的第一段', '', '', '', ''] });
+  ok('部分桥接 + 段数不等 → 仍跳过', r3c.status === 'skip');
 
   // 无桥接 → 跳过
   const r4 = buildChapterParagraphs({ epubParas: ['新译的第一段内容'], jp, bridge: null });

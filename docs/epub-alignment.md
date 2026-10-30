@@ -8,7 +8,9 @@
 - 章节内把 EPUB 段落对齐到站点槽位，靠三条信号：**精确锚点**（唯一同文行，LIS 保单调）→ **带状 DP**（Dice bigram + 长度先验）→ **等段数强制 1:1**（有锚点时等长区间按序铺）。
 - EPUB 铺位的匹配门槛是 `EPUB_MATCH_FLOOR = 0.32`，它是**总分**（相似度 `sim` + 长度加项）的门槛，不是相似度门槛。
 - `alignParagraphs` 自身默认**全关**（`floor=0.35`、`lenWeight=0`、`lenGate=0`、`forceEqualGaps=false`），只有 `buildChapterParagraphs`（EPUB 铺位）开启新信号。
-- 改对齐算法 / 参数 / 规则 → **必须 bump `EPUB_PREP_CACHE_VERSION`**（在 `daemon/server.mjs` 的 `/lg/verify` 里，现 `v3`），否则复用旧契约，白跑一轮。
+- 改对齐算法 / 参数 / 规则 → **必须 bump `EPUB_PREP_CACHE_VERSION`**（在 `daemon/server.mjs` 的 `/lg/verify` 里，现 `v5`），否则复用旧契约，白跑一轮。
+- **一个 spine 文件可能含多章**：站点目录常是「N 个分组项（无 `chapterId`）+ 若干内容章」，导出成 EPUB 时同组各章被合进一个 xhtml，只在 nav 里留子锚点、正文里留 `<hN id="…">`。`parseEpub` 按 nav 子锚点把它切回逐章，并给文件本身补一个空正文分组项，两边分组数才对得上（见 §2.1）。
+- **桥接残缺不等于无法铺位**：站点该章只有部分槽位有旧译时，若 EPUB 非空段数与站点原文非空段数**完全相等**，按序 1:1 直铺（与「整章未译」同一条规则），不再整章跳过。
 - 章级覆盖率闸门 `minCoverage = 0.5` 是**产品决策**（控制台/CLI 目前没暴露），不是算法参数。
 
 ## 1. 问题形状
@@ -25,10 +27,28 @@ EPUB 的 `<p>` 切分与站点槽位不一定一致（EPUB 常是「站点导出
 
 | 步 | 函数 | 干什么 |
 |---|---|---|
-| 1 | `parseEpub` | 内存解 ZIP（只依赖内置 zlib），读 OPF/spine/nav，取每项 `<p>` 段落；条目/字节上限 |
+| 1 | `parseEpub` | 内存解 ZIP（只依赖内置 zlib），读 OPF/spine/nav，取每项 `<p>` 段落；**有 nav 子锚点时按锚点切成逐章并补分组空项**（§2.1）；条目/字节上限 |
 | 2 | `alignEpubChapters` | EPUB 项 ↔ 站点章：按「分组锚点」对齐（卷/分组 ↔ EPUB 空正文项），卷首书名页/目录页、尾段后记等进 extras；段结构不符**整本拒绝** |
 | 3 | `alignParagraphs` | 章内段落 ↔ 站点正文槽位（用站点**现有译文**当桥接文本），单调对齐 |
 | 4 | `buildChapterParagraphs` | 铺回 N 个槽位：长度与空/非空模式必须与 `paragraphJp` 一致；未覆盖槽位保留旧译；多出段并入前一槽位；算覆盖率并决定 skip |
+
+### 2.1 一个 xhtml 里装多章（分组文件）
+
+站点目录两种形态都可能导出成 EPUB：
+
+- **平坦**：每章一个 xhtml —— `parseEpub` 一项一条目，直接对齐（鼬先生和飞猫先生 190 条目 vs 站点 13 个卷条目）。
+- **分组**：一组若干章合进一个 xhtml，nav 里用子锚点（`Text/chapter01.xhtml#ch1-s1`）列出各章，正文里对应 `<h2 id="ch1-s1">`（ひなととーか：40 文件 / 201 小节 vs 站点 40 分组 + 201 章）。
+
+分组形态下不做切分就只剩 40 个条目，而站点要 40 个分组 + 201 个内容章 → `alignEpubChapters` 第 2 段就报「EPUB 段耗尽而站点还有内容章」并整本拒绝。
+
+`parseEpub` 的处理（`navSections`）：
+
+1. 收集 nav/ncx 里**带 `#fragment`** 的条目，按去 fragment 后的路径分组；
+2. 该文件有 ≥2 个子锚点，且**每个锚点 id 都能在正文里找到**时，按锚点位置切开；
+3. 文件本身先 push 一个 `paragraphs: []` 的**空正文分组项**（标题取 nav 顶层，如「第1章 明明都说不要了」）——它对应站点那个无 `chapterId` 的分组项，两边分组数才能对齐；
+4. 小节标题取 nav 子锚点文案；首个锚点**之前**的正文（书名/作者/标签/统计/简介头部）丢弃并记进 `droppedHeads`（诊断用）。
+
+守卫：**锚点 id 在正文里找不到就不切分**（nav 里可能只是站内链接，或 id 写法不符）——退化成原「一文件一条目」，交给 `alignEpubChapters` 照旧判定。宁可整本拒绝，也不要错位切段。
 
 准备阶段的产出（契约 txt + manifest）落 `daemon/uploads/.epub-prep-<book>-<sha>.<ver>.{json,txt}`，之后完全复用 `verifyImport` / `lg-import` 断点续跑链路。
 
@@ -98,13 +118,26 @@ ratio    = |ln((lenS+1) / (lenE+1))|        # 归一化后的字数
 
 > `floor` 选项现在是**总分**门槛：显式传 `floor: 0.35` 不会恢复「相似度 ≥ 0.35」的旧语义（长度加项照样加分），要复现旧行为只做 `alignParagraphs` 且不传 `lenWeight`。
 
+### 3.8 直铺（不猜的第三条路）
+
+`buildChapterParagraphs` 有两条**不经过对齐算法**的直铺路径，都要求「EPUB 非空段数 == 站点原文非空段数」这个硬条件（两侧同一渲染来源的强证据）：
+
+| 站点该章状态 | 条件 | 行为 |
+|---|---|---|
+| 完全没有译文（`bridge` 全空 / 0 段 / 全空串） | 段数相等 | 按序 1:1 铺进非空槽位，空段槽位保持空 |
+| **只有部分槽位有译文**（`bridge` 非全空但有空槽） | 段数相等 | 同上，并置 `stats.directFill = true` |
+| 部分槽位有译文 | 段数**不等** | 整章跳过（桥接文本残缺，无法定位；不猜） |
+
+> 部分桥接直铺是 2026-10 补的：ひなととーか 新 EPUB 与站点 201 章段数逐章完全相等，但站点有 21 章只有零星槽位有旧译，旧逻辑把这些章整章跳过（180/201 可提交），白丢已完全对齐的译文。
+
 ## 4. 参数红线
 
 1. `lenWeight < floor`：否则「完美等长 + 零文本证据」的配对能过闸（0.25 < 0.32 满足）。
 2. `minSim > 0`：即使 `lenWeight < floor`，也留一道以「相似度」为单位的保险。
 3. `forceEqualGaps` 必须配合「有锚点」守卫，别放宽成「整章等段数就按位置铺」。
 4. 短句不能吃长度加分。
-5. 改任何一条 → bump `EPUB_PREP_CACHE_VERSION` + 重跑 `node daemon\epub-import-test.mjs`。
+5. 直铺只在「EPUB 非空段数 == 站点原文非空段数」时生效；段数不符一律拒绝（不猜）。
+6. 改任何一条 → bump `EPUB_PREP_CACHE_VERSION` + 重跑 `node daemon\epub-import-test.mjs`。
 
 ## 5. 定标：方法与证据
 

@@ -195,6 +195,19 @@ export function parseEpub(buffer, { maxChapters = 20000, maxBytes = 64 * 1024 * 
 
   // 目录标题：EPUB3 nav 优先，其次 toc.ncx（仅作证据/显示，不作匹配依据）
   const navTitles = new Map();
+  // 子锚点：nav/ncx 里带 #fragment 的条目（一个 spine 文件被切成多「小节」的证据）。
+  // 站点目录常见形态是「N 个分组项（无 chapterId） + 若干内容章」，而导出成 EPUB 时同一分组
+  // 的各章会被合并进一个 xhtml（每组一个文件），只在 nav 里留子锚点、正文里留 <hN id="…">。
+  // 按锚点切回逐章 + 给文件本身补一个空正文分组项，两边的分组数才对得上（见 alignEpubChapters）。
+  const navSections = new Map();
+  const addSection = (abs, href, label) => {
+    const at = String(href || '').indexOf('#');
+    if (at < 0 || !label) return;
+    const frag = String(href).slice(at + 1).trim();
+    if (!frag) return;
+    if (!navSections.has(abs)) navSections.set(abs, []);
+    navSections.get(abs).push({ frag, label });
+  };
   const navItem = [...manifest.values()].find((it) => /nav/i.test(it.properties) || /nav\.xhtml$/i.test(it.href));
   if (navItem) {
     const navRaw = readZipEntry(index, navItem.href, { maxBytes: 16 * 1024 * 1024 });
@@ -208,6 +221,7 @@ export function parseEpub(buffer, { maxChapters = 20000, maxBytes = 64 * 1024 * 
         if (!href) continue;
         const label = decodeEntities(am[2].replace(/<[^>]*>/g, '')).replace(/[\s　]+/g, ' ').trim();
         const abs = resolvePath(navDir, href);
+        addSection(abs, href, label);
         if (label && !navTitles.has(abs)) navTitles.set(abs, label);
       }
     }
@@ -228,12 +242,20 @@ export function parseEpub(buffer, { maxChapters = 20000, maxBytes = 64 * 1024 * 
         const src = attrOf(srcM[0], 'src');
         const label = decodeEntities(labM[2].replace(/<[^>]*>/g, '')).replace(/[\s　]+/g, ' ').trim();
         const abs = resolvePath(ncxDir, src);
+        addSection(abs, src, label);
         if (src && label && !navTitles.has(abs)) navTitles.set(abs, label);
       }
     }
   }
 
   const items = [];
+  // 被丢弃的「首个锚点之前」的段落（书名/简介头部，站点目录里没有对应章），只作诊断
+  const droppedHeads = [];
+  const anchorAt = (html, frag) => {
+    const esc = String(frag).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const m = new RegExp(`\\bid\\s*=\\s*["']${esc}["']`).exec(html);
+    return m ? m.index : -1;
+  };
   for (const idref of spineIds) {
     const item = manifest.get(idref);
     if (!item) continue;
@@ -241,13 +263,37 @@ export function parseEpub(buffer, { maxChapters = 20000, maxBytes = 64 * 1024 * 
     const raw = readZipEntry(index, item.href, { maxBytes });
     if (!raw) throw new Error(`EPUB 正文缺失：${item.href}`);
     const html = raw.toString('utf8');
+    // 一个文件里有多节（nav 子锚点）时按锚点切回逐章：站点侧每个分组下是独立章节，
+    // 不切就只能拿「文件」当章用，分组数对不上 → alignEpubChapters 整本拒绝。
+    // 文件本身补一个空正文条目当分组锚点（与站点「无 chapterId 的分组项」一一对应）。
+    const anchors = navSections.get(item.href) || [];
+    const positions = anchors.length > 1 ? anchors.map((a) => anchorAt(html, a.frag)) : [];
+    if (anchors.length > 1 && positions.every((p) => p >= 0)) {
+      items.push({
+        href: item.href,
+        title: navTitles.get(item.href) || xhtmlTitle(html) || '',
+        paragraphs: [],
+      });
+      const head = xhtmlToParagraphs(html.slice(0, positions[0]));
+      if (head.length) droppedHeads.push({ href: item.href, paragraphs: head.length });
+      for (let k = 0; k < anchors.length; k += 1) {
+        const end = k + 1 < positions.length ? positions[k + 1] : html.length;
+        items.push({
+          href: `${item.href}#${anchors[k].frag}`,
+          title: anchors[k].label || '',
+          paragraphs: xhtmlToParagraphs(html.slice(positions[k], end)),
+        });
+      }
+      if (items.length > maxChapters) throw new Error(`EPUB 章节过多（> ${maxChapters}）`);
+      continue;
+    }
     const paragraphs = xhtmlToParagraphs(html);
     const title = navTitles.get(item.href) || xhtmlTitle(html) || '';
     items.push({ href: item.href, title, paragraphs });
     if (items.length > maxChapters) throw new Error(`EPUB 章节过多（> ${maxChapters}）`);
   }
   if (items.length === 0) throw new Error('EPUB 里没有可读的正文章节');
-  return { title: docTitle, items };
+  return { title: docTitle, items, droppedHeads };
 }
 
 // ------------------------------------------------ 文本相似度 ----
@@ -686,6 +732,19 @@ export function buildChapterParagraphs({ epubParas, jp, bridge, minCoverage = 0.
   const emptyBridge = slotTexts.filter((t) => t.trim() === '').length;
   stats.emptyBridgeSlots = emptyBridge;
   if (emptyBridge > 0) {
+    // 部分槽位还没有译文：桥接文本无法定位。但若 EPUB 非空段数与站点原文非空段数完全相等，
+    // 说明两者是同一渲染来源 —— 与上面「站点整章未译」用的是同一条直铺规则，按序 1:1 铺进
+    // 非空槽位（空段槽位保持空），不需要桥接猜测。
+    // 回归：ひなととーか EPUB 与站点 201 章段数逐章完全相等，站点 21 章只有部分槽位有旧译，
+    // 旧逻辑把这些章整章跳过（180/201），白丢已完全对齐的译文。
+    if (epubContent.length === contentIdx.length) {
+      const paragraphsZhDirect = new Array(total).fill('');
+      for (let k = 0; k < contentIdx.length; k += 1) paragraphsZhDirect[contentIdx[k]] = epubContent[k];
+      stats.matched = contentIdx.length;
+      stats.coverage = 1;
+      stats.directFill = true;
+      return { status: 'ok', paragraphsZh: paragraphsZhDirect, reason: '', stats };
+    }
     return fail(`站点该章有 ${emptyBridge} 个正文槽位还没有译文，无法定位 EPUB 段落对应关系（整章跳过）`);
   }
 

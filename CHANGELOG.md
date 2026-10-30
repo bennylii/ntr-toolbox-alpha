@@ -2,6 +2,37 @@
 
 All notable changes 按版本记录；版本号跟随油猴脚本 `@version`。
 
+## 未发布（daemon v0.8.0-alpha.17）
+
+本轮只改 daemon（油猴脚本未改）：EPUB 导入支持「一个 xhtml 装多章」的分组形态，并放宽「桥接残缺」的整章跳过。
+
+### 修复
+
+- **EPUB 分组形态（一个文件装多章）整本拒绝**：站点目录常见形态是「N 个分组项（无 `chapterId`）+ 若干内容章」，导出成 EPUB 时同组各章被合进一个 xhtml，只在 nav 里留子锚点（`Text/chapter01.xhtml#ch1-s1`）、正文里留 `<h2 id="ch1-s1">`（真机回归：ひなととーか EPUB 40 文件 / 201 小节 vs 站点 40 分组 + 201 章）。旧 `parseEpub` 一个 spine 文件产出一条目（40）→ `alignEpubChapters` 第 2 段就报「EPUB 段耗尽而站点还有内容章」整本拒绝。
+  - `parseEpub` 新增 `navSections`：收集 nav/ncx 里**带 `#fragment`** 的条目；某文件有 ≥2 个子锚点且**每个锚点 id 都能在正文里找到**时按锚点位置切开，小节标题取锚点文案；文件本身先 push 一个 `paragraphs: []` 的**空正文分组项**（标题取 nav 顶层）对应站点那个无 `chapterId` 的分组项，两边分组数才能对齐。
+  - 首个锚点**之前**的正文（书名/作者/标签/统计/简介头部）丢弃并记进 `droppedHeads`（诊断用；真机是 chapter01 的 9 段）。
+  - **守卫**：锚点 id 在正文里找不到就不切分（nav 里可能只是站内链接 / id 写法不符），退化成原「一文件一条目」，交给 `alignEpubChapters` 照旧判定——宁可整本拒绝，也不要错位切段。
+  - 回归：旧形态（每章一个 xhtml，如鼬先生和飞猫先生 190 条目）行为不变。
+- **桥接残缺的章不再整章跳过**：站点该章只有**部分**槽位有旧译时，`buildChapterParagraphs` 原本一律 `emptyBridge > 0` → 整章跳过；但若 EPUB 非空段数与站点原文非空段数**完全相等**（同一渲染来源的强证据），与「站点整章未译」走同一条直铺规则按序 1:1 铺进非空槽位，并置 `stats.directFill`。段数不等仍拒绝（不猜）。真机：ひなととーか 21 章只有零星槽位有旧译，旧逻辑可提交 180/201，改后 **201/201**。
+
+### 版本 / 文档
+
+- `EPUB_PREP_CACHE_VERSION` `v3 → v5`（v4 = 锚点切分，v5 = 部分桥接直铺）；旧缓存必须失效。
+- `docs/epub-alignment.md` 新增 §2.1「一个 xhtml 里装多章」与 §3.8「直铺（不猜的第三条路）」，§0/§4 同步缓存版本与红线。
+- `daemon/version.mjs` → `v0.8.0-alpha.17`。
+
+### 测试
+
+- `epub-import-test` 86→**134/0**：合成 EPUB 工具支持分组文件（nav 子锚点 + `<h2 id>`）；新增切分段（切成 2 组 + 5 章 / 分组项标题取 nav 顶层 / 小节标题取子锚点 / 段落切开 / href 带锚点 / 头部记账 / 切后可对齐零错误 / 锚点找不到则不切分且正文完整）+ 部分桥接直铺段（段数相等 → ok + directFill / 覆盖旧译 / 空段保持空 / 段数不等 → 仍跳过）。
+- `lg-align-test` 61/0、`daemon-test` 206/1（唯一失败 `POST /proxy/test 死代理` 为本机 `NO_PROXY` 环境所致基线既有，与本轮无关）。
+
+### 真机验证（书 `web:kakuyomu/2912051597321544119`，EPUB《恋爱迷途的两人，今天距离也太近了》新导出 595,976 字节）
+
+- **段落全面对齐**：EPUB 按 `<h2>` 切 201 小节共 **38,853 段**，站点 `paragraphJp` 非空 **38,853**；**201/201 章段数逐章完全相等**（旧 EPUB 是 34,319，缺 4,534）。每文件小节数 vs 站点每组章数 **40/40 一致**。
+- `/lg/upload`（base64 595,976 B）→ `/lg/verify`：`epubItems 241 / siteItems 241 / paired 201 / extras 0 / skipped 0 / usable 201 / rejected 0`，**201/201 章通过 · 内容不符 0 · 连接失败 0**（273s，链路全程 ECONNRESET 抖动，靠传输层重试 + curl 兜底吸收）。
+- `/run lg-import`：先 `limit=1` 试跑（uploaded 1 / failed 0），再全量（**uploaded 200 / failed 0 / skipped 1**=断点跳过已传章），`/lg/import-state` → **doneCount 201**。
+- 站点回读抽查 6 章（首/1/50/120/199/末）：槽位数与译文非空数**逐章完全相等**（336/180、380/205、260/134、472/238、547/274、435/218），译文已是 EPUB 版（人名「雏」）。
+
 ## 未发布（daemon + user.js v0.8.0-alpha.16）
 
 上游同步 `1975630d → ef1deeeb`（33 提交，**线上已部署**；结论见 `docs/upstream-sync.md`）。契约面（`server/src`、`web/src/{api,model,stores,webKit.ts}`）零 diff、web-kit pin 换版后会话键未变——**daemon 代码零改动（仅版本号）**；站点前端把两个 pipeline 工作区整体重写，user.js 的工作区 DOM 依赖需要双结构适配。
