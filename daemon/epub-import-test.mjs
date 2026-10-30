@@ -123,7 +123,7 @@ function buildEpub({ items, method = 0, opfExtra = '' } = {}) {
 const {
   readZipIndex, readZipEntry, decodeEntities, xhtmlToParagraphs, xhtmlTitle,
   parseEpub, normalizeForMatch, textSimilarity, alignEpubChapters, alignParagraphs,
-  buildChapterParagraphs,
+  buildChapterParagraphs, EPUB_MATCH_FLOOR, EPUB_LEN_WEIGHT, EPUB_LEN_TAU, EPUB_LEN_GATE, EPUB_MIN_SIM,
 } = await import('./epub-import.mjs');
 
 // ------------------------------------------------ ZIP ----
@@ -353,6 +353,72 @@ section('alignParagraphs：等数 / EPUB 少 / EPUB 多 / 改写句');
   ok('重写幅度过大不跨槽错配', !crossed && a6.unmatchedEpub.length === a6.unmatchedSlots.length);
 }
 
+// ------------------------------------------------ 长度先验 ----
+// 长度先验 = 长度闸门（段长比超阈值直接否决）+ 长度加项（同长度给分），用于
+// 「同一原文的两次独立翻译」：措辞相似度低、但句子长短高度一致。
+// 默认关闭（lenWeight=0 / lenGate=0）——既有调用方（LG 对齐等）语义不变。
+section('alignParagraphs：长度先验（闸门 / 加项 / 短句 / 默认关闭）');
+{
+  // 真机语料（鼬先生和飞猫先生 ch92，站点旧译 vs EPUB 另一译本）：
+  // dice 0.196（< 旧下限 0.35，也 < 0.20），段长 26 vs 27（比 1.04）
+  const s1 = '负责处理这一切的大脑或许已经过载，我的记忆早已飞散殆尽。';
+  const e1 = '负责处理信息的脑子该不是过热了吧，我已经连记忆都一片空白。';
+  const LEN = { floor: EPUB_MATCH_FLOOR, lenWeight: EPUB_LEN_WEIGHT, lenTau: EPUB_LEN_TAU, lenGate: EPUB_LEN_GATE, minSim: EPUB_MIN_SIM };
+
+  const b1 = alignParagraphs([e1], [s1]);
+  ok('默认（无长度先验）低相似度不配', b1.pairs.length === 0);
+  const b2 = alignParagraphs([e1], [s1], { floor: 0.35, lenWeight: 0, lenGate: 0, minSim: 0 });
+  ok('显式 lenWeight:0 复现旧行为', b2.pairs.length === 0);
+
+  const c1 = alignParagraphs([e1], [s1], LEN);
+  ok('同长度 + 低相似度 → 长度加项后可配', c1.pairs.length === 1 && c1.sims['0:0'] === textSimilarity(e1, s1));
+  ok('sims 仍报原始相似度（不含长度加项）', Math.abs(c1.sims['0:0'] - 0.196) < 0.01);
+
+  // 等长但内容完全无关：文本证据 = 0，长度项（最多 0.25）撑不过 floor 0.32 → 不配
+  const s2 = '他把那本书放回书架上，然后走进了厨房。';
+  const e2 = '她说今天下午会去医院看望外婆的。';
+  ok('等长但内容无关不配（长度不能单独促成配对）', alignParagraphs([e2], [s2], LEN).pairs.length === 0);
+
+  // 相似度很高但段长差 2.5 倍（|ln| 0.93 > 闸门 0.8）→ 闸门否决；关掉闸门就能配上
+  const s3 = '我点点头，把书签夹进第三页，合上书本放在桌角。';
+  const e3 = '我点点头，把书签夹进第三页，合上书本放在桌角，然后站起来走到窗边，看着外面那些被雨打湿的树叶发呆，过了很久才回过身。';
+  ok('段长差超闸门否决（相似度 0.54 也不配）', alignParagraphs([e3], [s3], LEN).pairs.length === 0);
+  ok('关掉闸门同一对可配（证明是闸门挡的）', alignParagraphs([e3], [s3], { ...LEN, lenGate: 0 }).pairs.length === 1);
+
+  // 短句不吃长度加分：长度同样接近，但原文不同 → 仍不配（防「嗯？」↔「好。」这类乱锚）
+  ok('短句不出长度加分', alignParagraphs(['「好。」'], ['「嗯？」'], LEN).pairs.length === 0);
+  ok('短句完全相等仍配', alignParagraphs(['「嗯？」'], ['「嗯？」'], LEN).pairs.length === 1);
+}
+
+// ------------------------------------------------ 等段数强制 1:1 ----
+// 有精确锚点定住单调方向时，某一段（锚点之间 / 锚点外到章末）EPUB 段数与槽位数相等
+// ⇒ 按序 1:1 是唯一解。跨译本整段换措辞（相似度 0）靠这个救回来。
+section('alignParagraphs：等段数强制 1:1（有锚点才做）');
+{
+  const LEN = { floor: EPUB_MATCH_FLOOR, lenWeight: EPUB_LEN_WEIGHT, lenTau: EPUB_LEN_TAU, lenGate: EPUB_LEN_GATE, minSim: EPUB_MIN_SIM };
+  const epub = ['锚点句甲乙丙丁戊己庚辛', '风向标在屋檐下轻轻转动', '檐下的风铃响了一声'];
+  const site = ['锚点句甲乙丙丁戊己庚辛', '天差地别的另一句话', '第三种完全不同的表述'];
+
+  const forcedOff = alignParagraphs(epub, site, LEN);
+  ok('不开等段数强制：只有锚点配上', forcedOff.pairs.length === 1 && forcedOff.pairs[0][0] === 0);
+
+  const forced = alignParagraphs(epub, site, { ...LEN, forceEqualGaps: true });
+  ok('有锚点 + 等段数 → 按序 1:1 全配', eq(forced.pairs, [[0, 0], [1, 1], [2, 2]]));
+  ok('强制配对的 sims 仍是真实相似度（不含长度加项）', forced.sims['1:1'] < 0.2);
+
+  // 一个锚点都没有时不做：那等于纯按位置猜（4 vs 4 无关文本必须拒绝）
+  const noAnchor = alignParagraphs(['甲乙丙丁戊己庚辛壬', '乙丙丁戊己庚辛壬癸', '丙丁戊己庚辛壬癸子', '丁戊己庚辛壬癸子丑'], ['Completely unrelated alpha', 'Beta beta beta gamma', 'Gamma gamma gamma delta', 'Delta delta delta epsilon'], { ...LEN, forceEqualGaps: true });
+  ok('无锚点等段数不强制（不按位置猜）', noAnchor.pairs.length === 0);
+
+  // 端到端：等段数强制把「整段换措辞」的章从跳过变成可提交
+  const r12 = buildChapterParagraphs({
+    epubParas: ['锚点句甲乙丙丁戊己庚辛', '风向标在屋檐下轻轻转动', '檐下的风铃响了一声'],
+    jp: ['原文一', '原文二', '原文三'],
+    bridge: ['锚点句甲乙丙丁戊己庚辛', '天差地别的另一句话', '第三种完全不同的表述'],
+  });
+  ok('等段数强制 → 整章覆盖率 1 可提交', r12.status === 'ok' && r12.stats.matched === 3 && r12.stats.keptSite === 0);
+}
+
 // ------------------------------------------------ 铺位 ----
 section('buildChapterParagraphs：槽位铺回 / 空段模式 / 并段 / 拒绝');
 {
@@ -429,7 +495,7 @@ section('buildChapterParagraphs：槽位铺回 / 空段模式 / 并段 / 拒绝'
   ok('放行后长度与空模式合法', r7.paragraphsZh.length === 4);
 
   // 另一译本：同一日文原文的两次独立翻译，措辞不同（相似度 0.20~0.30）。
-  // 默认门槛 0.20 时整章仍能铺位；显式 floor 0.35（旧行为 / LG 对齐语义）仍保守跳过。
+  // 默认参数（floor 0.32 + 长度先验）下整章能铺位。
   // 回归：鼬先生和飞猫先生（站点旧译 vs EPUB 另一译本）曾因 0.35 只过 38/175 章。
   const paraJp = ['原文一', '原文二', '原文三'];
   const oldZh = ['其中之一，便是天生的容貌。', '那孩子成绩优秀，运动万能，和大家的交往也还算顺利。', '冲洗、晾干、梳理。'];
@@ -437,8 +503,21 @@ section('buildChapterParagraphs：槽位铺回 / 空段模式 / 并段 / 拒绝'
   const r8 = buildChapterParagraphs({ epubParas: otherZh, jp: paraJp, bridge: oldZh });
   ok('另一译本（相似度 0.2~0.3）默认门槛下仍可铺位', r8.status === 'ok' && r8.stats.matched === 3);
   ok('铺位内容来自 EPUB 新译本', eq(r8.paragraphsZh, otherZh));
-  const r9 = buildChapterParagraphs({ epubParas: otherZh, jp: paraJp, bridge: oldZh, floor: 0.35 });
-  ok('显式 floor 0.35 保持旧行为（跳过）', r9.status === 'skip' && /置信度不足/.test(r9.reason));
+  // floor 是「总分」门槛（相似度 + 长度加项），显式抬高仍然生效：1.0 谁也过不去
+  const r9 = buildChapterParagraphs({ epubParas: otherZh, jp: paraJp, bridge: oldZh, floor: 1.0 });
+  ok('显式 floor 1.0 仍然跳过', r9.status === 'skip' && /置信度不足/.test(r9.reason));
+
+  // 长度先验救回旧下限挡掉的真机章：dice 0.196 < 0.20，但段长 26 vs 27
+  const s1 = '负责处理这一切的大脑或许已经过载，我的记忆早已飞散殆尽。';
+  const e1 = '负责处理信息的脑子该不是过热了吧，我已经连记忆都一片空白。';
+  const r10 = buildChapterParagraphs({ epubParas: [e1], jp: ['原文一'], bridge: [s1] });
+  ok('低相似度同长度 → 长度先验后整章可提交', r10.status === 'ok' && r10.stats.matched === 1 && r10.stats.coverage === 1);
+  // 同一个「低相似度」对，若人为把旧下限语义恢复（floor 1.0 不可达不适用）→ 用长度闸门反证：
+  // 内容不同长度也不同（>闸门）的槽位不配，覆盖率不足 → 跳过
+  const s3 = '我点点头，把书签夹进第三页，合上书本放在桌角。';
+  const e3 = '我点点头，把书签夹进第三页，合上书本放在桌角，然后站起来走到窗边，看着外面那些被雨打湿的树叶发呆，过了很久才回过身。';
+  const r11 = buildChapterParagraphs({ epubParas: [e3], jp: ['原文一'], bridge: [s3] });
+  ok('段长差超闸门 → 不配 → 覆盖率不足跳过', r11.status === 'skip' && /置信度不足/.test(r11.reason));
 }
 
 // ------------------------------------------------ 端到端（prepareEpubImport + verifyImport 合同）----

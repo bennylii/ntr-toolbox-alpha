@@ -9,7 +9,8 @@
 // 本模块做四件事（纯函数为主，便于单测）：
 //   1) parseEpub：内存里解 ZIP（只用内置 zlib，不落盘、不解出整本），读 OPF/spine/nav，取每项的 <p> 段落；
 //   2) alignEpubChapters：按「分组锚点」（无 chapterId 的卷/分组项 ↔ EPUB 空正文项）把 EPUB 项与站点章对齐；
-//   3) alignParagraphs：章节内用「站点现有译文」当桥接文本，把 EPUB 段单调对齐到站点正文槽位；
+//   3) alignParagraphs：章节内用「站点现有译文」当桥接文本，把 EPUB 段单调对齐到站点正文槽位
+//      （精确锚点 + 锚点间带状 DP；Dice bigram + 可选的长度先验 / 等段数强制 1:1，见 alignParagraphs）；
 //   4) buildChapterParagraphs：铺回 N 个槽位（长度必须与站点原文一致、空/非空模式必须一致），并给出置信度。
 //
 // 铺位策略（buildChapterParagraphs）：
@@ -440,6 +441,19 @@ export function alignParagraphs(epubParas, slotTexts, opts = {}) {
   const floor = opts.floor === undefined ? 0.35 : opts.floor;
   const gap = opts.gap === undefined ? 0.30 : opts.gap;
   const maxCells = opts.maxCells === undefined ? 60000 : opts.maxCells;
+  // 长度先验（默认全关，既有调用方/既有语义不变；EPUB 铺位由 buildChapterParagraphs 显式开启）：
+  //   段长比 |ln((lenS+1)/(lenE+1))| —— 同一句的两次独立翻译，句子长短通常很接近；
+  //   而错位配对（隔了 2~3 句、跨对白与叙述）长度差往往很大。
+  //   lenWeight: 长度项权重（加在相似度上，参与 DP 打分）
+  //   lenTau:    长度项衰减尺度（差 1 个 ln 单位 → 乘 e^-4）
+  //   lenGate:   长度闸门，超过即认为不可能是同句（0 = 关闭）
+  //   minSim:    文本证据下限，低于它一律不配（防止 sim≈0 的配对仅靠长度蒙过去）
+  const lenWeight = opts.lenWeight === undefined ? 0 : opts.lenWeight;
+  const lenTau = opts.lenTau === undefined ? 0.25 : opts.lenTau;
+  const lenGate = opts.lenGate === undefined ? 0 : opts.lenGate;
+  const minSim = opts.minSim === undefined ? 0 : opts.minSim;
+  // 等段数强制 1:1（默认关闭）：有精确锚点时可省掉相似度判定，见 regionAlign
+  const forceEqualGaps = opts.forceEqualGaps === true;
 
   const normE = epubParas.map(normalizeForMatch);
   const normS = slotTexts.map(normalizeForMatch);
@@ -468,16 +482,20 @@ export function alignParagraphs(epubParas, slotTexts, opts = {}) {
     }
     return v;
   };
+  // 返回 { ok, sim, score }：ok=false 表示被长度闸门/短句规则否决，不参与 DP
   const matchSim = (i, j) => {
-    const s = sim(i, j);
     const a = normE[i];
     const b = normS[j];
     if (a.length < SHORT_MIN || b.length < SHORT_MIN) {
+      // 短句不吃长度加分（「嗯？」「诶？！」这类长度普遍接近，加了只会涨误配）
       const ka = keyOf(epubParas[i]);
       const kb = keyOf(slotTexts[j]);
-      return ka === kb ? 1 : 0;
+      return ka === kb ? { ok: true, sim: 1, score: 1 } : { ok: false, sim: 0, score: 0 };
     }
-    return s;
+    const ratio = Math.abs(Math.log((b.length + 1) / (a.length + 1)));
+    if (lenGate > 0 && ratio > lenGate) return { ok: false, sim: 0, score: 0 };
+    const s = sim(i, j);
+    return { ok: true, sim: s, score: s + lenWeight * Math.exp(-ratio / lenTau) };
   };
 
   // 1) 精确锚点：匹配键两边都只出现一次（避免重复短句乱锚），且按键长度 ≥ 2
@@ -528,6 +546,14 @@ export function alignParagraphs(epubParas, slotTexts, opts = {}) {
     const n = eTo - eFrom + 1;
     const m = sTo - sFrom + 1;
     if (n <= 0 || m <= 0) return;
+    // 等段数强制：这段（锚点之间 / 锚点到章首章末）EPUB 段数与槽位数完全相等，且本章至少有一个
+    // 精确锚点定住单调方向 —— 那么按序 1:1 是单调对齐的唯一解，不必再看相似度。
+    // 跨译本常常整段内容都换了措辞（逐句相似度 0，DP 一个都配不上），但段数一致，靠这个救回来。
+    // 整章一个锚点都没有时不做：那等于纯按位置猜。
+    if (forceEqualGaps && anchors.length > 0 && n === m) {
+      for (let k = 0; k < n; k += 1) pairs.push([eFrom + k, sFrom + k]);
+      return;
+    }
     if ((n + 1) * (m + 1) > maxCells) return;   // 区域太大 → 放弃匹配（宁可留空也不乱配）
     const w = m + 1;
     const F = new Float64Array((n + 1) * w);
@@ -538,9 +564,9 @@ export function alignParagraphs(epubParas, slotTexts, opts = {}) {
       for (let j = 1; j <= m; j += 1) {
         let best = -Infinity;
         let bp = 0;
-        const s = matchSim(eFrom + i - 1, sFrom + j - 1);
-        if (s >= floor) {
-          const v = F[(i - 1) * w + (j - 1)] + s;
+        const sc = matchSim(eFrom + i - 1, sFrom + j - 1);
+        if (sc.ok && sc.score >= floor && sc.sim >= minSim) {
+          const v = F[(i - 1) * w + (j - 1)] + sc.score;
           if (v > best) { best = v; bp = 1; }
         }
         const vE = F[(i - 1) * w + j] - gap;
@@ -578,19 +604,38 @@ export function alignParagraphs(epubParas, slotTexts, opts = {}) {
   const unmatchedSlots = [];
   for (let s = 0; s < nS; s += 1) if (!usedS.has(s)) unmatchedSlots.push(s);
   const sims = {};
-  for (const [e, s] of pairs) sims[`${e}:${s}`] = matchSim(e, s);
+  for (const [e, s] of pairs) {
+    // 诊断用的相似度：始终报真实 Dice（被闸门否决后又被等段数强制配上的对也要能看出证据强弱）
+    const m = matchSim(e, s);
+    sims[`${e}:${s}`] = m.sim > 0 ? m.sim : sim(e, s);
+  }
   return { pairs, unmatchedEpub, unmatchedSlots, sims };
 }
 
 // ------------------------------------------------ 铺位 ----
-// 段落匹配下限（EPUB 译文 ↔ 站点现有译文）。默认 0.20 而不是 0.35：
+// 段落匹配下限（EPUB 译文 ↔ 站点现有译文）。默认 0.32 而不是 0.35：
 // 同一本日文小说的两次独立翻译，逐句措辞不同（「其中之一，便是天生的容貌。」vs
 // 「其中一道，就是与生俱来的容貌。」相似度 0.27），0.35 会把大量正确同句判成配不上 →
 // 整章「对齐置信度不足」被跳过。实测 鼬先生和飞猫先生（175 章，站点旧译 vs EPUB 另一译本）：
 // floor 0.35 只有 38 章可提交；0.20 时抽样覆盖率 39%→66% / 47%→77% / 26%→60%，
 // 抽检 0.20~0.35 的低分对全部是正确同句。低于 0.15 开始出现跨句错配，故取 0.20。
-// 注意：alignParagraphs 的默认 floor 仍是 0.35（LG 对齐等调用方按原语义），只有 EPUB 铺位走这里。
-export const EPUB_MATCH_FLOOR = 0.20;
+// 2026-10 起这个下限是「相似度 + 长度加项」的总分（见 EPUB_LEN_*）：0.20 → 0.32，
+// 因为长度项最多加 0.25 分；纯靠长度（sim≈0）的配对由 EPUB_MIN_SIM 挡掉，
+// 所以「总分 ≥ 0.32 且 sim ≥ 0.05」等价于「文本证据 ≥ 0.07（完美等长时）」。
+// 注意：alignParagraphs 的默认 floor 仍是 0.35、长度先验默认关闭（LG 对齐等调用方按原语义），
+// 只有 EPUB 铺位走这里的参数。
+export const EPUB_MATCH_FLOOR = 0.32;
+// 长度先验（定参依据见 daemon/README.md「EPUB 对齐」）：
+//   真机语料（3 章 257 槽位，站点旧译 vs EPUB 另一译本）上 99 → 113 个槽位配上，
+//   其中「低文本证据（dice < 0.2）」的 8 对逐条核对全部是正确同句；
+//   把语料随机洗牌后重跑，低证据配对只有 4 对（与不加长度项的基线同级），说明不会随长度乱配。
+//   更激进的参数（w=0.30 / gate=0.6 / floor=0.30 / minSim=0）能到 127 槽位，
+//   但洗牌后低证据配对涨到 41 对、实际出现 `原来这就是大家都走过的必经之路` ⟷
+//   `可是，这种感觉…`（sim=0）这类错配，故不采用。
+export const EPUB_LEN_WEIGHT = 0.25;   // 长度项权重（≤ 1）
+export const EPUB_LEN_TAU = 0.25;      // 长度差衰减尺度
+export const EPUB_LEN_GATE = 0.80;     // 段长比闸门（|ln| ≤ 0.8，约 2.2 倍以内）
+export const EPUB_MIN_SIM = 0.05;      // 文本证据下限（防止纯长度配对）
 
 // jp:      站点原文段落数组（长度 = 站点要求的槽位数，含空段）
 // bridge:  站点该章现有译文数组（长度同 jp；缺失/为空 → 无法定位该槽位）
@@ -646,7 +691,11 @@ export function buildChapterParagraphs({ epubParas, jp, bridge, minCoverage = 0.
 
   // 451 章逐章对齐太慢时退回位置对齐的前提：先看数量——EPUB 段数与正文槽位数完全相等时
   // 桥接相似度只做抽查验证（低相似比例过高说明两者不是同一渲染来源，仍按模糊对齐走）。
-  const aligned = alignParagraphs(paras, slotTexts, { floor: floorOpt, gap });
+  const aligned = alignParagraphs(paras, slotTexts, {
+    floor: floorOpt, gap,
+    lenWeight: EPUB_LEN_WEIGHT, lenTau: EPUB_LEN_TAU, lenGate: EPUB_LEN_GATE, minSim: EPUB_MIN_SIM,
+    forceEqualGaps: true,
+  });
   const paragraphsZh = new Array(total).fill('');
   const slotOf = new Array(contentIdx.length).fill(-1);
   for (const [e, s] of aligned.pairs) {
