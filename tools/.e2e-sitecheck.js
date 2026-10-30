@@ -153,6 +153,29 @@ try {
   const d2 = await S.run({ silent: true, waitMs: 200 });
   check('补上描述后 → ok', statusOf(d2, 'workspace-items') === 'ok', detailOf(d2, 'workspace-items'));
 
+  // ---------- D2. 工作区任务条目：2026-10-30 新结构（.task-item + aria-label="章节翻译进度"） ----------
+  stage.innerHTML = '';
+  const mkWsCards = (withProgress) => {
+    for (let i = 0; i < 2; i++) {
+      const it = document.createElement('div');
+      it.className = 'task-item';
+      if (withProgress) {
+        const p = document.createElement('div');
+        p.setAttribute('role', 'progressbar');
+        p.setAttribute('aria-label', '章节翻译进度');
+        it.appendChild(p);
+      }
+      stage.appendChild(it);
+    }
+  };
+  mkWsCards(false);
+  const d3 = await S.run({ silent: true, waitMs: 200 });
+  check('新工作区卡片缺进度条 → warn', statusOf(d3, 'workspace-items') === 'warn', detailOf(d3, 'workspace-items'));
+  stage.innerHTML = ''; mkWsCards(true);
+  const d4 = await S.run({ silent: true, waitMs: 200 });
+  check('新工作区卡片带进度条 → ok', statusOf(d4, 'workspace-items') === 'ok', detailOf(d4, 'workspace-items'));
+  stage.innerHTML = '';
+
   // ---------- E. 存储类检查（site:true 强制，在 mock origin 上验证分支） ----------
   setLS('web-kit:session:v1', null); setLS('auth-v2', null); setLS('auth', null);
   setLS('workspace-gpt', null); setLS('workspace-gpt-pipeline', null);

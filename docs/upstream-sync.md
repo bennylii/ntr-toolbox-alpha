@@ -9,12 +9,12 @@
 | 项 | 值 |
 |---|---|
 | 上游仓库 | `https://github.com/auto-novel/auto-novel`（本地 clone `C:\Users\bennyli\auto-novel`，`upstream` 远端） |
-| 本次核对 commit | **`1975630d`**（`feat(web): 文库评论区增加冒充上传告示`；**站点已部署**——首页引用的 chunk 里 `gitCommit:1975630d…` 与 HEAD 一致，buildTime 2026-10-23） |
-| 抓取日期 | 2026-10-25（`git fetch upstream --prune`，走 6789 代理） |
-| 上一次核对 | `4f3f8e43`（2026-10-21） |
-| 增量 | 18 个提交；**契约面（`web/src/{api,domain,model,stores}`（api 仅评论两文件）、`server/src`、`packages/translator`）零相关变化**；非契约 67 文件（分页换 web-kit 组件、骨架屏、评论区迁移、web-kit 依赖搬家） |
-| 核对方式 | `git show upstream/main:<path>` 读内容，**不 merge、不改上游工作树**；`@novelia/web-kit` 按 pin 的 codeload tarball 读源码（注意：**已从 `auto-novel/auth#…&path:packages/web-kit` 换成独立仓库 `auto-novel/web-kit#c477d4e`**，仓库根即包根，源码在 `src/`） |
-| 本轮处置 | **两处 user.js 兼容修复**（列表分页双结构、统计 span 可选「百度」段，见下节 ③④）+ 文档/版本 alpha.11；daemon 代码零改动 |
+| 本次核对 commit | **`ef1deeeb`**（`fix(web): 修复登录恢复后分级筛选未更新`；**站点已部署**——`https://n.novelia.cc/assets/chunk-BQ4pSZTu.js` 里 `gitCommit:ef1deeeb2c62bd2bf63d37772f4e87368a9eaa70`） |
+| 抓取日期 | 2026-10-30（`git fetch upstream --prune`，走 6789 代理） |
+| 上一次核对 | `1975630d`（2026-10-25） |
+| 增量 | 33 个提交；**`server/src` 整目录零 diff**，`web/src/{api,model,stores,webKit.ts}` 零 diff；变化集中在 `web/src/pages/workspace/**`（工作区整体重写）与 web-kit pin |
+| 核对方式 | `git show upstream/main:<path>` 读内容，**不 merge、不改上游工作树**；`@novelia/web-kit` 按 pin 取 codeload tarball 比对源码（`c477d4e4` → `9c479ae7`，解包在 `%TEMP%\wk-pag\`） |
+| 本轮处置 | **一处 user.js 功能增强**（工作区任务卡改双结构识别，见下节 ①）；daemon 代码零改动；文档/测试同步 |
 
 ## 权威文件清单（站点契约的源头）
 
@@ -22,9 +22,64 @@
 |---|---|
 | HTTP 端点 | `web/src/api/{client,WebNovelApi,WenkuNovelApi}.ts`；服务端 `server/src/main/kotlin/api/Route*.kt` |
 | 导出文本格式 | `server/src/main/kotlin/infra/web/repository/makeTxt.kt`、`infra/wenku/repository/WenkuNovelVolumeRepository.kt` |
-| 工作区/任务数据 | `web/src/model/Translator.ts`、`web/src/stores/{key,useWorkspaceStore,workspaceJob}.ts` |
+| 工作区/任务数据 | `web/src/model/Translator.ts`、`web/src/stores/{key,useWorkspaceStore,workspaceJob}.ts`、`web/src/pages/workspace/{WorkspaceView.vue,useWorkspaceRuntime.ts,task/**,worker/**}` |
 | 术语表 | `web/src/model/Glossary.ts`、`web/src/components/NovelGlossaryEditor.vue`、服务端 `Route*Novel.kt` 的 `glossary` 路由 |
-| 认证 | `web/src/webKit.ts` + 外部包 `@novelia/web-kit`（来自 `auto-novel/auth`，源码不在本仓库；按 `web/package.json` 的 pin 取 `https://codeload.github.com/auto-novel/auth/tar.gz/<sha>` 解包读 `packages/web-kit/src/auth/session.ts`） |
+| 认证 | `web/src/webKit.ts` + 外部包 `@novelia/web-kit`（独立仓库 `auto-novel/web-kit`，仓库根即包根，源码在 `src/`；按 `web/package.json` 的 pin 取 `https://codeload.github.com/auto-novel/web-kit/tar.gz/<sha>` 解包读 `src/auth/session.ts`） |
+
+## 2026-10-30 核对结论（增量 33 提交，工作区前端整体重写，daemon 零改动）
+
+> 线上已部署 `ef1deeeb`。**契约面（5 条 HTTP / 上传 body / 导出格式 / 术语表 PUT / 401 分流 / 工作区存储键与形状 / 会话键）全部未变**；破坏点全在**工作区页面的 DOM**：naive-ui 结构被换成自绘任务卡。
+
+### ① 【中·已修】工作区页面重写：naive-ui 结构 → `.task-item` 自绘卡
+
+- 证据：新增 `web/src/pages/workspace/{WorkspaceView.vue,useWorkspaceRuntime.ts}` + `task/{TaskSection,TaskCard,TaskProgress,ChapterGrid,ChapterPreviewDialog,TaskLink}.vue` + `worker/{WorkerSection,WorkerCard}.vue`，`/workspace/gpt-pipeline` 与 `/workspace/sakura-pipeline` 都改用它；旧 `SakuraWorkspace.vue` 移到 `legacy/`（路由 `/workspace/sakura` 保留但标「待废弃」）。新页**不再引入 naive-ui 的 `n-list`/`n-thing`**：任务卡是 `<div class="task-item">`，动作按钮是 `WorkspaceActionButton`（`icon-only` 时**文案只在 `aria-label` 上**，`textContent` 为空），进度是 `role="progressbar" aria-label="章节翻译进度"`（`aria-valuenow`/`aria-valuemax`/`aria-valuetext`）。
+- 后果：user.js 里三处 DOM 依赖在新页失配——「自动重试」的 `.n-list-item` + `.n-thing-main__description`「未完成」判定与「重试未完成任务」按钮、「置顶重试任务」的 `.n-thing-header__extra`、WorkareaCheck 的 `workspace-items` 检查；「启动翻译器」的 `.n-list-item` 无效启动过滤也降级为不过滤。另外新页**不再渲染 records（`uncompletedJobs`）区块**，「未完成」这个概念在 UI 上已不存在。
+- 按钮文案改名：`重试未完成任务` → **`重试失败`**（仅 `hasFailedTasks` 时出现，一次重试全部失败章节，不再需要按条数连点）；新增 `清理已完成`、`更多任务操作`（下拉 `清空队列`）、`全部启动/全部停止`、`试译`。
+- ✅ 处置：user.js 新增 `TaskUtils.workspaceFlavor()` / `workspaceJobState()` / `workspaceUnfinishedCount()` / `findWorkspaceRetryButton()`，`clickTaskMoveToTop` 与「启动翻译器」过滤、SiteCheck 都改成**双结构**：
+  - `workspaceFlavor()`：有 `.task-item` → `pipeline`（新）；有 `.n-list-item` → `legacy`（老）；都没有 → `none`。
+  - `workspaceUnfinishedCount()`：`legacy` 仍按 `.n-thing-main__description` 含「未完成」计数；`pipeline` 按任务卡进度条 `aria-valuenow < aria-valuemax` 计数（卡片未渲染时回落 localStorage `jobs` 的 `finishAt`）。
+  - `findWorkspaceRetryButton()`：先找「重试未完成任务」（legacy），再找 `[aria-label="重试失败"]`——**优先取不在 `.task-item` 里的那个**（区段级批量按钮，一次点击覆盖全部失败任务；卡内同名按钮是单任务级）。
+  - 点法：`pipeline` 每轮只点 1 下（批量语义），`legacy` 保持按未完成条目数连点（旧语义不变）。
+  - 置顶：新页认 `.task-item [aria-label="移至队首"]`，旧页仍是 `.n-thing-header__extra` 第一个按钮，语义一致（从最后一个往前数）。
+  - SiteCheck `workspace-items`：新结构检查 `.task-item` 里有没有 `[aria-label="章节翻译进度"]`，旧结构检查 `.n-thing-main__description`，两者各自给 ok/warn。
+- 测试：`.e2e-auto-retry.js` 17→**21**（新增「新结构」段：`.task-item` + 进度条 + 区段级「重试失败」只点 1 下、置顶按未完成数点、无失败按钮时不推进计数但重启仍触发、`aria-label="停止"` 也抑制 retry）、`.e2e-sitecheck.js` 36→**38**（新结构有/无进度条各一项）、`.e2e-translator-mgmt.js` 21→**23**（`.task-item` 卡片的无效启动跳过）。
+
+### ② 【核对通过】契约面零 diff，daemon 无需改
+
+- 证据：`git diff --stat 1975630d..upstream/main -- server/src web/src/api web/src/model web/src/stores web/src/webKit.ts` **输出为空**（`server/src` 整目录、`web/src/api/{client,WebNovelApi,WenkuNovelApi}.ts`、`model/{Translator,Glossary}.ts`、`stores/{key,useWorkspaceStore,workspaceJob}.ts`、`webKit.ts` 全 same）。
+- 覆盖含义：5 条契约（translate-v2 / chapter-task / 章节上传 / `/file` 导出 / 术语表 PUT）、上传 body `{glossaryId, paragraphsZh, sakuraVersion}`、`makeTxt.kt` 导出格式、401 分流判据、工作区存储键（`workspace-gpt` / `workspace-gpt-pipeline` / `workspace-sakura`）、`TranslateJob` 形状（`task/description/createAt/finishAt/progress{finished,error,total}`）、`uncompletedJobs`（`useWorkspaceStore.ts` 注释写明「为了兼容性」仍保留）**全部未变**。
+- 详情页统计文案 `WebTranslate.vue:157` 仍是「总计 / 有道 / GPT / Sakura」（无百度），与现有可选组 `statsRe` 一致。
+
+### ③ 【核对通过】web-kit pin `c477d4e4` → `9c479ae7`，会话键/形状未变
+
+- 证据：按 codeload tarball 比对两个 pin 的 `src/`：`auth/session.ts` **逐字零 diff**（`SESSION_STORAGE_KEY='web-kit:session:v1'`、`StoredSession={token,adminMode}`）、`src/api/*` 零 diff；唯一改动是 `auth/whoami.ts` 把 `roleLabels` 改成 `Object.freeze`（内部重构）。
+- 我们：`readSiteToken()` / `SITE_SESSION_SOURCES` 三键回落链**不动**。
+
+### ④ 【记录】列表页：条目容器未变，分页仍是 XPagination
+
+- `NovelListWeb.vue` 零 diff（`n-list-item` 仍在）；`WebNovelList.vue` 换用 `XEmpty/XError/XPagination/XSeparator`、列表容器加 `role="region" aria-label="网络小说列表"`，分页上下各一处，翻页加载期用 `(previous)` 保留旧 `pageCount` 不卸载。
+- 我们：`SitePagination`（先 `.n-pagination` 再 `nav[aria-label="分页"]`）与半年前的加固继续命中——`PaginationRoot → nav[aria-label="分页"]`（`rootAttrs()` 透传，`reservedAttrs` 不含该属性）、上一页/下一页是 `XButton`（文案在 `<span class="hidden sm:inline">` 里，`textContent` 仍含中文；新 pin 还补了中文 `aria-label`）、禁用是原生 `disabled`。**无需改代码**。
+- 注意新 pin 的 `XButton` 语义微调：`loading-auto` 期间 `disabled` + `aria-busy`、`onClick` 被 `await`；`icon-size` 加载态不渲染文本。按 `textContent` 找按钮时优先 `aria-label` 兜底（本轮新增的选择器都已改用 `aria-label`）。
+
+### ⑤ 【记录】`packages/` 变化：无影响（crawler 有收益）
+
+- `packages/translator`：只有 `translation_pipeline.ts`（`highWaterMark:'auto'`）、`segment/segment_queue.ts`（`setHighWaterMark`）、`types.ts`（接口加方法）——daemon 自建管线，**无关**；`package.json` 未变。
+- `packages/crawler`：只有 `src/web/alphapolis.ts` 增加 `isPublic === false` 过滤（锁定话跳过、不阻断后续免费话）+ fixture/测试。daemon 动态加载该包，属**收益**；但本地 clone 仍在 `1975630d`，需自行 `git -C C:\Users\bennyli\auto-novel pull` 才吃到（本仓库不复制其源码）。
+
+### ⑥ 【记录】路由与「/workspace/toolbox」
+
+- `/workspace` → `/workspace/sakura-pipeline`；`/workspace/gpt` → `/workspace/gpt-pipeline`（均未变）；`/workspace/sakura` 指 `legacy/SakuraWorkspace.vue`（待废弃）；`/workspace/toolbox` 路径不变但标题改「处理」、组件换 `pages/toolbox/process/ProcessView.vue` —— user.js 与 daemon **均未引用**该路径。
+
+### ⑦ 版本与验证
+
+- 版本 bump 见 `CHANGELOG.md`；`node tools/.gen-dev.mjs` 已重建。
+- 回归：`.e2e-auto-retry` 21/21、`.e2e-sitecheck` 38/38、`.e2e-translator-mgmt` 23/23、`.e2e-fill-paginate` 24/24、`.e2e-storage-utils` 8/8、`.e2e-collect-tasks` 16/16、`.e2e-workspace-backup` 53/53、`.e2e-daemon-sync` 52/52（需先起 7343 stub）、`.e2e-panel-basics` 30/30、`engine-test` 98/0。
+- **真机只读验证（2026-10-30，9333 测试 profile，dev 构建 sha256 与 TM 存储一致 `dffd0d4f…`）**：
+  - `/workspace/gpt-pipeline`（线上 `ef1deeeb`）：面板显示 `v0.8.0-alpha.16`；当前账号队列为空（`workspace-gpt.jobs = []`），页面无 `.task-item`，SiteCheck `workspace-items` 报 `info`「没看到任务条目」——符合预期（不算变动）。
+  - 线上 chunk 核对（`chunk-BQ4pSZTu.js`，即部署产物）：`task-item`、`章节翻译进度`、`重试失败`、`移至队首` **字符串全部在位**，`n-thing-main__description` 不在（新页已不引用）→ 本轮新增选择器在线上确实命中。
+  - `/workspace/sakura`（legacy）：`.n-list-item` = 3（翻译器）、`.n-thing-main__description` 均在、`重试未完成任务` 按钮在位 → legacy 分支未被误伤；SiteCheck 无 warn。
+  - 未做：真机造真实任务来点「重试失败」/「移至队首」属**写操作**（会把任务真排进站点队列），按规矩只做只读核对；这两条路径由 `.e2e-auto-retry.js` 的 J 段（mock 页面渲染同结构）覆盖。
+
 
 ## 2026-10-25 核对结论（增量 18 提交，两处 user.js 兼容修复，daemon 零改动）
 
@@ -281,6 +336,9 @@
 - **旧 GPT 仓成为孤儿键**：上游不再有页面维护 `workspace-gpt.workers`，但键本身仍被 pipeline 复用为任务队列。我们只保留它、不主动删除；其中的 `workers` 只能通过「合并旧工作区翻译器」手动迁移。若用户从不清，键会一直留着（无害，最多几 KB）。
 - **旧备份里的 GPT 翻译器被忽略**：v1 备份格式不变，但 `gpt.workers` 不再导入，只给提示；需要迁移时必须用模块。这样避免「恢复一份旧备份」把已退役的翻译器又悄悄写回新仓。
 - **pipeline 页 DOM 无浏览器级覆盖**：mock 没有 `/workspace/gpt-pipeline` 页面，`keysForPath` 的双仓分写只有 API 级用例（`.e2e-workspace-backup.js` B0）；真机验证靠 `tools/.probe-wb-live.js`（已改到 `/workspace/gpt-pipeline`，workers 写 pipeline、jobs 写 `workspace-gpt`）。
+- **工作区两套 DOM 会长期共存**：新页（`*-pipeline`）是 `.task-item` + `aria-label` 自绘卡，老页（`/workspace/sakura`，上游标「待废弃」）仍是 naive-ui。凡是按工作区 DOM 做判断的功能，必须两个分支都写（`TaskUtils.workspaceFlavor()` 已封装），**别只测一条**。上游一旦真删 legacy 页，`legacy` 分支可整段删；只要有 `.task-item` 就优先走新分支。
+- **新页没有 records 区块**：`uncompletedJobs` 仍写进 localStorage（daemon 同步还在用），但页面不再渲染，所以「未完成条目」这个概念在新 UI 只能按任务卡进度条 / `jobs.finishAt` 推断——不要试图在新页找「未完成」字样。
+- **新页的 icon-only 按钮拿不到文案**：`WorkspaceActionButton` 在 `icon-only` 时只把文案写进 `aria-label`，`textContent` 为空；按文字找按钮一律加 `[aria-label="…"]` 回落（本轮新增的 `重试失败`/`移至队首` 选择器都是这么写的）。
 
 ## 下次同步怎么做
 

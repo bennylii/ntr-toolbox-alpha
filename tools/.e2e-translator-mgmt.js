@@ -156,6 +156,31 @@ try {
     check('启动翻译器：最多启动=2 → 只点前两个有效按钮', clicked.length === 2 && clicked[0] === b1 && clicked[1] === b2, clicked.length);
     check('启动翻译器：带 TypeError 的条目被跳过', !clicked.includes(bErr), clicked.length);
     check('启动翻译器：第三个有效按钮未被点（上限）', !clicked.includes(b3), clicked.length);
+
+    // ---------- D2. 新工作区结构（2026-10-30 .task-item 任务卡）也要能跳过无效启动 ----------
+    stage.innerHTML = '';
+    clicked.length = 0;
+    const mkCard = (withError) => {
+        const item = document.createElement('div');
+        item.className = 'task-item';
+        const b = document.createElement('button');
+        b.textContent = '启动';
+        b.addEventListener('click', () => clicked.push(b));
+        item.appendChild(b);
+        if (withError) {
+            const err = document.createElement('div');
+            err.textContent = 'TypeError: Failed to fetch';
+            item.appendChild(err);
+        }
+        stage.appendChild(item);
+        return b;
+    };
+    const c1 = mkCard(false), cErr = mkCard(true), c2 = mkCard(false);
+    run('启动翻译器');
+    await sleep(500);
+    check('新结构（.task-item）：最多启动=2 → 点前两个有效按钮', clicked.length === 2 && clicked[0] === c1 && clicked[1] === c2, clicked.length);
+    check('新结构（.task-item）：带 TypeError 的卡片被跳过', !clicked.includes(cErr), clicked.length);
+    stage.innerHTML = '';
 } catch (e) {
     out.errors.push('fatal: ' + (e && (e.stack || e.message || e)));
 } finally {

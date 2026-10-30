@@ -2,6 +2,33 @@
 
 All notable changes 按版本记录；版本号跟随油猴脚本 `@version`。
 
+## 未发布（daemon + user.js v0.8.0-alpha.16）
+
+上游同步 `1975630d → ef1deeeb`（33 提交，**线上已部署**；结论见 `docs/upstream-sync.md`）。契约面（`server/src`、`web/src/{api,model,stores,webKit.ts}`）零 diff、web-kit pin 换版后会话键未变——**daemon 代码零改动（仅版本号）**；站点前端把两个 pipeline 工作区整体重写，user.js 的工作区 DOM 依赖需要双结构适配。
+
+### 兼容性修复（user.js）
+
+- **工作区页面重写：naive-ui → `.task-item` 自绘卡**（`/workspace/{gpt,sakura}-pipeline` 都改走新 `WorkspaceView`，旧 `SakuraWorkspace` 移到 `legacy/`，只剩 `/workspace/sakura` 还在用 naive-ui）。新页没有 `.n-list-item` / `.n-thing-main__description` / `.n-thing-header__extra`，任务卡是 `div.task-item`、按钮文案在 `aria-label` 上、进度是 `role="progressbar" aria-label="章节翻译进度"`；重试按钮从「重试未完成任务」改成「重试失败」，且新页**不再渲染 records（`uncompletedJobs`）区块**。修复前「自动重试」在新页完全静默 no-op、置顶失效、SiteCheck 恒报 warn。
+  - 新增 `TaskUtils.workspaceFlavor()` / `workspaceJobState()` / `workspaceUnfinishedCount()` / `findWorkspaceRetryButton()`：`pipeline` / `legacy` / `none` 三分支；未完成数在新页按任务卡进度条 `aria-valuenow < aria-valuemax` 计（卡片未渲染时回落 `jobs[]`：无 `finishAt` 且 `progress.finished < progress.total`），在旧页仍按「未完成」文案计。
+  - 「自动重试」：新页每轮只点 1 下区段级「重试失败」（一次覆盖全部失败章节，不再按条数连点——旧页仍是连点语义）；置顶新页认 `.task-item [aria-label="移至队首"]`，旧页仍是 `.n-thing-header__extra`。
+  - 「启动翻译器」的无效启动过滤（`TypeError: Failed to fetch`）同时认 `.task-item` 卡片。
+  - SiteCheck「工作区任务条目」：新结构检查任务卡里有没有章节进度条，旧结构检查 `.n-thing-main__description`，各自给 ok/warn；没有任务条目时仍是「没看到任务条目」（info，不算变动）。
+
+### 测试
+
+- `.e2e-auto-retry.js` 17→**21/21**（新增新结构段：`.task-item` + 进度条 → 区段级「重试失败」只点 1 下 / 置顶按未完成数点 / 无失败按钮时不推进计数但重启仍触发 / `aria-label="停止"` 也能抑制 retry；旧结构用例全部保留）。
+- `.e2e-sitecheck.js` 36→**38/38**（新结构：卡片缺进度条 → warn、补上 → ok；旧结构 warn/ok 用例保留）。
+- `.e2e-translator-mgmt.js` 21→**23/23**（`.task-item` 卡片的无效启动跳过与上限）。
+- 回归：`engine-test` 98/0、`.e2e-fill-paginate` 24/24、`.e2e-storage-utils` 8/8、`.e2e-collect-tasks` 16/16、`.e2e-workspace-backup` 53/53、`.e2e-panel-basics` 30/30、`.e2e-daemon-sync` 52/52（需先起 7343 stub）。
+- 探针 `tools/.an-mem-report.js` 的 DOM 行数同时数 `.n-list-item` 与 `.task-item`（新页不再渲染 records，价值主要在 localStorage 体积本身）。
+
+### 文档/版本
+
+- `docs/upstream-sync.md` 基线换 `ef1deeeb`（2026-10-30）+ 新增本轮小节（工作区重写 / 契约零 diff / web-kit pin 核对 / packages 变化 / 路由 / 版本与验证）；「遗留风险」新增四条工作区双结构约定。
+- `AGENTS.md` 已知陷阱新增「工作区两套 DOM 长期共存 / 新页没有 records / icon-only 按钮只有 `aria-label`」。
+- user.js 与 daemon `version.mjs` 对齐 `v0.8.0-alpha.16`；`node tools/.gen-dev.mjs` 已重建。
+- **真机只读验证通过**（9333 测试 profile，TM 存储 sha256 = dev 构建）：线上 `chunk-BQ4pSZTu.js` 里 `task-item` / `章节翻译进度` / `重试失败` / `移至队首` 全部在位、`n-thing-main__description` 已不在；`/workspace/gpt-pipeline` 面板版本 `v0.8.0-alpha.16`、空队列时 SiteCheck 报 `info` 不算变动；`/workspace/sakura` 仍是 `.n-list-item`×3 + `重试未完成任务`，legacy 分支未误伤。造真实任务去点「重试失败 / 移至队首」属写操作，按规矩不做，改由 `.e2e-auto-retry` J 段覆盖。
+
 ## 未发布（daemon v0.8.0-alpha.15）
 
 本轮只改 daemon（油猴脚本未改）：Agent 新增 **`sync_source`** 写工具（官方爬虫同步源站原文）。

@@ -33,7 +33,9 @@
   - 总未完成 0 → `[]`；任务数 = min(⌊总未完成/chapterLimit⌋, jobLimit)，若 ≤0 且有未完成 → jobLimit；块大小 = ⌈总未完成/任务数⌉；
   - 按 undone 降序逐本切（normal 起点 = total-undone，否则 0），全局计数到 jobLimit 即止。
 - `assignTasksStatic(novels, parts, mode)`：逐本 undone（normal：`total-(sakura??gpt)`，可为负 → ≤0 跳过）；块大小 ⌈undone/parts⌉，起点 normal=total-undone 否则 0；i=0..parts-1，块起点 ≥ 本末尾则跳过，末块的终点一律 = 本的终点。
-- `clickTaskMoveToTop(count, reserve=true)`：取页面 `.n-thing-header__extra`，reserve 时**从最后一个往前**取第 i 个，点它内部第一个 button（无按钮跳过）。
+- `clickTaskMoveToTop(count, reserve=true)`：**两套工作区 DOM 都认**（2026-10-30 上游重写）——新页取 `.task-item [aria-label="移至队首"]`（icon-only，文案只在 aria-label），旧页取 `.n-thing-header__extra` 内部第一个 button；reserve 时**从最后一个往前**取第 i 个（无按钮跳过）。
+- `workspaceFlavor()`：`.task-item` → `'pipeline'`（新页 `/workspace/{gpt,sakura}-pipeline`）；否则 `.n-list-item` → `'legacy'`（只剩 `/workspace/sakura`）；都没有 → `'none'`。
+- `workspaceJobState()`：按 `keysForPath(pathname)` 读 `jobs` 仓，返回 `{jobs, records}`（非工作区页 / 解析失败 → `null` / 空数组）。
 - `clickButtons(name='')`：页面全部 button，`name===''` 或 textContent includes(name) 时派发可冒泡 click。
 
 ## 5. StorageUtils（全部静态；数据键与站点工作区约定对齐）

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NTR Toolbox Alpha
 // @namespace    https://github.com/bennylii
-// @version      v0.8.0-alpha.11
+// @version      v0.8.0-alpha.16
 // @author       bennylii
 // @description  ToolBox for novel translation sites, with an AI glossary pipeline (alpha)
 // @match        https://books.fishhawk.top/*
@@ -21,7 +21,7 @@
     window._NTRToolBoxInstance = true;
 
     const CONFIG_VERSION = 23;
-    const VERSION = 'v0.8.0-alpha.11';
+    const VERSION = 'v0.8.0-alpha.16';
     const CONFIG_STORAGE_KEY = 'NTR_ToolBox_Config';
     const IS_MOBILE = /Mobi|Android/i.test(navigator.userAgent);
     const domainAllowed = (location.hostname === 'books.fishhawk.top' || location.hostname === 'books1.fishhawk.top' || location.hostname === 'n.novelia.cc');
@@ -276,7 +276,8 @@
 
             const targets = [...document.querySelectorAll('button')].filter((btn) => {
                 if (!auto && noEmptyLaunch) return true;
-                const listItem = btn.closest('.n-list-item');
+                // 2026-10-30 工作区重写：任务卡从 naive-ui 的 .n-list-item 换成 .task-item，两个都认
+                const listItem = btn.closest('.n-list-item') || btn.closest('.task-item');
                 if (listItem) {
                     // 自动模式跳过已报网络错误的条目
                     return ![...listItem.querySelectorAll('div')]
@@ -824,28 +825,37 @@
                 document.addEventListener('click', this._boundClickHandler);
             }
 
-            const listItems = document.querySelectorAll('.n-list-item');
-            const unfinished = [...listItems].filter((item) => {
-                const desc = item.querySelector('.n-thing-main__description');
-                return desc && desc.textContent.includes('未完成');
-            });
+            const flavor = TaskUtils.workspaceFlavor();
+            const unfinishedCount = TaskUtils.workspaceUnfinishedCount();
 
             const retryTasks = async (attempts) => {
-                // 有任务在跑（页面存在文案全等『停止』的按钮）时不插手
-                const hasStop = [...document.querySelectorAll('button')].some((b) => b.textContent === '停止');
+                // 有任务在跑（页面存在『停止』按钮）时不插手。文案取 textContent 或 aria-label——
+                // 新工作区的 WorkspaceActionButton 带 loading-auto，加载态只渲图标、文案只在 aria-label 上。
+                // 别把「全部停止」算进来（它一直渲染，没在跑时只是 disabled）。
+                const hasStop = [...document.querySelectorAll('button')].some((b) => {
+                    const text = (b.textContent || '').trim();
+                    return text === '停止' || b.getAttribute('aria-label') === '停止';
+                });
                 if (hasStop) return attempts;
-                const retryBtn = [...document.querySelectorAll('button')].find((b) => b.textContent.includes('重试未完成任务'));
-                if (!retryBtn) return attempts;
-                for (let i = 0; i < Math.min(unfinished.length, listItems.length); i++) {
+                const retryBtn = TaskUtils.findWorkspaceRetryButton();
+                if (!retryBtn || retryBtn.disabled) return attempts;
+                if (flavor === 'pipeline') {
+                    // 新工作区：区段级「重试失败」一次就把所有失败章节重新排上，点一下即可
                     retryBtn.click();
+                } else {
+                    // 旧工作区（/workspace/sakura legacy）：按未完成条目数连点
+                    const listItems = document.querySelectorAll('.n-list-item');
+                    for (let i = 0; i < Math.min(unfinishedCount, listItems.length); i++) {
+                        retryBtn.click();
+                    }
                 }
                 if (moveToTop) {
-                    TaskUtils.clickTaskMoveToTop(unfinished.length);
+                    TaskUtils.clickTaskMoveToTop(unfinishedCount);
                 }
                 return attempts + 1;
             };
 
-            if (unfinished.length > 0 && this._attempts < maxAttempts) {
+            if (unfinishedCount > 0 && this._attempts < maxAttempts) {
                 this._attempts = await retryTasks(this._attempts);
                 script.delay(10);
                 // 即使 retry 按钮不存在，只要页上有未完成条目，每轮也会触发一次「启动翻译器」
@@ -2924,8 +2934,90 @@
             return result;
         }
 
-        // 置顶按钮：reserve 时从最后一个 extra 往前数
+        // 工作区任务卡有两种 DOM（2026-10-30 上游把 GPT/Sakura 工作区重写成 WorkspaceView）：
+        //   旧：naive-ui 的 .n-list-item + .n-thing-*（现在只剩 /workspace/sakura 的 legacy 页还在用）
+        //   新：.task-item 任务卡 + 胶囊按钮（文案在 aria-label 上），进度条 role=progressbar aria-label="章节翻译进度"
+        // 「未完成」判定/重试/置顶两个分支都要认，别删任一回落。
+        static workspaceFlavor() {
+            if (document.querySelector('.task-item')) return 'pipeline';
+            if (document.querySelector('.n-list-item')) return 'legacy';
+            return 'none';
+        }
+
+        // 站点工作区 localStorage 里的 jobs / uncompletedJobs（键随页面走，非工作区页返回 null）
+        static workspaceJobState() {
+            const keys = StorageUtils.keysForPath(window.location.pathname);
+            if (!keys) return null;
+            let data = null;
+            try {
+                const raw = localStorage.getItem(keys.jobs);
+                data = raw ? JSON.parse(raw) : null;
+            } catch (e) {
+                data = null;
+            }
+            return {
+                jobs: data && Array.isArray(data.jobs) ? data.jobs : [],
+                records: data && Array.isArray(data.uncompletedJobs) ? data.uncompletedJobs : [],
+            };
+        }
+
+        // 未完成任务数：旧版按条目描述文案判定；新版任务卡不再写「未完成」（也没有记录区），
+        // 改按任务卡进度条 aria-valuenow/aria-valuemax 判定，卡片还没渲染时回落 localStorage 的 finishAt。
+        static workspaceUnfinishedCount() {
+            const flavor = TaskUtils.workspaceFlavor();
+            if (flavor === 'legacy') {
+                return [...document.querySelectorAll('.n-list-item')].filter((item) => {
+                    const desc = item.querySelector('.n-thing-main__description');
+                    return desc && desc.textContent.includes('未完成');
+                }).length;
+            }
+            if (flavor === 'pipeline') {
+                const cards = [...document.querySelectorAll('.task-item')];
+                if (cards.length) {
+                    return cards.filter((card) => {
+                        const bar = card.querySelector('[aria-label="章节翻译进度"]');
+                        if (!bar) return true;
+                        const now = Number(bar.getAttribute('aria-valuenow'));
+                        const max = Number(bar.getAttribute('aria-valuemax'));
+                        return !(max > 0 && now >= max);
+                    }).length;
+                }
+                const state = TaskUtils.workspaceJobState();
+                if (!state) return 0;
+                // 上游 getNextJob 的完成判定：有 finishAt，或 progress 已满
+                return state.jobs.filter((job) => {
+                    if (!job || job.finishAt) return false;
+                    const p = job.progress;
+                    return !(p && p.total > 0 && p.finished >= p.total);
+                }).length;
+            }
+            return 0;
+        }
+
+        // 重试按钮：旧版「重试未完成任务」（按未完成条目数连点）；
+        // 新版是区段级「重试失败」（一次重试全部失败章节，点一下就够），只在存在失败章节时渲染。
+        static findWorkspaceRetryButton() {
+            const legacy = [...document.querySelectorAll('button')]
+                .find((btn) => btn.textContent.includes('重试未完成任务'));
+            if (legacy) return legacy;
+            // 新工作区里任务卡上还有单卡的「重试失败」（icon-only，只有 aria-label），优先取区段级那个
+            const modern = [...document.querySelectorAll('[aria-label="重试失败"]')];
+            return modern.find((btn) => !btn.closest('.task-item')) || modern[0] || null;
+        }
+
+        // 置顶按钮：新版每张卡一个「移至队首」胶囊；旧版是 .n-thing-header__extra 里第一个按钮。
+        // reserve 时从最后一个往前数（两种结构语义一致：先把靠后的任务搬到队首，最终顺序不倒）。
         static async clickTaskMoveToTop(count, reserve = true) {
+            const chips = [...document.querySelectorAll('.task-item [aria-label="移至队首"]')];
+            if (chips.length) {
+                for (let i = 0; i < Math.min(count, chips.length); i++) {
+                    const button = chips[reserve ? (chips.length - i - 1) : i];
+                    if (button && !button.disabled) {
+                        button.click();
+                    }
+                }
+                return;
+            }
             const extras = document.querySelectorAll('.n-thing-header__extra');
             for (let i = 0; i < count; i++) {
                 const container = extras[reserve ? (extras.length - i - 1) : i];
@@ -3120,12 +3212,21 @@
             {
                 id: 'workspace-items', name: '工作区任务条目', path: (p) => p.startsWith('/workspace'),
                 run: async (ctx) => {
-                    await ctx.wait(() => document.querySelectorAll('.n-list-item').length > 0);
+                    // 2026-10-30 上游重写工作区：GPT/Sakura pipeline 页从 naive-ui（.n-list-item/.n-thing-*）
+                    // 换成 .task-item 任务卡 + 胶囊按钮（文案在 aria-label）；只有 /workspace/sakura 的 legacy 页还用旧结构。
+                    await ctx.wait(() => !!document.querySelector('.task-item, .n-list-item'));
+                    const pipeline = [...document.querySelectorAll('.task-item')];
+                    if (pipeline.length > 0) {
+                        const withProgress = pipeline.filter((it) => it.querySelector('[aria-label="章节翻译进度"]'));
+                        return withProgress.length > 0
+                            ? { status: 'ok', detail: `${pipeline.length} 张任务卡（新工作区结构），进度条/操作按钮在位` }
+                            : { status: 'warn', detail: '找到 .task-item 但里面没有 aria-label="章节翻译进度"（进度/自动重试定位可能失灵）' };
+                    }
                     const items = [...document.querySelectorAll('.n-list-item')];
                     if (items.length === 0) return { status: 'info', detail: '没看到任务条目（可能没有任务）' };
                     const withDesc = items.some((it) => it.querySelector('.n-thing-main__description'));
                     return withDesc
-                        ? { status: 'ok', detail: `${items.length} 个条目，含 .n-thing-main__description` }
+                        ? { status: 'ok', detail: `${items.length} 个条目（旧结构），含 .n-thing-main__description` }
                         : { status: 'warn', detail: '条目里找不到 .n-thing-main__description（「未完成」判定/自动重试会失灵）' };
                 },
             },

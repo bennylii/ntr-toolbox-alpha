@@ -18,7 +18,7 @@
 
 ## 3. 启动翻译器（whitelist `/workspace`）
 设置 延迟间隔(number,50)/最多启动(number,999)/避免无效启动(boolean,true)/排除(string,'本机,AutoDL')/bind。run（auto 参数 = runModule 传入的 true）：
-- 候选按钮 = 页面全部 button；`!auto && 避免无效启动` → 全收；否则在 `.n-list-item` 内的按钮：所在条目含文案 `TypeError: Failed to fetch` 的 div → 剔除；不在列表条目内的 → 收。
+- 候选按钮 = 页面全部 button；`!auto && 避免无效启动` → 全收；否则在条目容器内的按钮：容器 = `closest('.n-list-item')` **或** `closest('.task-item')`（2026-10-30 新工作区改用后者）；所在条目含文案 `TypeError: Failed to fetch` 的 div → 剔除；不在条目容器内的 → 收。
 - 逐个点 textContent 含『启动』的按钮（点后等 延迟间隔 ms），计满 最多启动 停。
 - 避免无效启动开：每轮数『停止』按钮数（**基线从不更新**），数不动 → emptyCheck++，>3 → 提前停（即最多走 4 轮）。
 - 注意：『排除』设置**从未被使用**（历史遗留）；『启动翻译器』的点击目标是站点的启动按钮，本脚本不负责后续。
@@ -41,10 +41,11 @@
 1. 1s 节流（`_lastRun/_interval`）。
 2. maxAttempts = 设置||99；relaunch = 重启翻译器（**布尔直读**）；moveToTop = 置顶重试任务。
 3. 惰性绑一次 document click 监听：目标是 `<button>`（大小写不敏感）→ `_attempts` 清零（用户在亲自操作 = 重新给满预算；模块自己每轮点 retry 按钮也会触发清零，但轮次进度由轮次入参承载，不受影响）。
-4. 扫 `.n-list-item` 中 `.n-thing-main__description` 文案含『未完成』的条目。
+4. 未完成数：`TaskUtils.workspaceFlavor()` 判结构——`legacy` 扫 `.n-list-item` 中 `.n-thing-main__description` 文案含『未完成』的条目；`pipeline`（2026-10-30 新工作区）按任务卡 `.task-item` 进度条 `aria-valuenow < aria-valuemax` 计数，卡片未渲染时回落 `TaskUtils.workspaceJobState().jobs`（无 `finishAt` 且 `progress.finished < progress.total` 的条数）。新页没有 records 区块，页面上不存在「未完成」字样。
 5. 有未完成且 `_attempts < maxAttempts`：
    - 页面有 textContent **全等**『停止』的按钮 → 什么都不做；
-   - 否则点第一个 textContent 含『重试未完成任务』的按钮 `min(unfinished, listItems)` 次；置顶开 → `TaskUtils.clickTaskMoveToTop(unfinished.length)`；点了 retry 才 `_attempts++`；
+   - 重试按钮（`TaskUtils.findWorkspaceRetryButton()`）：先找 textContent 含『重试未完成任务』的（legacy），再找 `[aria-label="重试失败"]`（新页，优先取不在 `.task-item` 里的区段级那个）；找不到或 disabled → 不点。
+   - 点法：新页每轮只点 **1 下**（区段级一次覆盖全部失败章节）；旧页点 `min(unfinished, listItems)` 次。置顶开 → `TaskUtils.clickTaskMoveToTop(unfinishedCount)`；点了 retry 才 `_attempts++`；
    - `script.delay(10)`（不 await）；relaunch 真值 → `script.runModule('启动翻译器')`（即使 retry 按钮不存在也每轮触发）。
 
 ## 6. 清空任务（whitelist `/workspace/*`）
