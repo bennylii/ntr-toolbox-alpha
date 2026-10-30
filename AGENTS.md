@@ -16,6 +16,7 @@ tools/                         开发/测试脚本（.gen-dev/.engine-test/.run-
 docs/architecture.md           ★ 架构总览（组件图/数据模型/子系统/设计决策/测试矩阵）——新会话先读这个
 docs/cleanroom/                行为规格 spec-01..18（全部已实施）
 docs/upstream-sync.md          auto-novel 站点源码对齐基线（pin commit + 历次核对结论；「上游又更新了」先读这个再动手）
+docs/epub-alignment.md         EPUB 段落对齐（跨译本）：算法 / 参数红线 / 定标证据（含洗牌假配对）/ 复跑步骤
 docs/                          管线说明（html + png）
 skills/                        Agent 技能包（SKILL.md；daemon 运行时读取）
 keywordgacha/                  KeywordGacha 原项目（junction → C:\cache\keywordgacha；用户 fork 独立仓库，不入库）
@@ -76,6 +77,7 @@ README.md                     使用说明（命令/控制台/托盘/各专项�
 | 找某个行为的规格 | `docs/cleanroom/spec-01..18` |
 | 改 GPT 工作区（旧 `/workspace/gpt` 移植） | `daemon/workspace-task.mjs` + `workspace-runner.mjs` + `translate-pipeline.mjs`（`segmentMode:'sakura'`）→ `daemon/workspace-test.mjs`；规格 `docs/cleanroom/spec-14`；同步桥在 user.js 的 `readWorkspaceGptSnapshot`/`daemonPushWorkspace`/`daemonApplyWorkspaceOps`；原生任务入口在 `moduleQueueGPTV2`/`moduleDaemonQueueAdd`/`daemonAddTasks` |
 | 改工作区双向同步 / 爬虫 / 账号续期 | `daemon/workspace-runner.mjs` + `store.mjs`（ops/origin）+ user.js `applyWorkspaceOp`（spec-17）；`book-lock.mjs` + `instance-lock.mjs`（锁）；`crawler-service.mjs` + `browser-bridge.mjs` + user.js `daemonBridgeLoop`（spec-16）；`auth-session.mjs`（spec-18） |
+| 改 EPUB 段落对齐 / 调匹配参数 | **`docs/epub-alignment.md`**（算法/红线/定标证据/复跑步骤）→ `daemon/epub-import.mjs`（`alignParagraphs` / `buildChapterParagraphs` / `EPUB_*`）→ `daemon/epub-import-test.mjs`；改完 bump `EPUB_PREP_CACHE_VERSION` |
 | 测控制台 GUI（点击测试/查 UI 行为） | `tools/.e2e-lg-gui.js`（`window.__LG_GUI_TEST` 分阶段：export/open/verify-start/verify/apply/await）+ `tools/cdp.mjs setfiles`（CDP 原生塞真实文件）/`shot`；mock 车道一把跑完，真机跑法与端口见 `daemon/README.md` 车道清单 |
 | 日常使用 / 命令 / 控制台 | `daemon/README.md`；控制台 <http://127.0.0.1:7331/ui>；双击仓库根 `daemon.cmd` 一键启动（`daemon.cmd restart` 换代码），或 `daemon/tray.cmd` 只起托盘 |
 | 查版本 / 发布 | `CHANGELOG.md`；发布流程见下方「交付流程」 |
@@ -169,7 +171,7 @@ CDP_PORT=9334 node tools/.run-suite.mjs tools/.e2e-xxx.js "http://127.0.0.1:8789
 - **任务链接的 origin 用 `pickSiteOrigin(configOrigin, snapshotOrigin)`**：**先取 `config.origin`**，其次快照 origin，且**拒绝 loopback/私网/`.local`/`.internal`**（`isLocalOrPrivateHost`），否则回退 `https://n.novelia.cc`——别再直接用快照 origin，库里残留的 mock 快照会把链接指到 `127.0.0.1:8790`。
 - **浏览器批量直投 daemon：`top:true` 必须倒序提交各批**：daemon 的 `add` 每批置顶都会插到当前队首；userjs 超过 500 条分批时若正序提交，后一批会跑到前一批之前。`daemonAddTasks` 先切 chunk 再 `chunks.reverse()`；`top:false` 保持正序。另：200 响应不是合法 JSON / 缺 `ok:true` / 缺 `result` 一律按失败处理，别让 `data = {}` 伪装成“新增 0”。这两条都有 `.e2e-daemon-queue-add.js` 断言（501 条 + 非法 JSON/500/ok:false）。
 - **账号续期入口要显眼**：设置页「站点与凭据」分组的**第一个子块**就是「账号自动续期」（带状态徽标 `#auth-state-badge`）；「自动续期」勾选即存（`POST /auth/config` → `AuthSession.setAutoRefresh()`），不必重登；工作区页运行控制有「账号续期」状态链接（`#ws-auth-link`，数据来自 `GET /workspace` 的 `auth` 摘要）。
-- **EPUB 准备缓存带版本号，改对齐算法要 bump**：契约落 `daemon/uploads/.epub-prep-<book>-<sha>.<ver>.json`（`EPUB_PREP_CACHE_VERSION` 在 `server.mjs` 的 `/lg/verify` 里，现为 `v3`）。缓存只按「书 + EPUB sha」原来会命中旧契约——改完门槛仍拿到旧结果，白跑一整轮校验。EPUB 段落匹配下限是 `EPUB_MATCH_FLOOR = 0.32`（`epub-import.mjs`），它是「相似度 + 长度加项」的**总分**门槛，不是相似度门槛：`EPUB_LEN_WEIGHT=0.25` / `EPUB_LEN_TAU=0.25` / `EPUB_LEN_GATE=0.8` / `EPUB_MIN_SIM=0.05` 与 `forceEqualGaps`（等段数强制 1:1，**必须有锚点才生效**，否则等于纯按位置猜）都只由 `buildChapterParagraphs` 开启；`alignParagraphs` 自身默认仍是 `floor=0.35` + 长度先验/等段数全关（LG 对齐等调用方语义），别把两者混成一个默认值。改这些参数或强制规则要同时 bump 缓存版本并重跑 `epub-import-test`（含洗牌假配对定标结论见 `CHANGELOG`）。EPUB 卷首「目录/nav 页」是空正文条目，摘除方向必须先从头部（按 href/标题识别），一律从尾部 pop 会把最后一卷误当多余 → 后面所有段错开一位整本拒绝。
+- **EPUB 准备缓存带版本号，改对齐算法要 bump**：契约落 `daemon/uploads/.epub-prep-<book>-<sha>.<ver>.json`（`EPUB_PREP_CACHE_VERSION` 在 `server.mjs` 的 `/lg/verify` 里，现为 `v3`）。缓存只按「书 + EPUB sha」原来会命中旧契约——改完门槛仍拿到旧结果，白跑一整轮校验。EPUB 段落匹配下限是 `EPUB_MATCH_FLOOR = 0.32`（`epub-import.mjs`），它是「相似度 + 长度加项」的**总分**门槛，不是相似度门槛：`EPUB_LEN_WEIGHT=0.25` / `EPUB_LEN_TAU=0.25` / `EPUB_LEN_GATE=0.8` / `EPUB_MIN_SIM=0.05` 与 `forceEqualGaps`（等段数强制 1:1，**必须有锚点才生效**，否则等于纯按位置猜）都只由 `buildChapterParagraphs` 开启；`alignParagraphs` 自身默认仍是 `floor=0.35` + 长度先验/等段数全关（LG 对齐等调用方语义），别把两者混成一个默认值。改这些参数或强制规则要同时 bump 缓存版本并重跑 `epub-import-test`（定标证据、洗牌假配对对照与参数红线见 **`docs/epub-alignment.md`**）。EPUB 卷首「目录/nav 页」是空正文条目，摘除方向必须先从头部（按 href/标题识别），一律从尾部 pop 会把最后一卷误当多余 → 后面所有段错开一位整本拒绝。
 - mock 8788/8790 掉线时：engine-test 会**跳过**「请求层/编排」集成段（计数变少但 0 失败，别误判），daemon-test 则会卡住等 fetch——跑 daemon 系测试前先确认 mock 活着。
 - **站点只能走代理且链路抖动**（墙内直连 ECONNRESET）：`SiteClient` 内建传输层重试（HTTP 状态错误不重试），次数在控制台设置页「站点与凭据 → 站点请求重试」可调 0–8（`config.site.retries`，默认 3，保存即生效）——整本 167 章逐章抓取实测约 1/3 请求首发失败，3 次重试每轮仍剩 2 章左右，8 次基本清零；自己写临时脚本直连站点时要带重试，别用裸 fetch。大文件/长响应（`file?mode=jp` 整本 2MB+、200+ 段大章）失败率更高，跑整本前先看链路（`/proxy/test` 或连打几次 chapter-task 数成功率）。
 - TM 安装/重装对话框落在扩展的 `ask.html`（targets[0]），按钮是 `<input value="更新/重新安装">`——按 **value** 匹配点击；同版本重装按钮文案是「重新安装」。
