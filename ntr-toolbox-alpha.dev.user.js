@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NTR Toolbox Alpha (dev)
 // @namespace    https://github.com/bennylii
-// @version      0.8.0-alpha.16-dev
+// @version      0.8.0-alpha.19-dev
 // @author       bennylii
 // @description  ToolBox for novel translation sites, with an AI glossary pipeline (alpha)
 // @match        https://books.fishhawk.top/*
@@ -314,6 +314,7 @@
             newNumberSetting('单次撷取web数量(可破限)', 20),
             newNumberSetting('撷取单页wenku数量(deving)', 20),
             newSelectSetting('模式', ['常规', '过期', '重翻'], '常规'),
+            newBooleanSetting('浏览器爬虫', false),
             newSelectSetting('分段', ['智能', '固定'], '智能'),
             newNumberSetting('智能均分任务上限', 1000),
             newNumberSetting('智能均分章节下限', 5),
@@ -328,6 +329,8 @@
             const smartChapterLimit = getModuleSetting(cfg, '智能均分章节下限') || 5;
             const pageType = TaskUtils.getTypeString(window.location.pathname);
             const mode = getModuleSetting(cfg, '模式') || '常规';
+            // 面板设置（不读站点 DOM）：勾上后 web 任务串带 useBrowserCrawler=true（仅六个源站生效）
+            const useBrowserCrawler = getModuleSetting(cfg, '浏览器爬虫') === true;
             const sepMode = getModuleSetting(cfg, '分段') || '智能';
             const r18Bypass = getModuleSetting(cfg, 'R18(需登入)');
             const level = SettingUtils.getTranslateMode(mode);
@@ -339,10 +342,11 @@
                 await TaskUtils.clickButtons('排队Sakura');
             };
             const split = (novels) => (sepMode === '智能')
-                ? TaskUtils.assignTasksSmart(novels, smartJobLimit, smartChapterLimit, level)
-                : TaskUtils.assignTasksStatic(novels, pair, level);
+                ? TaskUtils.assignTasksSmart(novels, smartJobLimit, smartChapterLimit, level, useBrowserCrawler)
+                : TaskUtils.assignTasksStatic(novels, pair, level, useBrowserCrawler);
             const toJobs = (novels) => novels.map((item) => ({
                 url: `/${item.providerId}/${item.novelId}`,
+                bookKey: `${item.providerId}/${item.novelId}`,
                 description: item.titleZh ?? item.titleJp,
                 total: item.total,
                 sakura: item.sakura,
@@ -366,20 +370,30 @@
 
             const jobs = [];
             let failed = false;
+            // 落库统计：新增 / 同 task 未完成被跳过（站点语义）；常规档跳过已翻完/无章节只做提示
+            const queueStats = { added: 0, existing: 0, completed: 0, empty: 0 };
+            const enqueue = async (tasks) => {
+                if (!Array.isArray(tasks) || tasks.length === 0) return;
+                const result = await StorageUtils.addJobs(storeKey, tasks);
+                queueStats.added += result.added;
+                queueStats.existing += result.skipped;
+                jobs.push(...tasks);
+            };
 
             switch (pageType) {
                 case 'wenkus': {
                     // 列表页：每个 /wenku/{id} 链接 → 拉卷目录 → 每卷一个 wenku 任务
+                    const tasks = [];
                     await Promise.all(
                         TaskUtils.wenkuIds().map(async (id) => {
                             const volumes = await wenkuVolumes(id);
-                            volumes.forEach((volumeId) => jobs.push({
+                            volumes.forEach((volumeId) => tasks.push({
                                 task: TaskUtils.wenkuLinkBuilder(id, volumeId, level),
                                 description: volumeId,
                             }));
                         })
                     );
-                    await StorageUtils.addJobs(storeKey, jobs);
+                    await enqueue(tasks);
                     break;
                 }
                 case 'wenku': {
@@ -388,12 +402,12 @@
                 }
                 case 'novels': {
                     try {
-                        const res = await script.fetch(`${window.location.origin}${TaskUtils.webSearchApi(webLimit)}`, r18Bypass);
-                        if (!res.ok) throw new Error('Network response was not ok');
-                        const data = await res.json();
-                        const splitJobs = await split(toJobs(data.items));
-                        await StorageUtils.addJobs(storeKey, splitJobs);
-                        jobs.push(...splitJobs);
+                        const items = await TaskUtils.fetchWebList(webLimit, r18Bypass);
+                        const books = toJobs(items);
+                        const skip = TaskUtils.bookQueueSkip(books, level);
+                        queueStats.completed += skip.completed;
+                        queueStats.empty += skip.empty;
+                        await enqueue(await split(books));
                     } catch (error) {
                         failed = true;
                         NotificationUtils.showError('Failed to fetch web search results.');
@@ -411,13 +425,15 @@
                         const matched = statSpan.textContent.match(statsRe);
                         const novel = {
                             url: window.location.pathname.split('/novel')[1],
+                            bookKey: window.location.pathname.split('/novel')[1].replace(/^\//, ''),
                             description: document.title,
                             total: matched[1],
                             sakura: matched[5],
                         };
-                        const splitJobs = await split([novel]);
-                        await StorageUtils.addJobs(storeKey, splitJobs);
-                        jobs.push(...splitJobs);
+                        const skip = TaskUtils.bookQueueSkip([novel], level);
+                        queueStats.completed += skip.completed;
+                        queueStats.empty += skip.empty;
+                        await enqueue(await split([novel]));
                     } catch (error) {
                         failed = true;
                         NotificationUtils.showError(`Failed to fetch data for ${document.title}.`);
@@ -436,9 +452,11 @@
                             const data = await res.json();
                             const novels = toJobs(data.items);
                             novelCount = novels.length;
+                            const skip = TaskUtils.bookQueueSkip(novels, level);
+                            queueStats.completed += skip.completed;
+                            queueStats.empty += skip.empty;
                             const tasks = await split(novels);
-                            await StorageUtils.addJobs(storeKey, tasks);
-                            jobs.push(...tasks);
+                            await enqueue(tasks);
                             // 页码文案的 3*page+1/-3 是上游原文（与 pageSize=90 并不一致），钉住
                             NotificationUtils.showSuccess(`成功排队 ${3 * page + 1}-${3 * page + 3}页, 共${tasks.length}个任务`);
                         } catch (error) {
@@ -472,8 +490,7 @@
                                     description: volumeId,
                                 }));
                             }));
-                            await StorageUtils.addJobs(storeKey, tasks);
-                            jobs.push(...tasks);
+                            await enqueue(tasks);
                             NotificationUtils.showSuccess(`成功排队 ${3 * page + 1}-${3 * page + 3}页, 共${tasks.length}本小说`);
                         } catch (error) {
                             console.log(error);
@@ -490,8 +507,8 @@
                 default: { }
             }
             if (failed) return;
-            const uniqueBooks = new Set(jobs.map((j) => j.description));
-            NotificationUtils.showSuccess(`排队成功 : 共 ${uniqueBooks.size} 本小说, 均分 ${jobs.length} 分段.`);
+            const uniqueBooks = new Set(jobs.map((j) => j.bookKey || j.url || j.description));
+            NotificationUtils.showSuccess(`排队成功 : 共 ${uniqueBooks.size} 本小说, 均分 ${jobs.length} 分段.${TaskUtils.queueSuffix(queueStats)}`);
         },
     };
 
@@ -505,6 +522,7 @@
             newNumberSetting('撷取单页wenku数量(deving)', 20),
             newSelectSetting('模式', ['常规', '过期', '重翻'], '常规'),
             newSelectSetting('队列目标', ['站点', 'Daemon'], '站点'),
+            newBooleanSetting('浏览器爬虫', false),
             newSelectSetting('分段', ['智能', '固定'], '智能'),
             newNumberSetting('智能均分任务上限', 1000),
             newNumberSetting('智能均分章节下限', 5),
@@ -521,6 +539,8 @@
             const mode = getModuleSetting(cfg, '模式') || '常规';
             const target = getModuleSetting(cfg, '队列目标') || '站点';
             const daemonTarget = target === 'Daemon';
+            // 面板设置（不读站点 DOM）：勾上后 web 任务串带 useBrowserCrawler=true（仅六个源站生效）
+            const useBrowserCrawler = getModuleSetting(cfg, '浏览器爬虫') === true;
             const sepMode = getModuleSetting(cfg, '分段') || '智能';
             const r18Bypass = getModuleSetting(cfg, 'R18(需登入)');
             const level = SettingUtils.getTranslateMode(mode);
@@ -532,10 +552,11 @@
                 await TaskUtils.clickButtons('排队GPT');
             };
             const split = (novels) => (sepMode === '智能')
-                ? TaskUtils.assignTasksSmart(novels, smartJobLimit, smartChapterLimit, level)
-                : TaskUtils.assignTasksStatic(novels, pair, level);
+                ? TaskUtils.assignTasksSmart(novels, smartJobLimit, smartChapterLimit, level, useBrowserCrawler)
+                : TaskUtils.assignTasksStatic(novels, pair, level, useBrowserCrawler);
             const toJobs = (novels) => novels.map((item) => ({
                 url: `/${item.providerId}/${item.novelId}`,
+                bookKey: `${item.providerId}/${item.novelId}`,
                 description: item.titleZh ?? item.titleJp,
                 total: item.total,
                 gpt: item.gpt,
@@ -544,6 +565,8 @@
             const jobs = [];
             const daemonBuffer = [];
             let failed = false;
+            // 落库统计：新增 / 同 task 未完成被跳过（站点语义）；常规档跳过已翻完/无章节只做提示
+            const queueStats = { added: 0, existing: 0, completed: 0, empty: 0 };
             // 站点目标：保持旧路径（写 workspace-gpt）；Daemon 目标：只缓冲，末尾一次提交
             const enqueue = async (tasks) => {
                 if (!Array.isArray(tasks) || tasks.length === 0) return;
@@ -552,7 +575,9 @@
                     daemonBuffer.push(...tasks);
                     return;
                 }
-                await StorageUtils.addJobs(storeKey, tasks);
+                const result = await StorageUtils.addJobs(storeKey, tasks);
+                queueStats.added += result.added;
+                queueStats.existing += result.skipped;
             };
 
             switch (pageType) {
@@ -585,10 +610,12 @@
                 }
                 case 'novels': {
                     try {
-                        const res = await script.fetch(`${window.location.origin}${TaskUtils.webSearchApi(webLimit)}`, r18Bypass);
-                        if (!res.ok) throw new Error('Network response was not ok');
-                        const data = await res.json();
-                        await enqueue(await split(toJobs(data.items)));
+                        const items = await TaskUtils.fetchWebList(webLimit, r18Bypass);
+                        const books = toJobs(items);
+                        const skip = TaskUtils.bookQueueSkip(books, level);
+                        queueStats.completed += skip.completed;
+                        queueStats.empty += skip.empty;
+                        await enqueue(await split(books));
                     } catch (error) {
                         failed = true;
                         NotificationUtils.showError('Failed to fetch web search results.');
@@ -607,10 +634,14 @@
                         const matched = statSpan.textContent.match(statsRe);
                         novel = {
                             url: window.location.pathname.split('/novel')[1],
+                            bookKey: window.location.pathname.split('/novel')[1].replace(/^\//, ''),
                             description: document.title,
                             total: matched[1],
                             gpt: matched[4],
                         };
+                        const skip = TaskUtils.bookQueueSkip([novel], level);
+                        queueStats.completed += skip.completed;
+                        queueStats.empty += skip.empty;
                     } catch (error) {
                         // Daemon 目标不依赖详情页统计：拿不到就按整本全区间加入，由 daemon 自己选章
                         if (!daemonTarget) {
@@ -628,7 +659,7 @@
                     }
                     const splitJobs = novel.total
                         ? await split([novel])
-                        : [{ task: TaskUtils.webLinkBuilder(novel.url, 0, 65536, level), description: novel.description }];
+                        : [{ task: TaskUtils.webLinkBuilder(novel.url, 0, 65536, level, useBrowserCrawler), description: novel.description }];
                     await enqueue(splitJobs);
                     break;
                 }
@@ -644,6 +675,9 @@
                             const data = await res.json();
                             const novels = toJobs(data.items);
                             novelCount = novels.length;
+                            const skip = TaskUtils.bookQueueSkip(novels, level);
+                            queueStats.completed += skip.completed;
+                            queueStats.empty += skip.empty;
                             const tasks = await split(novels);
                             await enqueue(tasks);
                             // 页码文案的 3*page+1/-3 是上游原文（与 pageSize=90 并不一致），钉住
@@ -718,8 +752,8 @@
                 }
                 return;
             }
-            const uniqueBooks = new Set(jobs.map((j) => j.description));
-            NotificationUtils.showSuccess(`排队成功 : 共 ${uniqueBooks.size} 本小说, 均分 ${jobs.length} 分段.`);
+            const uniqueBooks = new Set(jobs.map((j) => j.bookKey || j.url || j.description));
+            NotificationUtils.showSuccess(`排队成功 : 共 ${uniqueBooks.size} 本小说, 均分 ${jobs.length} 分段.${TaskUtils.queueSuffix(queueStats)}`);
         },
     };
 
@@ -2835,8 +2869,18 @@
             return `wenku/${series}/${volume}?level=${mode}&forceMetadata=false&startIndex=0&endIndex=65536`;
         }
 
-        static webLinkBuilder(path, from = 0, to = 65536, mode) {
-            return `web${path}?level=${mode}&forceMetadata=false&startIndex=${from}&endIndex=${to}`;
+        // 浏览器爬虫任务只支持这六个源站（与 daemon/workspace-task.mjs 的 CRAWLER_PROVIDERS 同一份白名单）；
+        // 其它源站即使勾了「浏览器爬虫」也不写标记，免得 daemon 判 supported=false、站点 worker 硬抓。
+        static CRAWLER_PROVIDERS = ['syosetu', 'kakuyomu', 'novelup', 'hameln', 'alphapolis', 'pixiv'];
+
+        // useBrowserCrawler 只在 true 且源站在白名单内时追加，且位置对齐站点 TranslateTaskDescriptor
+        // （level → forceMetadata → useBrowserCrawler → startIndex → endIndex）；false 时输出与旧版逐字节一致。
+        static webLinkBuilder(path, from = 0, to = 65536, mode, useBrowserCrawler = false) {
+            const provider = String(path).replace(/^\//, '').split('/')[0];
+            const crawler = (useBrowserCrawler && TaskUtils.CRAWLER_PROVIDERS.includes(provider))
+                ? '&useBrowserCrawler=true'
+                : '';
+            return `web${path}?level=${mode}&forceMetadata=false${crawler}&startIndex=${from}&endIndex=${to}`;
         }
 
         static wenkuIds() {
@@ -2844,17 +2888,53 @@
                 .map((a) => a.getAttribute('href').split('/wenku/')[1]);
         }
 
+        // /novel 列表页站点固定 20 条一页（XPagination + useWebNovelList 都是 20）；「单次撷取web数量」
+        // 只改一次取多少条，不能改站点分页步长——直接拿 page-1 配 pageSize=limit 会让第 2 页起窗口错位。
+        static WEB_LIST_PAGE_SIZE = 20;
+
+        // 当前站点页首条在 API 里的绝对下标（page 从 URL 取，缺省/0/非法都按第 1 页）
+        static webListStartIndex() {
+            const page = Math.max(parseInt(new URLSearchParams(location.search).get('page')) || 1, 1);
+            return (page - 1) * TaskUtils.WEB_LIST_PAGE_SIZE;
+        }
+
+        // 站点 whoami.hasNsfwAccess 的复刻：角色 >= restricted（banned 除外）且账号满 30 天。
+        // 出处 auto-novel web/src/stores/useWhoamiStore.ts + @novelia/web-kit auth/session.ts（roleLevels/crat）
+        static siteHasNsfwAccess() {
+            try {
+                const encoded = String(readSiteToken().token || '').split('.')[1];
+                if (!encoded) return false;
+                const base64 = encoded.replace(/-/g, '+').replace(/_/g, '/');
+                const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
+                const bytes = Uint8Array.from(atob(padded), (c) => c.charCodeAt(0));
+                const claims = JSON.parse(new TextDecoder().decode(bytes)) || {};
+                const roleLevel = { admin: 4, trusted: 3, member: 2, restricted: 1, banned: 0 }[claims.role];
+                const createdAt = Number(claims.crat) * 1000;
+                return Number.isFinite(roleLevel) && roleLevel >= 1
+                    && Number.isFinite(createdAt)
+                    && Date.now() - createdAt >= 30 * 24 * 60 * 60 * 1000;
+            } catch (e) {
+                return false;
+            }
+        }
+
         // 搜索接口 URL：筛选条件来自列表页 URL 参数（selected 依次为 站点位掩码/类型/分级/翻译/排序）
-        static webSearchApi(limit = 20) {
+        // apiPage 省略 → 按「站点页首条 / 每页条数」推算；level 省略 → 对齐站点页面的缺省分级
+        // （有 NSFW 权限=全部 0，否则=一般向 1 —— level=0 在服务端算 NSFW，游客会被 401）。
+        static webSearchApi(limit = 20, level = null, apiPage = null) {
             const params = new URLSearchParams(location.search);
-            const page = Math.max(parseInt(params.get('page')) - 1 || 0, 0);
-            const query = params.get('query') || '';
             const picked = params.getAll('selected').map(Number);
+            const query = params.get('query') || '';
             const providerVal = picked[0] ?? 0xff;
             const typeVal = picked[1] ?? 0;
-            const levelVal = picked[2] ?? 0;
+            const levelVal = (level === null)
+                ? (picked[2] ?? (TaskUtils.siteHasNsfwAccess() ? 0 : 1))
+                : level;
             const translateVal = picked[3] ?? 0;
             const sortVal = picked[4] ?? 0;
+            const page = (apiPage === null)
+                ? Math.floor(TaskUtils.webListStartIndex() / limit)
+                : apiPage;
 
             const providerBits = { kakuyomu: 1, syosetu: 2, novelup: 4, hameln: 8, pixiv: 16, alphapolis: 32 };
             const allProviders = Object.keys(providerBits).join(',');
@@ -2870,6 +2950,31 @@
                 + `&translate=${translateVal}&sort=${sortVal}`;
         }
 
+        // 取「从当前站点页首条开始」的 limit 条（pageSize 上限 100 由服务端 validatePageSize 卡）。
+        // 站点分页步长固定 20，而 API 只有 page×pageSize 一种定位方式：limit≠20 时要跨页取，
+        // 再按首条在窗口里的偏移切片，否则第 2 页起会漏掉可见页的前几条。
+        // 缺省分级 401/403（读不到 token / 账号不满 30 天）时回退到一般向重试一次。
+        static async fetchWebList(limit = 20, r18Bypass) {
+            const pageSize = Math.min(100, Math.max(parseInt(limit) || 20, 1));
+            const start = TaskUtils.webListStartIndex();
+            const hasExplicitLevel = new URLSearchParams(location.search).getAll('selected')[2] !== undefined;
+            const firstPage = Math.floor(start / pageSize);
+            const offset = start - firstPage * pageSize;
+            const items = [];
+            for (let apiPage = firstPage, guard = 0; guard < 10; guard++, apiPage++) {
+                let res = await script.fetch(`${window.location.origin}${TaskUtils.webSearchApi(pageSize, null, apiPage)}`, r18Bypass);
+                if (!res.ok && !hasExplicitLevel && (res.status === 401 || res.status === 403)) {
+                    res = await script.fetch(`${window.location.origin}${TaskUtils.webSearchApi(pageSize, 1, apiPage)}`, r18Bypass);
+                }
+                if (!res.ok) throw new Error('Network response was not ok');
+                const data = await res.json();
+                const pageItems = Array.isArray(data.items) ? data.items : [];
+                items.push(...pageItems);
+                if (items.length >= offset + pageSize || pageItems.length < pageSize) break;
+            }
+            return items.slice(offset, offset + pageSize);
+        }
+
         // 每本还差多少章：normal 档按站点进度扣减（可钳到 0），其余档全量
         static _chaptersLeft(novel, mode, clipAtZero) {
             if (mode !== 'normal') return novel.total;
@@ -2878,8 +2983,32 @@
             return clipAtZero ? Math.max(left, 0) : left;
         }
 
+        // 排队统计：常规档因已翻完被跳过的本数 / 连章节数都没有（total<=0）的本数。
+        // 只用于提示，不改变切分行为（常规模式不重排已翻完的书是站点语义，不提供开关）。
+        static bookQueueSkip(books, mode) {
+            let completed = 0;
+            let empty = 0;
+            books.forEach((novel) => {
+                const total = Number(novel.total);
+                if (!(total > 0)) { empty++; return; }
+                if (mode === 'normal' && TaskUtils._chaptersLeft(novel, mode, true) <= 0) completed++;
+            });
+            return { completed, empty };
+        }
+
+        // 排队提示尾缀：把「新增 / 已在队列 / 常规跳过已翻完 / 无章节」讲清楚，下次「少几条」一眼能定位
+        static queueSuffix(stats) {
+            if (!stats) return '';
+            const parts = [];
+            if (stats.added > 0) parts.push(`新增 ${stats.added} 个任务`);
+            if (stats.existing > 0) parts.push(`已在队列跳过 ${stats.existing} 个`);
+            if (stats.completed > 0) parts.push(`常规模式已翻完跳过 ${stats.completed} 本`);
+            if (stats.empty > 0) parts.push(`无章节跳过 ${stats.empty} 本`);
+            return parts.length ? `（${parts.join('，')}）` : '';
+        }
+
         // 智能分段：全库按缺口降序凑任务，块大小 = ⌈总缺口/任务数⌉，凑满 jobLimit 为止
-        static async assignTasksSmart(novels, jobLimit, chapterLimit, mode) {
+        static async assignTasksSmart(novels, jobLimit, chapterLimit, mode, useBrowserCrawler = false) {
             const left = (n) => TaskUtils._chaptersLeft(n, mode, true);
             const totalLeft = novels.reduce((sum, n) => sum + left(n), 0);
             if (totalLeft === 0) {
@@ -2899,8 +3028,9 @@
                 while (remain > 0 && used < jobLimit) {
                     const size = Math.min(remain, chunkSize);
                     result.push({
-                        task: TaskUtils.webLinkBuilder(novel.url, start, start + size, mode),
+                        task: TaskUtils.webLinkBuilder(novel.url, start, start + size, mode, useBrowserCrawler),
                         description: novel.description,
+                        bookKey: novel.bookKey || novel.url,
                     });
                     used++;
                     remain -= size;
@@ -2914,7 +3044,7 @@
         }
 
         // 固定分段：每本固定切 parts 块，末块吞余数；缺口 ≤0 的整本跳过
-        static async assignTasksStatic(novels, parts, mode) {
+        static async assignTasksStatic(novels, parts, mode, useBrowserCrawler = false) {
             const result = [];
             for (const novel of novels) {
                 const totalLeft = TaskUtils._chaptersLeft(novel, mode, false);
@@ -2926,8 +3056,9 @@
                     if (chunkStart >= startBase + totalLeft) continue;
                     const chunkEnd = (i === parts - 1) ? (startBase + totalLeft) : (chunkStart + chunkSize);
                     result.push({
-                        task: TaskUtils.webLinkBuilder(novel.url, chunkStart, chunkEnd, mode),
+                        task: TaskUtils.webLinkBuilder(novel.url, chunkStart, chunkEnd, mode, useBrowserCrawler),
                         description: novel.description,
+                        bookKey: novel.bookKey || novel.url,
                     });
                 }
             }
@@ -8249,16 +8380,32 @@
             await this._setData(key, data);
         }
 
-        // 同 task 视为已排队，跳过（createAt 统一取本批调用时刻）
+        // 同 task 的去重语义对齐站点（auto-novel web/src/stores/workspaceJob.ts 的 addWorkspaceJob）：
+        // 同 task 未完成 → 拒绝重复排队；已完成（finishAt 有值）→ 覆盖重排。
+        // 一律跳过会让「之前跑完的书」永远回不到任务队列（队列没清空时尤其明显）。
         static async addJobs(key, jobs = [], createAt = Date.now()) {
             const data = await this._getData(key);
-            const queued = new Set(data.jobs.map((job) => job.task));
+            const indexByTask = new Map();
+            data.jobs.forEach((job, index) => {
+                if (job && typeof job.task === 'string') indexByTask.set(job.task, index);
+            });
+            let added = 0;
+            let skipped = 0;
             jobs.forEach(({ task, description }) => {
-                if (queued.has(task)) return;
-                queued.add(task);
-                data.jobs.push({ task, description, createAt });
+                if (!task) return;
+                const index = indexByTask.get(task);
+                if (index !== undefined) {
+                    const existing = data.jobs[index];
+                    if (!existing || existing.finishAt === undefined) { skipped++; return; }
+                    data.jobs[index] = { task, description, createAt };
+                    added++;
+                    return;
+                }
+                indexByTask.set(task, data.jobs.push({ task, description, createAt }) - 1);
+                added++;
             });
             await this._setData(key, data);
+            return { added, skipped };
         }
 
         static async getUncompletedJobs(key) {

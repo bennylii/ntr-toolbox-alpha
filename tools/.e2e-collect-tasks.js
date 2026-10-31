@@ -216,6 +216,49 @@ try {
     mockList = DEFAULT_MOCK_LIST;
     setSetting('排队Sakura v2', '单次撷取web数量(可破限)', 20);
     history.replaceState({}, '', origHref);
+
+    // ---------- H. 浏览器爬虫：面板设置项 → web 任务串带 useBrowserCrawler=true（仅六源站） ----------
+    localStorage.removeItem(SK_KEY);
+    mockList = DEFAULT_MOCK_LIST;
+    setSetting('排队Sakura v2', '模式', '常规');
+    setSetting('排队Sakura v2', '分段', '固定');
+    setSetting('排队Sakura v2', '固定均分任务', 1);
+    setSetting('排队Sakura v2', '浏览器爬虫', true);
+    run('排队Sakura v2');
+    await waitFor(() => readJobs(SK_KEY).length === 2);
+    const hJobs = readJobs(SK_KEY);
+    check('浏览器爬虫：勾选后 web 任务串带 useBrowserCrawler=true（站点参数顺序）', JSON.stringify(hJobs.map(j => j.task)) === JSON.stringify([
+        'web/syosetu/n111?level=normal&forceMetadata=false&useBrowserCrawler=true&startIndex=5&endIndex=20',
+        'web/kakuyomu/k222?level=normal&forceMetadata=false&useBrowserCrawler=true&startIndex=0&endIndex=12',
+    ]), hJobs.map(j => j.task));
+
+    localStorage.removeItem(SK_KEY);
+    history.pushState({}, '', '/wenku');
+    run('排队Sakura v2');
+    await waitFor(() => readJobs(SK_KEY).length === 2);
+    check('浏览器爬虫：文库任务不带该标记（站点对文库恒 false）', readJobs(SK_KEY).every(j => !j.task.includes('useBrowserCrawler')), readJobs(SK_KEY).map(j => j.task));
+
+    localStorage.removeItem(GPT_KEY);
+    history.replaceState({}, '', origHref);
+    mockList = [{ providerId: 'mock', novelId: 'x1', titleZh: '白名单外', total: 5, sakura: 0, gpt: 0 }];
+    setSetting('排队GPT v2', '模式', '常规');
+    setSetting('排队GPT v2', '分段', '固定');
+    setSetting('排队GPT v2', '固定均分任务', 1);
+    setSetting('排队GPT v2', '浏览器爬虫', true);
+    run('排队GPT v2');
+    await waitFor(() => readJobs(GPT_KEY).length === 1);
+    check('浏览器爬虫：白名单外源站即使勾选也不写标记', readJobs(GPT_KEY).length === 1 && !readJobs(GPT_KEY)[0].task.includes('useBrowserCrawler'), readJobs(GPT_KEY).map(j => j.task));
+
+    localStorage.removeItem(GPT_KEY);
+    mockList = [{ providerId: 'syosetu', novelId: 'g1', titleZh: 'G本', total: 6, sakura: 0, gpt: 0 }];
+    run('排队GPT v2');
+    await waitFor(() => readJobs(GPT_KEY).length === 1);
+    check('浏览器爬虫：排队GPT v2 同样带标记', /^web\/syosetu\/g1\?level=normal&forceMetadata=false&useBrowserCrawler=true&startIndex=0&endIndex=6$/.test((readJobs(GPT_KEY)[0] || {}).task || ''), readJobs(GPT_KEY).map(j => j.task));
+
+    setSetting('排队Sakura v2', '浏览器爬虫', false);
+    setSetting('排队GPT v2', '浏览器爬虫', false);
+    mockList = DEFAULT_MOCK_LIST;
+    history.replaceState({}, '', origHref);
 } catch (e) {
     out.errors.push('fatal: ' + (e && (e.stack || e.message || e)));
 } finally {

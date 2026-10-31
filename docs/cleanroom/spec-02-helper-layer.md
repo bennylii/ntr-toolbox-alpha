@@ -25,19 +25,20 @@
 ## 4. TaskUtils（全部静态）
 - `getTypeString(url)`：按序匹配并返回第一个命中的页型：`/wenku`(无子路径)→`wenkus`、`/wenku/*`→`wenku`、`/novel`→`novels`、`/novel/*`→`novel`、`/favorite/web*`→`favorite-web`、`/favorite/wenku*`→`favorite-wenku`、`/favorite/local*`→`favorite-local`；都不中 → null。
 - `wenkuLinkBuilder(series, name, mode)` → `` `wenku/${series}/${name}?level=${mode}&forceMetadata=false&startIndex=0&endIndex=65536` ``
-- `webLinkBuilder(url, from=0, to=65536, mode)` → `` `web${url}?level=${mode}&forceMetadata=false&startIndex=${from}&endIndex=${to}` ``
+- `webLinkBuilder(url, from=0, to=65536, mode, useBrowserCrawler=false)` → `` `web${url}?level=${mode}&forceMetadata=false&startIndex=${from}&endIndex=${to}` ``；`useBrowserCrawler===true` 且 `url` 首段在 `CRAWLER_PROVIDERS` 内时改成 `` `web${url}?level=${mode}&forceMetadata=false&useBrowserCrawler=true&startIndex=${from}&endIndex=${to}` ``（参数顺序对齐站点 `TranslateTaskDescriptor`：level → forceMetadata → useBrowserCrawler → startIndex → endIndex）。**为 false 或源站不在白名单时与旧版逐字节一致**（daemon/站点都把「缺省」当 false）。
+- `CRAWLER_PROVIDERS`：`['syosetu','kakuyomu','novelup','hameln','alphapolis','pixiv']`——浏览器爬虫支持的六个 web 源站，与 `daemon/workspace-task.mjs` 同名常量同一份白名单（白名单外的书即使勾了「浏览器爬虫」也不写标记，否则 daemon 会判 `supported=false`）。
 - `wenkuIds()`：页面上所有 `a[href^="/wenku/"]` 的 href 取 `/wenku/` 之后的部分（可含子路径）。
 - `webSearchApi(limit=20, level=null, apiPage=null)`：由当前 URL 参数拼 `/api/novel?page=&pageSize=&query=&provider=&type=&level=&translate=&sort=`。`page` = `apiPage`（省略时 ⌊站点页首条 / limit⌋）；`selected[0..4]` 分别是 provider 位掩码/类型/分级/翻译/排序（缺省 0xff/0/1 或 0/0/0——分级缺省复刻站点 `whoami.hasNsfwAccess`：有权限=0「全部」，否则=1「一般向」，`level=0` 在服务端算 NSFW，游客会 401）；provider 位掩码 kakuyomu=1、syosetu=2、novelup=4、hameln=8、pixiv=16、alphapolis=32，掩码为 0xff 或解出空 → 全部六个。
 - `siteHasNsfwAccess()`：读 `readSiteToken()` 的 JWT（`web-kit:session:v1`），解 `role`/`crat`，复刻站点 `roleLevel(role) >= restricted 且账号满 30 天`（roleLevels：admin 4 / trusted 3 / member 2 / restricted 1 / banned 0；`crat` 是秒）。读不到/解析失败 → false。
 - `fetchWebList(limit=20, r18Bypass)`：取「从当前站点页首条开始」的 limit 条。站点分页步长固定 `WEB_LIST_PAGE_SIZE=20`，API 只能按 `page×pageSize` 定位——`limit≠20` 时跨页取（`firstPage=⌊start/limit⌋`）再按 `start` 在窗口里的偏移切片，避免第 2 页起漏掉可见页前几条；pageSize 夹到 1..100（服务端 `validatePageSize` 上限 100）。缺省分级遇 401/403 且 URL 没有显式 `selected[2]` 时回退 `level=1` 重试一次。
 - `bookQueueSkip(books, mode)`：排队提示用的统计——`{completed, empty}`：`empty` = `total<=0`（切分会跳过）；`completed` = 常规档 `total-(sakura??gpt) <= 0` 的本数（其余档恒 0）。不改变切分行为。
 - `queueSuffix(stats)`：把 `{added, existing, completed, empty}` 拼成提示尾缀 `（新增 N 个任务，已在队列跳过 M 个，常规模式已翻完跳过 K 本，无章节跳过 J 本）`（为 0 的项不出现）。
-- `assignTasksSmart(novels, jobLimit, chapterLimit, mode)`：
+- `assignTasksSmart(novels, jobLimit, chapterLimit, mode, useBrowserCrawler=false)`：
   - undone：normal 模式 `max(total - (sakura ?? gpt), 0)`，否则 `total`；
   - 总未完成 0 → `[]`；任务数 = min(⌊总未完成/chapterLimit⌋, jobLimit)，若 ≤0 且有未完成 → jobLimit；块大小 = ⌈总未完成/任务数⌉；
   - 按 undone 降序逐本切（normal 起点 = total-undone，否则 0），全局计数到 jobLimit 即止。
   - 结果项 `{task, description, bookKey}`：`bookKey` 取 `novel.bookKey || novel.url`，供提示按「本」计数（同名不同书不会被并成一本）。
-- `assignTasksStatic(novels, parts, mode)`：逐本 undone（normal：`total-(sakura??gpt)`，可为负 → ≤0 跳过）；块大小 ⌈undone/parts⌉，起点 normal=total-undone 否则 0；i=0..parts-1，块起点 ≥ 本末尾则跳过，末块的终点一律 = 本的终点；结果项同样带 `bookKey`。
+- `assignTasksStatic(novels, parts, mode, useBrowserCrawler=false)`：逐本 undone（normal：`total-(sakura??gpt)`，可为负 → ≤0 跳过）；块大小 ⌈undone/parts⌉，起点 normal=total-undone 否则 0；i=0..parts-1，块起点 ≥ 本末尾则跳过，末块的终点一律 = 本的终点；结果项同样带 `bookKey`。`useBrowserCrawler` 原样透传给 `webLinkBuilder`。
 - `clickTaskMoveToTop(count, reserve=true)`：**两套工作区 DOM 都认**（2026-10-30 上游重写）——新页取 `.task-item [aria-label="移至队首"]`（icon-only，文案只在 aria-label），旧页取 `.n-thing-header__extra` 内部第一个 button；reserve 时**从最后一个往前**取第 i 个（无按钮跳过）。
 - `workspaceFlavor()`：`.task-item` → `'pipeline'`（新页 `/workspace/{gpt,sakura}-pipeline`）；否则 `.n-list-item` → `'legacy'`（只剩 `/workspace/sakura`）；都没有 → `'none'`。
 - `workspaceJobState()`：按 `keysForPath(pathname)` 读 `jobs` 仓，返回 `{jobs, records}`（非工作区页 / 解析失败 → `null` / 空数组）。

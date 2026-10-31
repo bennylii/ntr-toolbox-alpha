@@ -24,7 +24,8 @@
 - 注意：『排除』设置**从未被使用**（历史遗留）；『启动翻译器』的点击目标是站点的启动按钮，本脚本不负责后续。
 
 ## 4. 排队Sakura v2 / 排队GPT v2
-- Sakura whitelist `['/wenku','/novel','/favorite']`；GPT whitelist `['/wenku','/novel','/favorite/web']`。设置一致：单次撷取web数量(可破限)(20)/撷取单页wenku数量(deving)(20)/模式(select 常规)/分段(select 智能)/智能均分任务上限(1000)/智能均分章节下限(5)/固定均分任务(6)/R18(需登入)(true)/bind。
+- Sakura whitelist `['/wenku','/novel','/favorite']`；GPT whitelist `['/wenku','/novel','/favorite/web']`。设置一致：单次撷取web数量(可破限)(20)/撷取单页wenku数量(deving)(20)/模式(select 常规)/**浏览器爬虫(boolean,false)**/分段(select 智能)/智能均分任务上限(1000)/智能均分章节下限(5)/固定均分任务(6)/R18(需登入)(true)/bind；GPT 另有 队列目标(站点)。
+- 「浏览器爬虫」是**面板设置**（不读站点详情页那个勾选框）：勾上后 web 任务串带 `useBrowserCrawler=true`（只对六个源站、只在 true 时写，规则见 spec-02 §4 / spec-14 §4.1.1）；文库分支与「加入 Daemon 队列」不受影响。
 - 共同骨架：`getTypeString(pathname)` 分页型：
   - `wenkus`（/wenku 列表页）：对每个 `TaskUtils.wenkuIds()` 的 id → `script.fetch(origin + /api/wenku/{id}, r18)`（失败重试 3 次、间隔 1s，错误文案 **Sakura 带句号、GPT 带冒号**）→ `wenkuLinkBuilder(id, volumeId, translateMode)` 任务（desc=卷id）→ `StorageUtils.addJobs(各自的键, results)`。
   - `wenku`（详情页）：`clickButtons(cnMode)` + `clickButtons('排队Sakura'/'排队GPT')` —— 借用站点页面自己的排队按钮。

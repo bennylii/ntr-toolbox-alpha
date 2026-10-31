@@ -194,7 +194,7 @@
 - `f78271c9` 给大模型翻译工作区补浏览器爬虫支持；`2256446f` 检测插件自动启用浏览器爬虫；`7eb85ee6` 优化「需要 addon 才能更新的小说站」章节报错。
 - `71e86c89` / `f3576b04`：Pixiv 系列目录改用 `series_content` 全量翻页，服务端补单章与目录章节时间。
 - `5fb97ab5` 同时修目录翻译编辑按 `chapterId` 区分同名章节（见 ③）。
-- 我们不做浏览器爬虫、不抓站点页面正文，均无动作。
+- 站点侧「浏览器爬虫」是 `/novel/{provider}/{id}` 的详情页选项（`TranslateOptions.vue` 的 `tag-button`，检测到 addon 时默认勾上），勾选后任务串输出 `useBrowserCrawler=true`（`TranslateTaskDescriptor` 位置：level → forceMetadata → useBrowserCrawler → startIndex → endIndex），且**文库恒为 false**。我们的对接：daemon 见 spec-16；油猴 `排队Sakura v2` / `排队GPT v2` 用**面板设置项**写这个标记（不读站点 DOM），只对六个源站生效，详见 `docs/cleanroom/spec-02 §4` 与 `spec-14 §4.1.1`。
 
 ### ⑧ 【记录】本轮确认未变的契约
 

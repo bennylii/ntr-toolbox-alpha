@@ -2,6 +2,36 @@
 
 All notable changes 按版本记录；版本号跟随油猴脚本 `@version`。
 
+## 未发布（user.js + daemon v0.8.0-alpha.19）
+
+本轮只改油猴脚本（daemon 代码未改；版本号一并前移，保持 `/ping` 与 `@version` 对齐）。
+
+### 功能
+
+- **排队Sakura v2 / 排队GPT v2 新增「浏览器爬虫」面板设置项**（boolean，默认关）：勾上后生成的 **web** 任务串在 `forceMetadata` 之后插入 `useBrowserCrawler=true`（`level → forceMetadata → useBrowserCrawler → startIndex → endIndex`，对齐站点 `TranslateTaskDescriptor`），站点 worker 与 daemon 工作区都会按它抓源站原文（daemon 见 spec-16）。
+  - `TaskUtils.webLinkBuilder` 增加可选尾参 `useBrowserCrawler`，`assignTasksSmart/assignTasksStatic` 透传；**只在 true 且源站在 `TaskUtils.CRAWLER_PROVIDERS`（syosetu/kakuyomu/novelup/hameln/alphapolis/pixiv，与 daemon 同一份白名单）时写标记**——未勾选 / 白名单外输出与旧版逐字节一致，不动已有任务串判重。
+  - **文库任务永远不带**该标记（站点对 `wenku` 恒写 false）；「加入 Daemon 队列」模块保持原样（用户可在文本框里自己写任务串）。
+  - 提示：站点目标需要页面装 addon 才能跑爬虫；Daemon 目标需要控制台「浏览器爬虫」已加载，加载不到逐章回退站点服务端同步。
+
+### 测试
+
+- `.e2e-collect-tasks` 全量 **27/0**（16 条基线 → H 段 4 条 + 排队修复 E/F/G 与缺省分级断言 7 条）：H 段验勾选后 web 任务串参数位置与内容、文库任务不带标记、白名单外源站（`mock`）不写标记、排队GPT v2 同样生效。
+- `.e2e-daemon-queue-add` 47/0、`engine-test` 98/0 复跑全绿。
+
+### 文档 / 版本
+
+- `docs/cleanroom/spec-02` §4（builder 签名 + 白名单 + 只 true 时追加）、`spec-14` §4.1.1（第三种任务串格式与适用条件）、`docs/upstream-sync.md` ⑦（旧的「我们不做浏览器爬虫」结论更新为现状）。
+- `ntr-toolbox-alpha.user.js @version` / `daemon/version.mjs` → `v0.8.0-alpha.19`；`node tools/.gen-dev.mjs` 重建 dev 构建。
+
+### 修复（排队Sakura v2 / 排队GPT v2 排进来的条目比列表页少）
+
+- **`StorageUtils.addJobs` 对齐站点 `addWorkspaceJob`（`web/src/stores/workspaceJob.ts`）**：同 task 未完成 → 跳过；已完成（有 `finishAt`）→ 覆盖成 `{task, description, createAt}` **重新排队**。旧实现一律跳过，队列没清空时以前跑完的书永远回不到队列；返回值改为 `{added, skipped}`。
+- **本数按 `providerId/novelId`（`bookKey`）计**：提示里的「共 X 本小说」不再按书名去重——同名不同书会被并成一本。
+- **缺省分级对齐站点 `whoami.hasNsfwAccess`**（JWT `role`/`crat`：角色 ≥ restricted 且账号满 30 天 → `level=0`「全部」，否则 `level=1`「一般向」）：游客不再因为默认发 `level=0` 被 401；请求 401/403 且分级是缺省值时回退 `level=1` 重试一次。
+- **站点分页步长固定 20，`page/pageSize` 窗口不再错位**：新增 `TaskUtils.fetchWebList`——从当前站点页首条开始取，「单次撷取web数量」≠20 时跨页取再按偏移切片（第 2 页起不再漏可见页的前几条），`pageSize` 夹到 1..100（服务端上限）。
+- **提示带统计**：`排队成功 : 共 X 本小说, 均分 Y 分段.（新增 N 个任务，已在队列跳过 M 个，常规模式已翻完跳过 K 本，无章节跳过 J 本）`（0 项不显示）——「少几条」能一眼看出是跳过还是没取到。常规模式**不**重排已翻完的书（站点语义，不加开关）。
+- `docs/cleanroom/spec-02` §4/§5、`spec-04` §4 同步；`.e2e-collect-tasks` 在 27 条里含 E（已完成重排 / 未完成跳过）、F（同名不同书算两本）、G（page=2 + 30 条窗口不串页）、缺省 `level=1` 断言。
+
 ## 未发布（daemon v0.8.0-alpha.18）
 
 本轮只改 daemon（油猴脚本未改）：EPUB 导入支持「一个 xhtml 装多章」的分组形态，并放宽「桥接残缺」的整章跳过。

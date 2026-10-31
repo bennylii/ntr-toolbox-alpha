@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NTR Toolbox Alpha
 // @namespace    https://github.com/bennylii
-// @version      v0.8.0-alpha.16
+// @version      v0.8.0-alpha.19
 // @author       bennylii
 // @description  ToolBox for novel translation sites, with an AI glossary pipeline (alpha)
 // @match        https://books.fishhawk.top/*
@@ -314,6 +314,7 @@
             newNumberSetting('单次撷取web数量(可破限)', 20),
             newNumberSetting('撷取单页wenku数量(deving)', 20),
             newSelectSetting('模式', ['常规', '过期', '重翻'], '常规'),
+            newBooleanSetting('浏览器爬虫', false),
             newSelectSetting('分段', ['智能', '固定'], '智能'),
             newNumberSetting('智能均分任务上限', 1000),
             newNumberSetting('智能均分章节下限', 5),
@@ -328,6 +329,8 @@
             const smartChapterLimit = getModuleSetting(cfg, '智能均分章节下限') || 5;
             const pageType = TaskUtils.getTypeString(window.location.pathname);
             const mode = getModuleSetting(cfg, '模式') || '常规';
+            // 面板设置（不读站点 DOM）：勾上后 web 任务串带 useBrowserCrawler=true（仅六个源站生效）
+            const useBrowserCrawler = getModuleSetting(cfg, '浏览器爬虫') === true;
             const sepMode = getModuleSetting(cfg, '分段') || '智能';
             const r18Bypass = getModuleSetting(cfg, 'R18(需登入)');
             const level = SettingUtils.getTranslateMode(mode);
@@ -339,8 +342,8 @@
                 await TaskUtils.clickButtons('排队Sakura');
             };
             const split = (novels) => (sepMode === '智能')
-                ? TaskUtils.assignTasksSmart(novels, smartJobLimit, smartChapterLimit, level)
-                : TaskUtils.assignTasksStatic(novels, pair, level);
+                ? TaskUtils.assignTasksSmart(novels, smartJobLimit, smartChapterLimit, level, useBrowserCrawler)
+                : TaskUtils.assignTasksStatic(novels, pair, level, useBrowserCrawler);
             const toJobs = (novels) => novels.map((item) => ({
                 url: `/${item.providerId}/${item.novelId}`,
                 bookKey: `${item.providerId}/${item.novelId}`,
@@ -519,6 +522,7 @@
             newNumberSetting('撷取单页wenku数量(deving)', 20),
             newSelectSetting('模式', ['常规', '过期', '重翻'], '常规'),
             newSelectSetting('队列目标', ['站点', 'Daemon'], '站点'),
+            newBooleanSetting('浏览器爬虫', false),
             newSelectSetting('分段', ['智能', '固定'], '智能'),
             newNumberSetting('智能均分任务上限', 1000),
             newNumberSetting('智能均分章节下限', 5),
@@ -535,6 +539,8 @@
             const mode = getModuleSetting(cfg, '模式') || '常规';
             const target = getModuleSetting(cfg, '队列目标') || '站点';
             const daemonTarget = target === 'Daemon';
+            // 面板设置（不读站点 DOM）：勾上后 web 任务串带 useBrowserCrawler=true（仅六个源站生效）
+            const useBrowserCrawler = getModuleSetting(cfg, '浏览器爬虫') === true;
             const sepMode = getModuleSetting(cfg, '分段') || '智能';
             const r18Bypass = getModuleSetting(cfg, 'R18(需登入)');
             const level = SettingUtils.getTranslateMode(mode);
@@ -546,8 +552,8 @@
                 await TaskUtils.clickButtons('排队GPT');
             };
             const split = (novels) => (sepMode === '智能')
-                ? TaskUtils.assignTasksSmart(novels, smartJobLimit, smartChapterLimit, level)
-                : TaskUtils.assignTasksStatic(novels, pair, level);
+                ? TaskUtils.assignTasksSmart(novels, smartJobLimit, smartChapterLimit, level, useBrowserCrawler)
+                : TaskUtils.assignTasksStatic(novels, pair, level, useBrowserCrawler);
             const toJobs = (novels) => novels.map((item) => ({
                 url: `/${item.providerId}/${item.novelId}`,
                 bookKey: `${item.providerId}/${item.novelId}`,
@@ -653,7 +659,7 @@
                     }
                     const splitJobs = novel.total
                         ? await split([novel])
-                        : [{ task: TaskUtils.webLinkBuilder(novel.url, 0, 65536, level), description: novel.description }];
+                        : [{ task: TaskUtils.webLinkBuilder(novel.url, 0, 65536, level, useBrowserCrawler), description: novel.description }];
                     await enqueue(splitJobs);
                     break;
                 }
@@ -2863,8 +2869,18 @@
             return `wenku/${series}/${volume}?level=${mode}&forceMetadata=false&startIndex=0&endIndex=65536`;
         }
 
-        static webLinkBuilder(path, from = 0, to = 65536, mode) {
-            return `web${path}?level=${mode}&forceMetadata=false&startIndex=${from}&endIndex=${to}`;
+        // 浏览器爬虫任务只支持这六个源站（与 daemon/workspace-task.mjs 的 CRAWLER_PROVIDERS 同一份白名单）；
+        // 其它源站即使勾了「浏览器爬虫」也不写标记，免得 daemon 判 supported=false、站点 worker 硬抓。
+        static CRAWLER_PROVIDERS = ['syosetu', 'kakuyomu', 'novelup', 'hameln', 'alphapolis', 'pixiv'];
+
+        // useBrowserCrawler 只在 true 且源站在白名单内时追加，且位置对齐站点 TranslateTaskDescriptor
+        // （level → forceMetadata → useBrowserCrawler → startIndex → endIndex）；false 时输出与旧版逐字节一致。
+        static webLinkBuilder(path, from = 0, to = 65536, mode, useBrowserCrawler = false) {
+            const provider = String(path).replace(/^\//, '').split('/')[0];
+            const crawler = (useBrowserCrawler && TaskUtils.CRAWLER_PROVIDERS.includes(provider))
+                ? '&useBrowserCrawler=true'
+                : '';
+            return `web${path}?level=${mode}&forceMetadata=false${crawler}&startIndex=${from}&endIndex=${to}`;
         }
 
         static wenkuIds() {
@@ -2992,7 +3008,7 @@
         }
 
         // 智能分段：全库按缺口降序凑任务，块大小 = ⌈总缺口/任务数⌉，凑满 jobLimit 为止
-        static async assignTasksSmart(novels, jobLimit, chapterLimit, mode) {
+        static async assignTasksSmart(novels, jobLimit, chapterLimit, mode, useBrowserCrawler = false) {
             const left = (n) => TaskUtils._chaptersLeft(n, mode, true);
             const totalLeft = novels.reduce((sum, n) => sum + left(n), 0);
             if (totalLeft === 0) {
@@ -3012,7 +3028,7 @@
                 while (remain > 0 && used < jobLimit) {
                     const size = Math.min(remain, chunkSize);
                     result.push({
-                        task: TaskUtils.webLinkBuilder(novel.url, start, start + size, mode),
+                        task: TaskUtils.webLinkBuilder(novel.url, start, start + size, mode, useBrowserCrawler),
                         description: novel.description,
                         bookKey: novel.bookKey || novel.url,
                     });
@@ -3028,7 +3044,7 @@
         }
 
         // 固定分段：每本固定切 parts 块，末块吞余数；缺口 ≤0 的整本跳过
-        static async assignTasksStatic(novels, parts, mode) {
+        static async assignTasksStatic(novels, parts, mode, useBrowserCrawler = false) {
             const result = [];
             for (const novel of novels) {
                 const totalLeft = TaskUtils._chaptersLeft(novel, mode, false);
@@ -3040,7 +3056,7 @@
                     if (chunkStart >= startBase + totalLeft) continue;
                     const chunkEnd = (i === parts - 1) ? (startBase + totalLeft) : (chunkStart + chunkSize);
                     result.push({
-                        task: TaskUtils.webLinkBuilder(novel.url, chunkStart, chunkEnd, mode),
+                        task: TaskUtils.webLinkBuilder(novel.url, chunkStart, chunkEnd, mode, useBrowserCrawler),
                         description: novel.description,
                         bookKey: novel.bookKey || novel.url,
                     });

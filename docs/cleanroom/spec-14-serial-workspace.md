@@ -157,7 +157,10 @@
 ```text
 wenku/{系列ID}/{卷ID}?level={normal|expire|all}&forceMetadata=false&startIndex=0&endIndex=65536
 web{path}?level={normal|expire|all}&forceMetadata=false&startIndex={from}&endIndex={to}
+web{path}?level={normal|expire|all}&forceMetadata=false&useBrowserCrawler=true&startIndex={from}&endIndex={to}
 ```
+
+- **浏览器爬虫标记**：`排队Sakura v2` / `排队GPT v2` 的面板设置项「浏览器爬虫」（boolean，默认关）勾上后，web 任务串在 `forceMetadata` 之后插入 `useBrowserCrawler=true`（第三条格式）；只对六个源站（`TaskUtils.CRAWLER_PROVIDERS`）生效，**文库任务永远不带**（站点对 wenku 恒写 false）。不勾/白名单外时任务串与旧版逐字节一致。勾上后站点目标需要页面装 addon 才能抓源站，Daemon 目标需要控制台「浏览器爬虫」已加载（加载不到逐章回退站点服务端同步）。
 
 - **档位映射**：油猴设置里的「模式/档位」= 常规→`normal`（只翻无译文章）、过期→`expire`（无译文或 `glossaryUuid` 已变）、重翻→`all`（全部重翻）。UI 没有「全部」这个选项，`all` 对应「重翻」。
 - **卷清单来源**：`GET /api/wenku/{id}` 的 `volumeJp[].volumeId`，失败重试 3 次（间隔 1s），仍失败则该书一条不加（弹错误提示，其余书继续）。文库串的 `0..65536` 区间只是格式对齐站点，daemon 解析 wenku 时**忽略区间整卷执行**（§3「目录时效」）。
