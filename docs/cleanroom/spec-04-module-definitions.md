@@ -28,12 +28,12 @@
 - 共同骨架：`getTypeString(pathname)` 分页型：
   - `wenkus`（/wenku 列表页）：对每个 `TaskUtils.wenkuIds()` 的 id → `script.fetch(origin + /api/wenku/{id}, r18)`（失败重试 3 次、间隔 1s，错误文案 **Sakura 带句号、GPT 带冒号**）→ `wenkuLinkBuilder(id, volumeId, translateMode)` 任务（desc=卷id）→ `StorageUtils.addJobs(各自的键, results)`。
   - `wenku`（详情页）：`clickButtons(cnMode)` + `clickButtons('排队Sakura'/'排队GPT')` —— 借用站点页面自己的排队按钮。
-  - `novels`（/novel 列表页）：`webSearchApi(webCatchLimit)` → fetch → `items` 映射 `{url: /{providerId}/{novelId}, description: titleZh??titleJp, total, sakura/gpt 进度}` → 智能/固定切分 → addJobs；失败 → errorFlag + error『Failed to fetch web search results.』。
+  - `novels`（/novel 列表页）：`TaskUtils.fetchWebList(webCatchLimit)`（缺省分级对齐站点 whoami；站点分页步长固定 20，limit≠20 时跨页取窗口再切片）→ `items` 映射 `{url: /{providerId}/{novelId}, bookKey: providerId/novelId, description: titleZh??titleJp, total, sakura/gpt 进度}` → 智能/固定切分 → addJobs；失败 → errorFlag + error『Failed to fetch web search results.』。
   - `novel`（详情页）：找 `span.n-text` 里匹配 `总计 N (/ 百度 N)? / 有道 N / GPT N / Sakura N` 的统计条（「百度」段可选——上游 2026-05 `d5f259b2` 移除百度翻译入口后真站已无此段，兼容两种格式；可选组下 total/GPT/Sakura 的捕获组索引不变）→ 取 total 与 GPT/Sakura 进度；`document.title` 含『轻小说机翻机器人』 → 报『小说页尚未载入』；单本切分 → addJobs；失败 errorFlag + `Failed to fetch data for ${title}.`。
   - `favorite-web`（收藏夹网页）：folderId = pathname 以 `/web` 结尾 → `'default'` 否则末段；分页拉 `/api/user/favored-web/{id}?page=N&pageSize=90&sort=update` 直到不足 90 条；每页切分 → addJobs → toast（**Sakura：`成功排队 ${3p+1}-${3p+3}页, 共N个任务`；GPT：`...共N本小说`**，N 一个是任务数一个是本数——上游古怪差异，钉住）；请求异常 console.log + error toast，**重试 4 次后**放弃该页（tries++ 后比较）。
   - `favorite-wenku`：folderId 同理（`/wenku` 结尾 → default）；分页拉 `/api/user/favored-wenku/{id}?pageSize=72&sort=update` → 每本书再拉卷目录 → 任务 → addJobs → toast `成功排队 ...页, 共N本小说`（两模块相同）；异常重试比较 `tries > 3` 但 **tries 从不自增 → 理论上无限重试**（上游 quirk，钉住）。
   - default（其他页）：什么都不做。
-- 收尾：errorFlag → 直接 return；否则按 description 去重计数 → success `排队成功 : 共 X 本小说, 均分 Y 分段.`（Y=results 总任务数，包括跨页累计）。
+- 收尾：errorFlag → 直接 return；否则按 `bookKey || url || description` 去重计本数（同名不同书算两本）→ success `排队成功 : 共 X 本小说, 均分 Y 分段.`（Y=results 总任务数，包括跨页累计）；末尾再附 `TaskUtils.queueSuffix(queueStats)`（新增/已在队列跳过/常规已翻完跳过/无章节跳过，0 项不显示）。
 - cnMode：`{常规:常规,过期:过期,重翻:重翻}` 查表缺省回落『常规』（identity 映射）。
 
 ## 5. 自动重试（keep 型，whitelist `/workspace/*`）

@@ -27,12 +27,17 @@
 - `wenkuLinkBuilder(series, name, mode)` → `` `wenku/${series}/${name}?level=${mode}&forceMetadata=false&startIndex=0&endIndex=65536` ``
 - `webLinkBuilder(url, from=0, to=65536, mode)` → `` `web${url}?level=${mode}&forceMetadata=false&startIndex=${from}&endIndex=${to}` ``
 - `wenkuIds()`：页面上所有 `a[href^="/wenku/"]` 的 href 取 `/wenku/` 之后的部分（可含子路径）。
-- `webSearchApi(limit=20)`：由当前 URL 参数拼 `/api/novel?page=&pageSize=&query=&provider=&type=&level=&translate=&sort=`。page 取 `page-1` 下限 0；selected[0..4] 分别是 provider 位掩码/类型/分级/翻译/排序（缺省 0xff/0/0/0/0）；provider 位掩码 kakuyomu=1、syosetu=2、novelup=4、hameln=8、pixiv=16、alphapolis=32，掩码为 0xff 或解出空 → 全部六个。
+- `webSearchApi(limit=20, level=null, apiPage=null)`：由当前 URL 参数拼 `/api/novel?page=&pageSize=&query=&provider=&type=&level=&translate=&sort=`。`page` = `apiPage`（省略时 ⌊站点页首条 / limit⌋）；`selected[0..4]` 分别是 provider 位掩码/类型/分级/翻译/排序（缺省 0xff/0/1 或 0/0/0——分级缺省复刻站点 `whoami.hasNsfwAccess`：有权限=0「全部」，否则=1「一般向」，`level=0` 在服务端算 NSFW，游客会 401）；provider 位掩码 kakuyomu=1、syosetu=2、novelup=4、hameln=8、pixiv=16、alphapolis=32，掩码为 0xff 或解出空 → 全部六个。
+- `siteHasNsfwAccess()`：读 `readSiteToken()` 的 JWT（`web-kit:session:v1`），解 `role`/`crat`，复刻站点 `roleLevel(role) >= restricted 且账号满 30 天`（roleLevels：admin 4 / trusted 3 / member 2 / restricted 1 / banned 0；`crat` 是秒）。读不到/解析失败 → false。
+- `fetchWebList(limit=20, r18Bypass)`：取「从当前站点页首条开始」的 limit 条。站点分页步长固定 `WEB_LIST_PAGE_SIZE=20`，API 只能按 `page×pageSize` 定位——`limit≠20` 时跨页取（`firstPage=⌊start/limit⌋`）再按 `start` 在窗口里的偏移切片，避免第 2 页起漏掉可见页前几条；pageSize 夹到 1..100（服务端 `validatePageSize` 上限 100）。缺省分级遇 401/403 且 URL 没有显式 `selected[2]` 时回退 `level=1` 重试一次。
+- `bookQueueSkip(books, mode)`：排队提示用的统计——`{completed, empty}`：`empty` = `total<=0`（切分会跳过）；`completed` = 常规档 `total-(sakura??gpt) <= 0` 的本数（其余档恒 0）。不改变切分行为。
+- `queueSuffix(stats)`：把 `{added, existing, completed, empty}` 拼成提示尾缀 `（新增 N 个任务，已在队列跳过 M 个，常规模式已翻完跳过 K 本，无章节跳过 J 本）`（为 0 的项不出现）。
 - `assignTasksSmart(novels, jobLimit, chapterLimit, mode)`：
   - undone：normal 模式 `max(total - (sakura ?? gpt), 0)`，否则 `total`；
   - 总未完成 0 → `[]`；任务数 = min(⌊总未完成/chapterLimit⌋, jobLimit)，若 ≤0 且有未完成 → jobLimit；块大小 = ⌈总未完成/任务数⌉；
   - 按 undone 降序逐本切（normal 起点 = total-undone，否则 0），全局计数到 jobLimit 即止。
-- `assignTasksStatic(novels, parts, mode)`：逐本 undone（normal：`total-(sakura??gpt)`，可为负 → ≤0 跳过）；块大小 ⌈undone/parts⌉，起点 normal=total-undone 否则 0；i=0..parts-1，块起点 ≥ 本末尾则跳过，末块的终点一律 = 本的终点。
+  - 结果项 `{task, description, bookKey}`：`bookKey` 取 `novel.bookKey || novel.url`，供提示按「本」计数（同名不同书不会被并成一本）。
+- `assignTasksStatic(novels, parts, mode)`：逐本 undone（normal：`total-(sakura??gpt)`，可为负 → ≤0 跳过）；块大小 ⌈undone/parts⌉，起点 normal=total-undone 否则 0；i=0..parts-1，块起点 ≥ 本末尾则跳过，末块的终点一律 = 本的终点；结果项同样带 `bookKey`。
 - `clickTaskMoveToTop(count, reserve=true)`：**两套工作区 DOM 都认**（2026-10-30 上游重写）——新页取 `.task-item [aria-label="移至队首"]`（icon-only，文案只在 aria-label），旧页取 `.n-thing-header__extra` 内部第一个 button；reserve 时**从最后一个往前**取第 i 个（无按钮跳过）。
 - `workspaceFlavor()`：`.task-item` → `'pipeline'`（新页 `/workspace/{gpt,sakura}-pipeline`）；否则 `.n-list-item` → `'legacy'`（只剩 `/workspace/sakura`）；都没有 → `'none'`。
 - `workspaceJobState()`：按 `keysForPath(pathname)` 读 `jobs` 仓，返回 `{jobs, records}`（非工作区页 / 解析失败 → `null` / 空数组）。
@@ -48,7 +53,7 @@
 - `addGPTWorker(id, model, endpoint, key, amount=null, storeKey=null)`：同上，worker 形状 `{id, type:'api', model, endpoint, key}`；`storeKey` 缺省时写 **`workspace-gpt-pipeline`**（不再随页面/旧仓变化），显式传入则用传入值。
 - `removeWorker(key, id)`：删单个 id。`removeAllWorkers(key, exclude=[])`：**只保留 id 在 exclude 里的**。
 - `addJob(key, task, description, createAt=now)`：无条件追加 `{task, description, createAt}`。
-- `addJobs(key, jobs=[], createAt=now)`：按 task 与已有任务**去重**后追加（createAt 统一为调用时刻）。
+- `addJobs(key, jobs=[], createAt=now)`：**同 task 语义对齐站点 `addWorkspaceJob`**（`web/src/stores/workspaceJob.ts`）——同 task 未完成（无 `finishAt`）→ 跳过；已完成（`finishAt` 有值）→ 覆盖成 `{task, description, createAt}` 重新排队；新 task → 追加（`createAt` 统一为调用时刻）。返回 `{added, skipped}` 供提示用。**不能**改回「一律跳过」：队列没清空时，已跑完的书会永远回不到任务队列。
 - `getUncompletedJobs(key)`：返回归一化后的 `uncompletedJobs` 数组。
 
 ### 5.1 工作区备份（导出/导入；2026-10-12 追加，本仓库自研）
