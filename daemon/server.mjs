@@ -1002,7 +1002,10 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
       // v5：桥接残缺但段数完全相等时改走直铺（部分槽位有旧译的章不再整章跳过）。
       // v6：切分守卫加「nav 裸父条目 + 锚点严格递增」，NCX 嵌套 navPoint 不再漏条目
       //     （回归：poison sugar cookies 把一章切成 351+262 并丢掉中间小节）。
-      const EPUB_PREP_CACHE_VERSION = 'v6';
+      // v7：新增「内容指纹」章节对齐兜底——站点导出形态的扁平 EPUB（无空正文分组项）不再整本拒绝。
+      // v8：槽位拟合（段数不等也能定位）+ 直铺段长闸门 + 章节级救援配对 + 清单可声明「有意留空」槽位
+      //     （回归：婚活圣女 ch1 源站更新后 228 段/111 非空 vs EPUB 98 段，旧逻辑整章丢弃）。
+      const EPUB_PREP_CACHE_VERSION = 'v8';
       const runEpubPrepare = async (book, epubPath) => {
         const buffer = fs.readFileSync(epubPath);
         const fileSha = sha1Buf(buffer);

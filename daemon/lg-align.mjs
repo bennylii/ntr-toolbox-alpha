@@ -439,12 +439,18 @@ export async function verifyImport({
     } else {
       let dstAllEmpty = true;
       let srcHasContent = false;
+      // 清单可以声明「有意留空」的槽位（EPUB 导入：站点作者后加的前書き/後記、并段后的后续槽位）。
+      // 只放行清单里声明过的行——没声明的照旧严格判错，别让这个白名单变成通用豁免。
+      const blank = new Set(Array.isArray(entry.blankSlots) ? entry.blankSlots : []);
       for (let i = 0; i < entry.count; i += 1) {
         const srcEmpty = String(jp[i] || '').trim() === '';
         const dstEmpty = String(range[i] || '').trim() === '';
         if (!dstEmpty) dstAllEmpty = false;
         if (!srcEmpty) srcHasContent = true;
-        if (srcEmpty !== dstEmpty) { reason = `第 ${entry.start + i + 1} 行空/非空模式不一致（疑似行错位）`; break; }
+        if (srcEmpty !== dstEmpty) {
+          if (!srcEmpty && dstEmpty && blank.has(i)) continue;
+          reason = `第 ${entry.start + i + 1} 行空/非空模式不一致（疑似行错位）`; break;
+        }
         if (!srcEmpty && range[i] === jp[i]) untranslated += 1;
       }
       // 整章都没译文（站点导出里就是一行「X翻译缺失。」占位）：说清楚，别报成行错位

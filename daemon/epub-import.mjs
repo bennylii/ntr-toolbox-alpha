@@ -367,7 +367,7 @@ const keyOf = (s) => {
 // siteItems: [{ volumeId, chapterId, titleJp, titleZh }]，chapterId 为空 = 卷/分组项
 // EPUB 侧「空正文项」= 站点导出转 EPUB 时分组标题没有正文留下的空项
 // 返回 { pairs:[{ epubIndex, siteIndex, chapterId, volumeId, title }], extras:[], missing:[], errors:[] }
-export function alignEpubChapters(epubItems, siteItems) {
+export function alignEpubChapters(epubItems, siteItems, opts = {}) {
   const epub = epubItems || [];
   const site = siteItems || [];
   const pairs = [];
@@ -491,8 +491,353 @@ export function alignEpubChapters(epubItems, siteItems) {
     break;
   }
   // 任一段对不上就整本拒绝：只交出部分配对会让后面的章整体错位上传
-  if (errors.length) return { pairs: [], extras, missing, errors };
+  if (errors.length) {
+    // 结构路径拒绝时，若有站点段数/译文（调用方抓到了 chapter-task），再用内容指纹试一次。
+    // 只在结构失败时启用 → 现有能走结构路径的 EPUB 行为逐字节不变。
+    const byContent = alignEpubChaptersByContent(epub, site, opts);
+    if (byContent) {
+      if (!byContent.errors.length) return byContent;   // 结构失败时的 extras 不可信，用内容对齐自己的
+      return { pairs: [], extras: byContent.extras, missing: byContent.missing, errors: byContent.errors, stats: byContent.stats };
+    }
+    return { pairs: [], extras, missing, errors };
+  }
   return { pairs, extras, missing, errors };
+}
+
+// ------------------------------------------------ 章节对齐（内容指纹兜底）----
+// 结构路径（分组锚点）失败时才走这里：站点目录有分组项、EPUB 却是「扁平 + 站点导出器」形态
+// （每章内嵌 <div class="chapter-volume-tag">，没有空正文分组项），两边段结构根本对不上。
+// 判据换成「内容指纹」：站点该章原文非空段数 + 站点现有译文，做单调 DP 求最优配对。
+//   · 段数完全相等 = 同一渲染来源的强证据（站点导出 → EPUB → 再导回，段数几乎逐章相等）；
+//   · 站点已有译文时再加文本相似度（跨译本 Dice 0.2~0.8，无关章 0.06~0.12，分得很开）；
+//   · 站点未译章没有文本证据，只靠段数 + 单调性——下游 buildChapterParagraphs 还会独立校验。
+// 安全阀：配对率 < 80% 或「段数相等」占比 < 50% 一律放弃（调用方保留原结构错误，整本拒绝）。
+export const EPUB_ALIGN_SKIP = 0.10;        // 跳过一个条目的代价
+export const EPUB_ALIGN_EQ_COUNT = 0.60;    // 段数完全相等的基础分
+export const EPUB_ALIGN_SIM_WEIGHT = 0.40;  // 文本相似度权重
+export const EPUB_ALIGN_LEN_WEIGHT = 0.50;  // 段长相关性权重（语言无关：译文与原文的段落长短分布同形）
+export const EPUB_ALIGN_MATCH_PENALTY = 0.25; // 每次配对的固定罚分：没有任何证据的配对（-0.25）
+                                              // 必须比「两边都跳过」（-0.20）更差，否则整本会被硬配成 1:1
+export const EPUB_ALIGN_MIN_COVER = 0.80;   // 配对率下限
+export const EPUB_ALIGN_MIN_ANCHOR = 0.50;  // 其中「段数相等」的比例下限
+export const EPUB_ALIGN_LEN_FLOOR = 0.60;   // 直铺前的段长相关性下限（见 buildChapterParagraphs）
+export const EPUB_ALIGN_WIN_FLOOR = 0.80;   // 章节级「救援配对」的窗口相关性下限（站点未译章的唯一证据）
+export const EPUB_RESCUE_MAX_DELTA = 24;    // 救援配对只在「站点比 EPUB 多出这么多段」以内尝试（前書き/後記的量级）
+export const EPUB_RESCUE_MAX_PAIRS = 64;    // 救援只在一小撮漏配条目之间做（空隙内两两组合上限）
+export const EPUB_RESCUE_MAX_GAP = 8;       // 章节级「救援配对」只在两侧都不超过 8 个未配对条目时做
+
+// 段长先验：同一章的两次独立翻译，段落长短分布几乎同形（同一批句子、同样的折行），
+// 相关系数实测「正确配对 p05 ≈ 0.90 / 中位 0.94」，错位一格就掉到 0.2 以下。
+// 与文本相似度互补：站点未译章没有译文可比（跨译本 Dice 用不上），但它有**日文原文段长**。
+// 先取 log 压掉长段主导（否则一章里两三个超长段会把其余段的相关性淹掉）。
+const logLens = (lens) => {
+  const v = (lens || []).map((x) => Math.log(1 + Number(x) || 1));
+  const mean = v.length ? v.reduce((s, x) => s + x, 0) / v.length : 0;
+  return { v, mean };
+};
+const corrOfLens = (a, b, minN = 6) => {
+  if (!a || !b) return 0;
+  const n = Math.min(a.v.length, b.v.length);
+  if (n < minN) return 0;
+  let num = 0;
+  let da = 0;
+  let db = 0;
+  for (let k = 0; k < n; k += 1) {
+    const la = a.v[k] - a.mean;
+    const lb = b.v[k] - b.mean;
+    num += la * lb;
+    da += la * la;
+    db += lb * lb;
+  }
+  return da > 0 && db > 0 ? num / Math.sqrt(da * db) : 0;
+};
+
+// 段长「窗口相关性」：EPUB 的一整串段落 vs 站点某段**连续窗口**的相关系数。
+// corrOfLens 按位置从头比，站点多出前書き/後記时窗口整体偏移，相关性会直接掉到 0；
+// 这里把窗口起点也解出来（段数不等也能比）。用于章节级救援配对与槽位拟合的判据。
+const windowCorrOf = (siteLens, epubLens, minN = 12) => {
+  const S = (siteLens || []).map((x) => Number(x) || 0);
+  const E = (epubLens || []).map((x) => Number(x) || 0);
+  if (S.length < minN || E.length < minN) return 0;
+  const zE = logLens(E);
+  if (E.length > S.length) return Math.max(0, corrOfLens(zE, logLens(S), minN));
+  let best = 0;
+  for (let off = 0; off + E.length <= S.length; off += 1) {
+    const c = corrOfLens(zE, logLens(S.slice(off, off + E.length)), minN);
+    if (c > best) best = c;
+  }
+  return Math.max(0, best);
+};
+
+const normLen = (norm) => (norm.length < 2 ? 0 : norm.length - 1);
+const diceOfMaps = (a, b) => {
+  if (!a.norm || !b.norm) return 0;
+  if (a.norm === b.norm) return 1;
+  if (!a.map.size || !b.map.size) return 0;
+  const [small, big] = a.map.size <= b.map.size ? [a, b] : [b, a];
+  let inter = 0;
+  for (const [g, n] of small.map) {
+    const m = big.map.get(g);
+    if (m) inter += Math.min(n, m);
+  }
+  return (2 * inter) / (a.norm.length + b.norm.length - 2);
+};
+const fingerprintOf = (text) => {
+  const norm = normalizeForMatch(text);
+  return { norm, map: normLen(norm) ? bigrams(norm) : new Map() };
+};
+
+// 返回 { pairs, extras, missing, errors, stats } —— 与 alignEpubChapters 同形状，多一个 stats
+// siteLens（可选）：站点每章「原文非空段落的字符长度数组」，给了就启用段长先验
+export function alignEpubChaptersByContent(epubItems, siteItems, { siteCounts, siteTexts, siteLens } = {}) {
+  const epub = epubItems || [];
+  const site = siteItems || [];
+  const counts = Array.isArray(siteCounts) ? siteCounts : null;
+  if (!counts) return null;
+  const extras = [];
+  const missing = [];
+
+  // EPUB 侧：空正文项是结构页（封面/目录/分卷页），直接进 extras，不参与配对
+  const E = [];
+  epub.forEach((it, i) => {
+    const paras = it.paragraphs || [];
+    if (paras.length === 0) {
+      extras.push({ epubIndex: i, title: it.title || '', paragraphs: 0, reason: 'EPUB 结构页（站点目录无对应分组条目，已跳过）' });
+      return;
+    }
+    const content = paras.map((p) => String(p == null ? '' : p)).filter((p) => p.trim() !== '');
+    E.push({
+      index: i,
+      count: paras.length,
+      lens: logLens(content.map((p) => p.length)),
+      raw: content.map((p) => p.length),
+      fp: fingerprintOf(content.join('')),
+    });
+  });
+  const S = [];
+  site.forEach((s, j) => {
+    if (!s.chapterId) return;
+    const raw = Array.isArray(siteLens) && Array.isArray(siteLens[j]) ? siteLens[j] : [];
+    S.push({
+      index: j,
+      count: Math.max(0, Math.floor(Number(counts[j]) || 0)),
+      lens: logLens(raw),
+      raw,
+      fp: fingerprintOf(String((siteTexts && siteTexts[j]) || '')),
+    });
+  });
+  if (E.length === 0 || S.length === 0) return null;
+
+  // 单调 DP：三种走法（配对 / 跳过 EPUB 项 / 跳过站点章），取总分最高路径。
+  // 段数相等的格子才算相似度（其余格子文本证据无意义，也省掉 20 万次 Dice）。
+  const nE = E.length;
+  const nS = S.length;
+  const NEG = -Infinity;
+  const score = new Float64Array((nE + 1) * (nS + 1)).fill(NEG);
+  const from = new Uint8Array((nE + 1) * (nS + 1)); // 0=配对 1=跳 EPUB 2=跳站点
+  const at = (a, b) => a * (nS + 1) + b;
+  score[at(0, 0)] = 0;
+  const matchScore = (a, b) => {
+    const e = E[a];
+    const s = S[b];
+    const eq = e.count > 0 && e.count === s.count;
+    let sim = 0;
+    // 文本证据只在「段数接近」的格子上算：差太远的两章比对全文既慢又没意义
+    //（跨译本正确配对的段数差实测 ≤ 20%，这里放到 35% 留余量）。
+    const near = Math.abs(e.count - s.count) <= Math.max(6, 0.35 * Math.max(e.count, s.count));
+    if (e.fp.norm && s.fp.norm && (eq || near)) sim = diceOfMaps(e.fp, s.fp);
+    // 段长先验：站点未译章（没有译文可比）唯一的结构性证据，同时也压住「段数恰好相等」的假配对。
+    // 只在段数接近时算——差得远的先验没有可比意义。
+    const lenCorr = near ? Math.max(0, corrOfLens(e.lens, s.lens)) : 0;
+    return {
+      score: (eq ? EPUB_ALIGN_EQ_COUNT : 0) + EPUB_ALIGN_SIM_WEIGHT * sim
+        + EPUB_ALIGN_LEN_WEIGHT * lenCorr - EPUB_ALIGN_MATCH_PENALTY,
+      eq,
+      lenCorr,
+    };
+  };
+  for (let a = 0; a <= nE; a += 1) {
+    for (let b = 0; b <= nS; b += 1) {
+      if (a === 0 && b === 0) continue;
+      let best = NEG;
+      let dir = 0;
+      if (a > 0 && b > 0) {
+        const prev = score[at(a - 1, b - 1)];
+        if (prev > NEG) { const v = prev + matchScore(a - 1, b - 1).score; if (v > best) { best = v; dir = 0; } }
+      }
+      if (a > 0) {
+        const prev = score[at(a - 1, b)];
+        if (prev > NEG) { const v = prev - EPUB_ALIGN_SKIP; if (v > best) { best = v; dir = 1; } }
+      }
+      if (b > 0) {
+        const prev = score[at(a, b - 1)];
+        if (prev > NEG) { const v = prev - EPUB_ALIGN_SKIP; if (v > best) { best = v; dir = 2; } }
+      }
+      if (best > NEG) { score[at(a, b)] = best; from[at(a, b)] = dir; }
+    }
+  }
+  // 回溯
+  const pairs = [];
+  const eqPairs = [];
+  let a = nE;
+  let b = nS;
+  const skippedE = [];
+  const skippedS = [];
+  while (a > 0 || b > 0) {
+    const dir = from[at(a, b)];
+    if (dir === 0) {
+      const e = E[a - 1];
+      const s = S[b - 1];
+      const ms = matchScore(a - 1, b - 1);
+      pairs.push({ epubIndex: e.index, siteIndex: s.index, eq: ms.eq, a: a - 1, b: b - 1 });
+      if (ms.eq) eqPairs.push(pairs[pairs.length - 1]);
+      a -= 1; b -= 1;
+    } else if (dir === 1) {
+      skippedE.push(a - 1);
+      a -= 1;
+    } else {
+      skippedS.push(b - 1);
+      b -= 1;
+    }
+  }
+  pairs.reverse();
+
+  // 区间填补：两个可信锚点之间，若两侧剩下的条目数正好相等，段数差异就只是「换行切分不同」，
+  // 按序 1:1 补齐（与 alignParagraphs 的「等段数强制 1:1、必须有锚点才生效」同一原则）。
+  // 只在「左右都有锚点」的区间填——书首/书尾的空隙不填，那正是最容易错位的地方。
+  const pairAtA = new Set(pairs.map((p) => p.a));
+  const pairAtB = new Set(pairs.map((p) => p.b));
+  const boundsE = [-1, ...pairs.map((p) => p.a).sort((x, y) => x - y), nE];
+  const boundsS = [-1, ...pairs.map((p) => p.b).sort((x, y) => x - y), nS];
+  const gapFilled = [];
+  const filledA = new Set();
+  const filledB = new Set();
+  for (let k = 1; k + 2 < boundsE.length; k += 1) {
+    const loE = boundsE[k];
+    const hiE = boundsE[k + 1];
+    const loS = boundsS[k];
+    const hiS = boundsS[k + 1];
+    const gapE = [];
+    const gapS = [];
+    for (let a2 = loE + 1; a2 < hiE; a2 += 1) gapE.push(a2);
+    for (let b2 = loS + 1; b2 < hiS; b2 += 1) gapS.push(b2);
+    if (!gapE.length || gapE.length !== gapS.length) continue;
+    for (let m = 0; m < gapE.length; m += 1) {
+      const e = E[gapE[m]];
+      const s = S[gapS[m]];
+      if (pairAtA.has(gapE[m]) || pairAtB.has(gapS[m])) continue;
+      const np = { epubIndex: e.index, siteIndex: s.index, eq: e.count === s.count, a: gapE[m], b: gapS[m], gapFilled: true };
+      pairs.push(np);
+      gapFilled.push(np);
+      filledA.add(gapE[m]);
+      filledB.add(gapS[m]);
+      if (np.eq) eqPairs.push(np);
+    }
+  }
+  pairs.sort((x, y) => x.a - y.a);
+
+  // ---- 救援配对（单侧漏配）----
+  // DP 里「配对」要扣固定罚分（EPUB_ALIGN_MATCH_PENALTY），一个「站点段数与 EPUB 差很多、
+  // 又没有译文可比」的章会算不出任何证据 → 输给「两边都跳过」，直接被丢进 extras/missing。
+  // 真机：婚活圣女 第 1 章源站更新后站点 111 非空段（新增前書き/後記）而 EPUB 只有 98 段，
+  // 连文本证据都没有（站点四车道译文被清空），DP 判 extras——可它其实是**正确对应**的那一章。
+  // 段数不等时位置相关的相关性没意义，但「EPUB 整串段长 vs 站点某连续窗口」的窗口相关性
+  // 完全独立于语言（实测正确配对 0.90，错误候选中位 0.45，最差也留 0.15 余量）。
+  // 只在**同一段空隙内**（两个已确认锚点之间，或书首/书尾的空隙）的漏配条目之间做，
+  // 且要求过 WIN_FLOOR + 段数差在 RESCUE_MAX_DELTA 内，避免抢已配上的章、也避免跨几十章乱配。
+  const rescueAny = (() => {
+    const score = (ei, si) => {
+      const e = E[ei];
+      const s = S[si];
+      // 一侧是「该章节缺失。」占位/结构页就没有段落可比
+      if (e.raw.length < 12 || s.raw.length < 12) return 0;
+      // 站点比 EPUB 少 = EPUB 多出的是别的章，不救（宁可留 missing）
+      if (e.raw.length > s.raw.length) return 0;
+      if (s.raw.length - e.raw.length > EPUB_RESCUE_MAX_DELTA) return 0;
+      const c = windowCorrOf(s.raw, e.raw);
+      return c >= EPUB_ALIGN_WIN_FLOOR ? c : 0;
+    };
+    let gained = 0;
+    // 逐空隙：空隙边界就是相邻两个锚点（-1 / nE / nS 视为书首书尾）
+    for (let k = 0; k + 1 < boundsE.length; k += 1) {
+      const gapE = [];
+      const gapS = [];
+      for (let a2 = boundsE[k] + 1; a2 < boundsE[k + 1]; a2 += 1) {
+        if (!pairAtA.has(a2) && !filledA.has(a2)) gapE.push(a2);
+      }
+      for (let b2 = boundsS[k] + 1; b2 < boundsS[k + 1]; b2 += 1) {
+        if (!pairAtB.has(b2) && !filledB.has(b2)) gapS.push(b2);
+      }
+      if (!gapE.length || !gapS.length) continue;
+      if (gapE.length > EPUB_RESCUE_MAX_GAP || gapS.length > EPUB_RESCUE_MAX_GAP) continue;
+      if (gapE.length * gapS.length > EPUB_RESCUE_MAX_PAIRS) continue;
+      // 贪心 + 取最高分：每轮取当前最高分，两侧同时划掉后重算（空隙小，暴力足够）
+      for (;;) {
+        let best = 0;
+        let bi = -1;
+        let bj = -1;
+        for (let x = 0; x < gapE.length; x += 1) {
+          const ei = gapE[x];
+          if (ei < 0) continue;
+          for (let y = 0; y < gapS.length; y += 1) {
+            const si = gapS[y];
+            if (si < 0) continue;
+            const c = score(ei, si);
+            if (c > best) { best = c; bi = x; bj = y; }
+          }
+        }
+        if (bi < 0) break;
+        const e = E[gapE[bi]];
+        const s = S[gapS[bj]];
+        const np = { epubIndex: e.index, siteIndex: s.index, eq: e.count === s.count, a: gapE[bi], b: gapS[bj], rescued: true };
+        pairs.push(np);
+        if (np.eq) eqPairs.push(np);
+        pairAtA.add(gapE[bi]);
+        pairAtB.add(gapS[bj]);
+        gapE[bi] = -1;
+        gapS[bj] = -1;
+        gained += 1;
+      }
+    }
+    if (gained) pairs.sort((x, y) => x.a - y.a);
+    return gained;
+  })();
+
+  for (const ei of skippedE) {
+    if (pairAtA.has(ei) || filledA.has(ei)) continue;
+    const idx = E[ei].index;
+    extras.push({ epubIndex: idx, title: epub[idx].title || '', paragraphs: epub[idx].paragraphs.length, reason: '未找到可信对应章（段数与文本证据都不足，已跳过）' });
+  }
+  for (const si of skippedS) {
+    if (pairAtB.has(si) || filledB.has(si)) continue;
+    const s = S[si];
+    missing.push({ siteIndex: s.index, chapterId: site[s.index].chapterId, titleJp: site[s.index].titleJp || '', titleZh: site[s.index].titleZh || '', reason: 'EPUB 里没有对应章节（保留站点现有译文）' });
+  }
+  const stats = {
+    epubContent: nE, siteContent: nS, paired: pairs.length,
+    equalCount: eqPairs.length,
+    rescued: rescueAny,
+    gapFilled: gapFilled.length,
+    coverage: pairs.length / Math.max(1, Math.min(nE, nS)),
+    anchorRate: pairs.length ? eqPairs.length / pairs.length : 0,
+  };
+  // 安全阀：配对不足 / 段数相等证据不足 → 放弃（调用方沿用结构错误，整本拒绝，不猜）
+  if (stats.coverage < EPUB_ALIGN_MIN_COVER || stats.anchorRate < EPUB_ALIGN_MIN_ANCHOR) {
+    return {
+      pairs: [], extras, missing, stats,
+      errors: [`内容指纹对齐不可信：配对 ${pairs.length}/${Math.min(nE, nS)} 章（${(stats.coverage * 100).toFixed(0)}%），其中段数相等仅 ${eqPairs.length} 章（${(stats.anchorRate * 100).toFixed(0)}%）——拒绝错位上传`],
+    };
+  }
+  const out = pairs.map((p) => ({
+    epubIndex: p.epubIndex,
+    siteIndex: p.siteIndex,
+    chapterId: String(site[p.siteIndex].chapterId),
+    volumeId: site[p.siteIndex].volumeId || '',
+    title: site[p.siteIndex].titleZh || site[p.siteIndex].titleJp || '',
+    titleJp: site[p.siteIndex].titleJp || '',
+    epubTitle: epub[p.epubIndex].title || '',
+  }));
+  return { pairs: out, extras, missing, errors: [], stats, byContent: true };
 }
 
 // ------------------------------------------------ 段落对齐（核心）----
@@ -708,6 +1053,81 @@ export const EPUB_LEN_TAU = 0.25;      // 长度差衰减尺度
 export const EPUB_LEN_GATE = 0.80;     // 段长比闸门（|ln| ≤ 0.8，约 2.2 倍以内）
 export const EPUB_MIN_SIM = 0.05;      // 文本证据下限（防止纯长度配对）
 
+// 「槽位拟合」：站点槽位数 ≠ EPUB 段数时的受控定位（只用于直铺路径，不参与桥接模糊对齐）。
+// 两种真实形态都靠它救回来，判据统一是**段长相关性**（语言无关，见上面 logLens 的定标）：
+//   ① 站点多出的段是作者后加的「前書き / 後記 / 插图链接」——EPUB 只覆盖其中一段**连续窗口**，
+//      前后多出来的段按「站点没有对应 EPUB 段」保留空串（不猜内容、也不会错位）。
+//   ② 站点把一句拆成了多段（换行切分不同）——窗口内允许把相邻 1~MAX 段合并回 EPUB 的一段，
+//      合并后的译文按原文总长回填到这些槽位（拆开的槽位都拿到同一段译文会重复，故只放首个槽位、
+//      其余留空；空/非空模式由调用方按站点原文校正）。
+// 代价函数在「log 段长的章内 z-score」上做平方差之和：等价于最大化相关性，但不需要先知道
+// 哪一段对哪一段（窗口位置由 DP 一起解出来）。
+export const EPUB_SLOT_GROUP_MAX = 3;
+// 合并惩罚：把 k 段并成一段要额外付 (k-1) × PENALTY 的代价。
+// 没有它 DP 会倾向于「顺手并两段」——并段在长度上常常也能凑出不错的 z 匹配（真机 ch1 试过：
+// 只有 1 处真实拆行，不惩罚时解出 3 处）。真实拆行的证据很强（两个半段各差 ~1 个标准差），
+// 0.05 的量级足以让「可并可不并」的格子选择不并。
+export const EPUB_SLOT_GROUP_PENALTY = 0.05;
+export function fitEpubToSlots(siteLens, epubLens, { maxGroup = EPUB_SLOT_GROUP_MAX, groupPenalty = EPUB_SLOT_GROUP_PENALTY } = {}) {
+  const S = (siteLens || []).map((x) => Number(x) || 0);
+  const E = (epubLens || []).map((x) => Number(x) || 0);
+  const nS = S.length;
+  const nE = E.length;
+  if (!nS || !nE) return null;
+  const zS = logLens(S);
+  const zE = logLens(E);
+  // logLens 只给 v/mean，标准差在这里补（z-score 齐化后才能跨章比较「相对长短」）
+  const sdOf = (v, mean) => {
+    const n = v.length;
+    if (n < 2) return 1;
+    const s = Math.sqrt(v.reduce((acc, x) => acc + (x - mean) ** 2, 0) / n);
+    return s > 0 ? s : 1;
+  };
+  const sdS = sdOf(zS.v, zS.mean);
+  const sdE = sdOf(zE.v, zE.mean);
+  const zOf = (rel) => (rel - zS.mean) / sdS;
+  const zEi = E.map((x) => (Math.log(1 + x) - zE.mean) / sdE);
+  const dp = Array.from({ length: nS + 1 }, () => new Float64Array(nE + 1).fill(Infinity));
+  const back = Array.from({ length: nS + 1 }, () => new Int32Array(nE + 1));
+  // 前导空档免费：EPUB 的正文不必从站点第 0 段开始（前書き）
+  for (let i = 0; i <= nS; i += 1) dp[i][0] = 0;
+  for (let j = 1; j <= nE; j += 1) {
+    for (let i = j; i <= nS; i += 1) {
+      for (let k = 1; k <= maxGroup && i - k >= j - 1; k += 1) {
+        const prev = dp[i - k][j - 1];
+        if (prev === Infinity) continue;
+        const merged = Math.log(1 + S.slice(i - k, i).reduce((s, x) => s + x, 0));
+        const c = prev + (zOf(merged) - zEi[j - 1]) ** 2 + (k - 1) * groupPenalty;
+        if (c < dp[i][j]) { dp[i][j] = c; back[i][j] = k; }
+      }
+    }
+  }
+  // 尾部空档也免费（後記）：取「用完 nE 段」里代价最小的落点
+  let bestEnd = -1;
+  let bestCost = Infinity;
+  for (let i = 0; i <= nS; i += 1) if (dp[i][nE] < bestCost) { bestCost = dp[i][nE]; bestEnd = i; }
+  if (bestEnd < 0 || bestCost === Infinity) return null;
+  const groups = [];
+  let i = bestEnd;
+  let j = nE;
+  while (j > 0) {
+    const k = back[i][j];
+    if (!k) return null;
+    groups.push({ from: i - k, to: i, k });
+    i -= k;
+    j -= 1;
+  }
+  groups.reverse();
+  const groupLens = groups.map((g) => S.slice(g.from, g.to).reduce((s, x) => s + x, 0));
+  return {
+    groups,
+    siteFrom: groups[0].from,
+    siteTo: groups[groups.length - 1].to,
+    corr: corrOfLens(logLens(groupLens), logLens(E)),
+    mergedCount: groups.filter((g) => g.k > 1).length,
+  };
+}
+
 // jp:      站点原文段落数组（长度 = 站点要求的槽位数，含空段）
 // bridge:  站点该章现有译文数组（长度同 jp；缺失/为空 → 无法定位该槽位）
 // epubParas: EPUB 该章的正文段落
@@ -741,15 +1161,103 @@ export function buildChapterParagraphs({ epubParas, jp, bridge, minCoverage = 0.
   const epubContent = paras.filter((p) => p.trim() !== '');
   const bridgeAllEmpty = bridgeList.every((t) => t.trim() === '');
   const bridgeUsable = bridgeList.length === total && !bridgeAllEmpty;
-  if (bridgeAllEmpty) {
-    if (epubContent.length !== contentIdx.length) {
-      return fail(`站点该章还没有译文且 EPUB 段数对不上（EPUB 非空 ${epubContent.length} / 站点原文非空 ${contentIdx.length}，无法定位）`);
+  // 直铺前的段长校验：站点未译 / 部分槽位有译的章没有旧译可比，只能靠「段数相等」定位，
+  // 这是唯一一条**没有下游校验**的路径（铺完直接判 ok）。同一章的日文原文与译文段落长短
+  // 分布几乎同形（实测正确配对 p05≈0.90、中位 0.94；错位一格就掉到 0.2 以下），
+  // 所以段数相等还不够——相关性也必须过闸，否则「恰好同段数的相邻章」会被错铺。
+  // 回归：婚活圣女 si=454（EPUB 该章只是「该章节缺失。」占位）被错配到相邻章，段数同为 67，
+  // 相关性仅 0.08，旧逻辑直接铺位判 ok。
+  const lensOk = () => {
+    const jpLens = contentIdx.map((i) => jpList[i].length);
+    // 段数太少（<6）时相关系数没有统计意义，不做判断（保持旧行为：直接铺）
+    if (jpLens.length < 6) return { corr: 0, ok: true, skipped: true };
+    const corr = corrOfLens(logLens(jpLens), logLens(epubContent.map((p) => p.length)));
+    return { corr, ok: corr >= EPUB_ALIGN_LEN_FLOOR };
+  };
+  // 站点非空段数与 EPUB 非空段数相等 → 按序 1:1 直铺（需过段长闸门）。
+  // 不等时退回「槽位拟合」：允许 EPUB 只覆盖一段连续窗口（前書き/後記/插图是站点后加的），
+  // 并允许窗口内把站点被拆开的相邻段合并回 EPUB 的一段。判据仍是段长相关性。
+  const directPlan = () => {
+    const jpLens = contentIdx.map((i) => jpList[i].length);
+    const epubLens = epubContent.map((p) => p.length);
+    if (epubContent.length === contentIdx.length) {
+      const gate = lensOk();
+      return { ok: gate.ok, corr: gate.corr, groups: null, skipped: gate.skipped };
     }
+    // 段数不等时只有「两侧都够长」才允许槽位拟合：短章（任一侧 < 6 段）的相关系数没有统计意义，
+    // 拟合出来的窗口/合并全是瞎猜——退回「段数必须相等」，可定位才铺（与旧行为一致）。
+    if (jpLens.length < 6 || epubLens.length < 6) {
+      return { ok: false, corr: 0, groups: null, short: true };
+    }
+    const fit = fitEpubToSlots(jpLens, epubLens);
+    if (!fit) return { ok: false, corr: 0, groups: null };
+    return { ok: fit.corr >= EPUB_ALIGN_LEN_FLOOR, corr: fit.corr, groups: fit.groups, fit };
+  };
+  // 按 groups（或等段数时的一一对应）把 EPUB 译文铺进站点槽位，并返回「有意留空的槽位」。
+  // 合并组（k>1）：译文只能放首个槽位，其余留空——同一段译文重复贴在几个槽位上会在回读时
+  // 看着像重复段落；空槽位在站点侧是合法取值（updateChapterTranslation 只校验段落数）。
+  // 前書き/後記（EPUB 里没有的那些站点点缀段）也留空：没有译文可比就是没有，不拿日文原文冒充。
+  // 这些槽位进 blankSlots 白名单，由终检与 verifyImport 放行（只放行白名单内的空，其余照旧严格）。
+  const layDirect = (groups) => {
     const paragraphsZhDirect = new Array(total).fill('');
-    for (let k = 0; k < contentIdx.length; k += 1) paragraphsZhDirect[contentIdx[k]] = epubContent[k];
+    const blank = new Set();
+    if (!groups) {
+      for (let k = 0; k < contentIdx.length; k += 1) paragraphsZhDirect[contentIdx[k]] = epubContent[k];
+    } else {
+      for (let g = 0; g < groups.length; g += 1) {
+        const grp = groups[g];
+        paragraphsZhDirect[contentIdx[grp.from]] = epubContent[g];
+        for (let s = grp.from + 1; s < grp.to; s += 1) {
+          paragraphsZhDirect[contentIdx[s]] = '';
+          blank.add(contentIdx[s]);
+        }
+      }
+      // 窗口外的前書き/後記：站点有原文但 EPUB 没有对应段 → 有意留空
+      for (let s = 0; s < contentIdx.length; s += 1) {
+        const covered = s >= groups[0].from && s < groups[groups.length - 1].to;
+        if (!covered) blank.add(contentIdx[s]);
+      }
+    }
+    for (const i of blank) {
+      if (String(paragraphsZhDirect[i] || '').trim() !== '') blank.delete(i);
+    }
+    return { paragraphsZh: paragraphsZhDirect, blankSlots: [...blank].sort((a, b) => a - b) };
+  };
+  // 直铺结果统一收口：统计 + 终检（长度 / 白名单外的空模式）
+  const finishDirect = (plan, extra) => {
+    const laid = layDirect(plan.groups);
     stats.matched = contentIdx.length;
     stats.coverage = 1;
-    return { status: 'ok', paragraphsZh: paragraphsZhDirect, reason: '', stats };
+    stats.lenCorr = plan.corr;
+    Object.assign(stats, extra || {});
+    if (plan.groups) {
+      stats.slotFit = true;
+      stats.merged = plan.groups.filter((g) => g.k > 1).length;
+      if (plan.fit) stats.trimmed = contentIdx.length - (plan.fit.siteTo - plan.fit.siteFrom);
+    }
+    stats.blankSlots = laid.blankSlots.length;
+    if (laid.paragraphsZh.length !== total) return fail('内部错误：铺位后长度与站点原文不一致');
+    const blankSet = new Set(laid.blankSlots);
+    for (let i = 0; i < total; i += 1) {
+      const srcEmpty = jpList[i].trim() === '';
+      const dstEmpty = String(laid.paragraphsZh[i] || '').trim() === '';
+      if (srcEmpty === dstEmpty) continue;
+      // 站点有原文而译文空：只允许白名单（EPUB 未覆盖的前書き/後記/并段后续槽位）
+      if (!srcEmpty && dstEmpty && blankSet.has(i)) continue;
+      return fail(`第 ${i + 1} 段空/非空模式与站点原文不一致（拒绝上传）`);
+    }
+    return { status: 'ok', paragraphsZh: laid.paragraphsZh, blankSlots: laid.blankSlots, reason: '', stats };
+  };
+  if (bridgeAllEmpty) {
+    const plan = directPlan();
+    if (!plan.ok) {
+      return fail(epubContent.length === contentIdx.length
+        ? `站点该章还没有译文，且 EPUB 段落长短与原文对不上（相关性 ${plan.corr.toFixed(2)}，低于 ${EPUB_ALIGN_LEN_FLOOR}）——疑似章节错位，整章跳过`
+        : (plan.short
+          ? `站点该章还没有译文且 EPUB 段数对不上（EPUB 非空 ${epubContent.length} / 站点原文非空 ${contentIdx.length}），段数太少无法定位，整章跳过`
+          : `站点该章还没有译文且 EPUB 段数对不上（EPUB 非空 ${epubContent.length} / 站点原文非空 ${contentIdx.length}），槽位拟合相关性只有 ${plan.corr.toFixed(3)}（低于 ${EPUB_ALIGN_LEN_FLOOR}）——无法定位，整章跳过`));
+    }
+    return finishDirect(plan);
   }
   if (bridgeList.length !== total) return fail('站点该章现有译文与原文段落数不一致（无法定位）');
 
@@ -762,13 +1270,11 @@ export function buildChapterParagraphs({ epubParas, jp, bridge, minCoverage = 0.
     // 非空槽位（空段槽位保持空），不需要桥接猜测。
     // 回归：ひなととーか EPUB 与站点 201 章段数逐章完全相等，站点 21 章只有部分槽位有旧译，
     // 旧逻辑把这些章整章跳过（180/201），白丢已完全对齐的译文。
+    // 段数不等时同样走「槽位拟合」，与整章未译那条路径共用同一套判据。
+    const plan = directPlan();
+    if (plan.ok) return finishDirect(plan, { directFill: true });
     if (epubContent.length === contentIdx.length) {
-      const paragraphsZhDirect = new Array(total).fill('');
-      for (let k = 0; k < contentIdx.length; k += 1) paragraphsZhDirect[contentIdx[k]] = epubContent[k];
-      stats.matched = contentIdx.length;
-      stats.coverage = 1;
-      stats.directFill = true;
-      return { status: 'ok', paragraphsZh: paragraphsZhDirect, reason: '', stats };
+      return fail(`站点该章有 ${emptyBridge} 个正文槽位还没有译文，且 EPUB 段落长短与原文对不上（相关性 ${plan.corr.toFixed(2)}，低于 ${EPUB_ALIGN_LEN_FLOOR}）——疑似章节错位，整章跳过`);
     }
     return fail(`站点该章有 ${emptyBridge} 个正文槽位还没有译文，无法定位 EPUB 段落对应关系（整章跳过）`);
   }
@@ -856,15 +1362,6 @@ export async function prepareEpubImport({
       });
     }
   }
-  const align = alignEpubChapters(parsed.items, siteItems);
-  if (align.errors.length) {
-    const e = new Error(align.errors[0]);
-    e.code = 'epub_align_failed';
-    e.details = align.errors;
-    throw e;
-  }
-  say(`章节对齐：${align.pairs.length} 章可提交 / 跳过 ${align.extras.length} 个多出条目`);
-
   const entries = [];
   const lines = [];
   const chapters = [];
@@ -887,8 +1384,64 @@ export async function prepareEpubImport({
     }
     return { err: new Error('章节获取失败（未知）') };
   };
+
+  // 内容指纹兜底要先拿到「站点每章原文段数 + 现有译文」才能配对，所以抓取顺序分两种：
+  //   结构对齐成功（现有 EPUB 全部走这条）→ 只抓配对上的章，行为与以前完全一致；
+  //   结构对齐失败（站点有分组条目、EPUB 是扁平导出形态）→ 先全量抓一遍再配对，
+  //   抓到的 DTO 缓存下来给后面的铺位复用，总请求数与结构路径持平（不翻倍）。
+  const prefetched = new Map();
+  const coll = () => {
+    const counts = new Array(siteItems.length).fill(0);
+    const texts = new Array(siteItems.length).fill('');
+    const lens = new Array(siteItems.length).fill(null);
+    for (let j = 0; j < siteItems.length; j += 1) {
+      const dto = prefetched.get(siteItems[j].chapterId);
+      if (!dto) continue;
+      const jp = (dto.paragraphJp || []).map((x) => String(x == null ? '' : x));
+      const bridge = Array.isArray(dto.oldParagraphZh) ? dto.oldParagraphZh.map((x) => String(x == null ? '' : x)) : [];
+      counts[j] = jp.filter((x) => x.trim() !== '').length;
+      texts[j] = bridge.filter((x) => x.trim() !== '').join('');
+      lens[j] = jp.filter((x) => x.trim() !== '').map((x) => x.length);
+    }
+    return { counts, texts, lens };
+  };
+  const prefetchAll = async () => {
+    let done = 0;
+    const total = siteItems.filter((s) => s.chapterId).length;
+    for (const it of siteItems) {
+      if (!it.chapterId) continue;
+      const r = await fetchChapter(it);
+      if (r.needAuth) { needAuth = true; return false; }
+      if (r.dto) prefetched.set(it.chapterId, r.dto);
+      done += 1;
+      if (done % 20 === 0) say(`结构对齐未通过，改用内容指纹：抓取站点章节 ${done}/${total}…`);
+    }
+    return true;
+  };
+  let align = alignEpubChapters(parsed.items, siteItems);
+  if (align.errors.length) {
+    say(`结构对齐未通过（${align.errors[0]}），改按内容指纹配对…`);
+    if (!await prefetchAll()) {
+      const e = new Error('凭据失效（401）：EPUB 导入准备阶段被站点拒绝——重新同步凭据后重试');
+      e.code = 'need_auth';
+      throw e;
+    }
+    const { counts, texts, lens } = coll();
+    align = alignEpubChapters(parsed.items, siteItems, { siteCounts: counts, siteTexts: texts, siteLens: lens });
+  }
+  if (align.errors.length) {
+    const e = new Error(align.errors[0]);
+    e.code = 'epub_align_failed';
+    e.details = align.errors;
+    throw e;
+  }
+  if (align.stats) say(`内容指纹配对：${align.stats.paired} 章（段数相等 ${align.stats.equalCount} 章 / 站点缺 ${(align.missing || []).length} 章）`);
+  say(`章节对齐：${align.pairs.length} 章可提交 / 跳过 ${align.extras.length} 个多出条目`);
+
   const fetched = new Array(align.pairs.length).fill(null);
   for (let i = 0; i < align.pairs.length; i += 1) {
+    const hit = prefetched.get(align.pairs[i].chapterId);
+    if (hit) { fetched[i] = { dto: hit }; continue; }
     const r = await fetchChapter(align.pairs[i]);
     if (r.needAuth) { needAuth = true; break; }
     fetched[i] = r;
@@ -957,6 +1510,10 @@ export async function prepareEpubImport({
       start: cursor,
       count: paragraphsZh.length,
       jpSha1: sha1(jp.join('\n')),
+      // 有意留空的槽位（EPUB 没覆盖的前書き/後記、并段后的后续槽位）：verifyImport 只对
+      // 清单里声明过的这些行放行空/非空不一致，未声明的照旧严格判错。没有就不写这个键
+      // （保持旧清单逐字节兼容）。
+      ...(built.blankSlots && built.blankSlots.length ? { blankSlots: built.blankSlots } : {}),
     });
     for (const line of paragraphsZh) lines.push(line);
     cursor += paragraphsZh.length;
