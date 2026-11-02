@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const MOCK = process.env.MOCK_ORIGIN || 'http://127.0.0.1:8790';
@@ -3277,6 +3278,103 @@ await t('/run lg-import：EPUB 生成的契约文件可提交（limit=1 → 只�
   const stats = await fetch(`${MOCK}/__stats`).then((r) => r.json());
   assert.equal(stats.lastChapterUpload.chapterId, 't1', JSON.stringify(stats.lastChapterUpload));
   assert.ok((stats.lastChapterUpload.preview || []).every((l) => /EPUB译/.test(l)), JSON.stringify(stats.lastChapterUpload));
+});
+// ---- .lg 工程直接导入（GUI）：/lg/upload?raw=1 直传 → /lg/verify 解析 SQLite 并对齐 → /run lg-import ----
+const lgProjSite = (pre) => {
+  const lines = [`书名 ${LGG_BOOK}`, '', '作者[mock]', '', '标签 / 测试 /', '总计: 3 / GPT: 3', '', '############', '简介。', '', '', ''];
+  const count = (id) => (id.endsWith('1') ? 6 : id.endsWith('2') ? 4 : 2);
+  for (const id of ['t1', 't2', 't3']) {
+    lines.push(`# 章 ${id}`, '');
+    for (let i = 0; i < count(id); i += 1) lines.push(`${pre}第${i + 1}行：アリスが魔導書を読む。`);
+    lines.push('', '', '');
+  }
+  return lines;
+};
+const buildLgProject = (file, srcLines, dstLines, remote) => {
+  const db = new DatabaseSync(file);
+  db.exec('CREATE TABLE items (id INTEGER PRIMARY KEY, data TEXT NOT NULL)');
+  db.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
+  const insItem = db.prepare('INSERT INTO items (id, data) VALUES (?, ?)');
+  srcLines.forEach((src, row) => {
+    insItem.run(row + 1, JSON.stringify({
+      src, dst: dstLines[row] == null ? src : dstLines[row], name_src: [], name_dst: [], extra_field: {}, tag: '',
+      file_path: 'lg-project.txt', status: src.trim() === '' ? 'RULE_SKIPPED' : 'PROCESSED', skip_internal_filter: false, row,
+    }));
+  });
+  const insMeta = db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)');
+  insMeta.run('name', 'lg-project.txt');
+  insMeta.run('source_language', 'JA');
+  if (remote) insMeta.run('remote_source', JSON.stringify(remote));
+  db.close();
+  return file;
+};
+const lgProjSrc = lgProjSite('');
+const lgProjDst = lgProjSite('【工程】');
+const lgProjFile = path.join(lgTmp.uploadsDir, 'lg-project.lg');
+const lgProjRemote = { origin: MOCK, kind: 'web', provider_id: 'mock', novel_id: LGG_BOOK, url: `${MOCK}/novel/mock/${LGG_BOOK}`, title: 'LG 工程测试', chapter_count: 3 };
+await t('/lg/upload?raw=1：.lg 二进制直传落盘；非 .lg/.epub 被拒', async () => {
+  fs.mkdirSync(lgTmp.uploadsDir, { recursive: true });
+  buildLgProject(lgProjFile, lgProjSrc, lgProjDst, lgProjRemote);
+  const buf = fs.readFileSync(lgProjFile);
+  const up = await fetch(`${LG}/lg/upload?raw=1&filename=${encodeURIComponent('lg-project.lg')}`, {
+    method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: buf,
+  }).then(async (r) => ({ status: r.status, body: await r.json() }));
+  assert.equal(up.status, 200, JSON.stringify(up.body));
+  assert.ok(/\.lg$/.test(up.body.path) && fs.existsSync(up.body.path), up.body.path);
+  assert.equal(up.body.bytes, buf.length, JSON.stringify(up.body));
+  globalThis.__lgProjPath = up.body.path;
+  const bad = await fetch(`${LG}/lg/upload?raw=1&filename=evil.txt`, {
+    method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: Buffer.from('x'),
+  }).then(async (r) => ({ status: r.status, body: await r.json() }));
+  assert.equal(bad.status, 400, JSON.stringify(bad.body));
+});
+await t('/lg/verify：.lg → 解析 SQLite、按工程原文对齐 → 3/3（缓存命中）；清单参数与坏文件被拒', async () => {
+  const r1 = await lgPost('/lg/verify', { bookKey: `web:mock/${LGG_BOOK}`, txtPath: globalThis.__lgProjPath });
+  assert.equal(r1.status, 200, JSON.stringify(r1.body));
+  assert.ok(!r1.body.globalError, r1.body.globalError);
+  assert.equal(r1.body.convertMode, 'lg', JSON.stringify(r1.body));
+  assert.equal(r1.body.okCount, 3, JSON.stringify(r1.body));
+  assert.equal(r1.body.linesTotal, 12, JSON.stringify(r1.body));
+  assert.equal(r1.body.diagnostics.projectItems, lgProjSrc.length, JSON.stringify(r1.body.diagnostics));
+  assert.equal(r1.body.diagnostics.projectRawChapters, 0, JSON.stringify(r1.body.diagnostics));
+  assert.ok(r1.body.diagnostics.remote && /mock/.test(r1.body.diagnostics.remote.key), JSON.stringify(r1.body.diagnostics));
+  assert.ok(r1.body.txtPath && fs.existsSync(r1.body.txtPath), r1.body.txtPath);
+  assert.ok(r1.body.manifestPath && fs.existsSync(r1.body.manifestPath), r1.body.manifestPath);
+  assert.ok(r1.body.readbackTxtPath && fs.existsSync(r1.body.readbackTxtPath), r1.body.readbackTxtPath);
+  globalThis.__lgProjTxt = r1.body.txtPath;
+  globalThis.__lgProjManifest = r1.body.manifestPath;
+  globalThis.__lgProjReadback = r1.body.readbackTxtPath;
+  const r2 = await lgPost('/lg/verify', { bookKey: `web:mock/${LGG_BOOK}`, txtPath: globalThis.__lgProjPath });
+  assert.equal(r2.status, 200, JSON.stringify(r2.body));
+  assert.equal(r2.body.cached, true, JSON.stringify(r2.body));
+  assert.equal(r2.body.txtPath, r1.body.txtPath, '缓存命中应返回同一份契约文件');
+  const noMf = await lgPost('/lg/verify', { bookKey: `web:mock/${LGG_BOOK}`, txtPath: globalThis.__lgProjPath, manifestPath: lgExport.manifestFile });
+  assert.equal(noMf.status, 400, JSON.stringify(noMf.body));
+  const fake = await lgPost('/lg/upload', { filename: 'not-a-db.lg', content: 'plain text' });
+  const bad = await lgPost('/lg/verify', { bookKey: `web:mock/${LGG_BOOK}`, txtPath: fake.body.path });
+  assert.equal(bad.status, 400, JSON.stringify(bad.body));
+  assert.ok(/不是 LinguaGacha 工程文件/.test(bad.body.error), bad.body.error);
+  const other = path.join(lgTmp.uploadsDir, 'lg-other.lg');
+  buildLgProject(other, lgProjSrc, lgProjDst, { ...lgProjRemote, novel_id: 'someone-else' });
+  const upOther = await lgPost('/lg/upload', { filename: 'lg-other.lg', content: fs.readFileSync(other).toString('base64') });
+  const mismatch = await lgPost('/lg/verify', { bookKey: `web:mock/${LGG_BOOK}`, txtPath: upOther.body.path });
+  assert.equal(mismatch.status, 400, JSON.stringify(mismatch.body));
+  assert.ok(/属于 web:mock\/someone-else/.test(mismatch.body.error), mismatch.body.error);
+});
+await t('/run lg-import：.lg 生成的契约文件可提交 3 章；回读 3/3 一致', async () => {
+  const run = await lgPost('/run', { bookKey: `web:mock/${LGG_BOOK}`, job: 'lg-import', options: { txtPath: globalThis.__lgProjTxt, manifestPath: globalThis.__lgProjManifest, limit: 0 } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  const item = await lgWait(run.body.id);
+  assert.equal(item && item.state, 'done', JSON.stringify(item && item.stats));
+  assert.equal(item.stats.uploaded, 3, JSON.stringify(item.stats));
+  assert.equal(item.stats.failed, 0, JSON.stringify(item.stats));
+  const stats = await fetch(`${MOCK}/__stats`).then((r) => r.json());
+  assert.ok((stats.lastChapterUpload.preview || []).every((l) => /【工程】/.test(l)), JSON.stringify(stats.lastChapterUpload));
+  const rb = await lgPost('/run', { bookKey: `web:mock/${LGG_BOOK}`, job: 'lg-readback', options: { txtPath: globalThis.__lgProjReadback, manifestPath: globalThis.__lgProjManifest } });
+  assert.equal(rb.status, 202, JSON.stringify(rb.body));
+  const rbItem = await lgWait(rb.body.id);
+  assert.equal(rbItem && rbItem.state, 'done', JSON.stringify(rbItem && rbItem.stats));
+  assert.equal(rbItem.stats.ok, 3, JSON.stringify(rbItem.stats));
 });
 await t('GET /warnings：质检警告端点（摘要 + 明细）', async () => {
   const r = await fetch(`${LG}/warnings?book=${encodeURIComponent(CHECK_KEY)}&limit=10`).then((x) => x.json());

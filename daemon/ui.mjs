@@ -789,6 +789,17 @@ const api = async (path, options) => {
   return data;
 };
 const post = (path, body) => api(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+// 二进制直传（.lg 工程库几十 MB）：base64 要先把整个文件读进内存再膨胀 4/3，浏览器里不划算。
+// 走 ?raw=1 + application/octet-stream，服务端流式落盘。
+const rawUpload = async (file) => {
+  const res = await fetch('/lg/upload?raw=1&filename=' + encodeURIComponent(file.name), {
+    method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file,
+  });
+  let data = null;
+  try { data = await res.json(); } catch (e) { data = { ok: false, error: 'HTTP ' + res.status }; }
+  if (!res.ok || data.ok === false) throw new Error((data && data.error) || ('HTTP ' + res.status));
+  return data;
+};
 const toast = (msg, bad) => {
   const el = $('toast');
   el.textContent = msg;
@@ -1568,10 +1579,10 @@ function openLgReadbackPanel(card, bookKey, preset = {}) {
   head.innerHTML = '<b>回读校验</b><span class="muted">：把站点已提交的整本译文拉回来（mode=zh），与本地 txt 逐章比对；站点标题与本地译名不同译法也能对上（按块序 + 非空行比对）</span>';
   const txtRow = mkRow();
   const txtLabel = document.createElement('span'); txtLabel.textContent = '本地译文 txt：';
-  const txtInput = document.createElement('input'); txtInput.type = 'file'; txtInput.accept = '.txt,.epub,text/plain';
+  const txtInput = document.createElement('input'); txtInput.type = 'file'; txtInput.accept = '.txt,.epub,.lg,text/plain';
   txtRow.append(txtLabel, txtInput);
   const epubHint = document.createElement('span'); epubHint.className = 'muted';
-  epubHint.textContent = '也可选 .epub：daemon 会先按站点目录生成契约译文，再与站点回读比对';
+  epubHint.textContent = '也可选 .epub / .lg：daemon 会先按站点目录生成契约译文，再与站点回读比对';
   txtRow.append(epubHint);
   const mfRow = mkRow();
   const mfLabel = document.createElement('span'); mfLabel.textContent = '清单 json（可选）：';
@@ -1593,16 +1604,12 @@ function openLgReadbackPanel(card, bookKey, preset = {}) {
   runBtn.addEventListener('click', async () => {
     try {
       const txtFile = txtInput.files && txtInput.files[0];
-      if (!txtFile && !state.txtPath) { toast('请先选择本地译文 txt 或 EPUB', true); return; }
+      if (!txtFile && !state.txtPath) { toast('请先选择本地译文 txt / EPUB / .lg', true); return; }
       runBtn.disabled = true;
       report.textContent = '上传并启动…';
       const uploadFile = async (file) => {
-        if (/\.epub$/i.test(file.name)) {
-          const buf = new Uint8Array(await file.arrayBuffer());
-          let bin = '';
-          const CH = 0x8000;
-          for (let i = 0; i < buf.length; i += CH) bin += String.fromCharCode.apply(null, buf.subarray(i, i + CH));
-          const r = await post('/lg/upload', { filename: file.name, content: btoa(bin) });
+        if (/.(epub|lg)$/i.test(file.name)) {
+          const r = await rawUpload(file);
           return r.path;
         }
         const text = await file.text();
@@ -1612,10 +1619,10 @@ function openLgReadbackPanel(card, bookKey, preset = {}) {
       if (txtFile) state.txtPath = await uploadFile(txtFile);
       const mfFile = mfInput.files && mfInput.files[0];
       if (mfFile) state.manifestPath = await uploadFile(mfFile);
-      // EPUB：先让 daemon 生成回读全书清单（校验端点顺带落盘；契约 txt 只含可提交章，块数对不上站点导出）
-      if (/\.epub$/i.test(state.txtPath)) {
+      // EPUB / .lg：先让 daemon 生成回读全书清单（校验端点顺带落盘）
+      if (/.(epub|lg)$/i.test(state.txtPath)) {
         const prep = await post('/lg/verify', { bookKey, txtPath: state.txtPath });
-        if (prep.globalError || !prep.txtPath) { report.textContent = 'EPUB 转换失败：' + (prep.globalError || '未知错误'); runBtn.disabled = false; return; }
+        if (prep.globalError || !prep.txtPath) { report.textContent = '转换失败：' + (prep.globalError || '未知错误'); runBtn.disabled = false; return; }
         state.txtPath = prep.readbackTxtPath || prep.txtPath;
         state.manifestPath = prep.readbackManifestPath || prep.manifestPath;
       }
@@ -1652,15 +1659,15 @@ function openLgImportPanel(card, bookKey) {
   const box = card.querySelector('.proj-detail');
   box.style.display = 'block';
   box.innerHTML = '';
-  const state = { txtPath: '', manifestPath: (LG_LAST[bookKey] || {}).manifestFile || '', isEpub: false, readbackTxtPath: '', readbackManifestPath: '' };
+  const state = { txtPath: '', manifestPath: (LG_LAST[bookKey] || {}).manifestFile || '', isPack: false, readbackTxtPath: '', readbackManifestPath: '' };
   const mkRow = () => { const row = document.createElement('div'); row.style.cssText = 'margin:4px 0; display:flex; gap:8px; align-items:center; flex-wrap:wrap'; return row; };
-  // 结果 txt / EPUB（二选一：选了 .epub 就不需要清单，daemon 按站点目录自动生成契约 txt + manifest）
+  // 结果 txt / EPUB / .lg（二选一：选了包文件就不需要清单，daemon 按站点目录自动生成契约 txt + manifest）
   const txtRow = mkRow();
   const txtLabel = document.createElement('span'); txtLabel.textContent = 'LG 结果 txt：';
-  const txtInput = document.createElement('input'); txtInput.type = 'file'; txtInput.accept = '.txt,.epub,text/plain';
+  const txtInput = document.createElement('input'); txtInput.type = 'file'; txtInput.accept = '.txt,.epub,.lg,text/plain';
   txtRow.append(txtLabel, txtInput);
   const epubHint = document.createElement('span'); epubHint.className = 'muted';
-  epubHint.textContent = '也可选 .epub（daemon 解析并与站点章节/段落自动对齐，无需清单）';
+  epubHint.textContent = '也可选 .epub / .lg（daemon 解析并与站点章节/段落自动对齐，无需清单）';
   txtRow.append(epubHint);
   // 清单
   const mfRow = mkRow();
@@ -1671,19 +1678,19 @@ function openLgImportPanel(card, bookKey) {
     ? ('默认用本会话导出时的清单：' + state.manifestPath + '（可另选覆盖）')
     : '未记住清单，请选择导出时生成的 .manifest.json（站点「下载原文」经 LG 翻译的 txt 也可直接选，会按站点格式自动对齐）';
   mfRow.append(mfLabel, mfInput, mfHint);
-  const setEpubMode = (on) => {
-    state.isEpub = on;
+  const setPackMode = (on) => {
+    state.isPack = on;
     mfInput.disabled = on;
     mfLabel.style.opacity = on ? '0.4' : '1';
     mfHint.textContent = on
-      ? 'EPUB 模式：不需要清单（daemon 生成），忽略此处选择'
+      ? 'EPUB / .lg 模式：不需要清单（daemon 生成），忽略此处选择'
       : (state.manifestPath
         ? ('默认用本会话导出时的清单：' + state.manifestPath + '（可另选覆盖）')
         : '未记住清单，请选择导出时生成的 .manifest.json（站点「下载原文」经 LG 翻译的 txt 也可直接选，会按站点格式自动对齐）');
   };
   txtInput.addEventListener('change', () => {
     const f = txtInput.files && txtInput.files[0];
-    setEpubMode(!!f && /\.epub$/i.test(f.name));
+    setPackMode(!!f && /.(epub|lg)$/i.test(f.name));
   });
   // 操作行
   const opRow = mkRow();
@@ -1697,12 +1704,8 @@ function openLgImportPanel(card, bookKey) {
   report.textContent = '选好文件后点「校验」：逐章核对行数/空行模式/源 sha1，再决定提交。站点「下载原文」经 LG 翻译的整本 txt（含 # 标题行）会自动识别并对齐。注意：提交会覆盖站点现有译文。';
   box.append(txtRow, mfRow, opRow, report);
   const uploadFile = async (file) => {
-    if (/\.epub$/i.test(file.name)) {
-      const buf = new Uint8Array(await file.arrayBuffer());
-      let bin = '';
-      const CH = 0x8000;
-      for (let i = 0; i < buf.length; i += CH) bin += String.fromCharCode.apply(null, buf.subarray(i, i + CH));
-      const r = await post('/lg/upload', { filename: file.name, content: btoa(bin) });
+    if (/.(epub|lg)$/i.test(file.name)) {
+      const r = await rawUpload(file);
       return r.path;
     }
     const text = await file.text();
@@ -1712,14 +1715,14 @@ function openLgImportPanel(card, bookKey) {
   verifyBtn.addEventListener('click', async () => {
     try {
       const txtFile = txtInput.files && txtInput.files[0];
-      if (!txtFile) { toast('请先选择 LG 结果 txt 或 EPUB', true); return; }
+      if (!txtFile) { toast('请先选择 LG 结果 txt 或 EPUB / .lg', true); return; }
       report.textContent = '上传并校验中…';
       state.txtPath = await uploadFile(txtFile);
       const mfFile = mfInput.files && mfInput.files[0];
-      if (mfFile && !state.isEpub) state.manifestPath = await uploadFile(mfFile);
-      const v = await post('/lg/verify', { bookKey, txtPath: state.txtPath, manifestPath: state.isEpub ? undefined : (state.manifestPath || undefined) });
-      // EPUB：daemon 会生成两份文件——导入用契约 txt（只含可提交章）+ 回读用全书清单（跳过章补站点现有译文）
-      if (state.isEpub) {
+      if (mfFile && !state.isPack) state.manifestPath = await uploadFile(mfFile);
+      const v = await post('/lg/verify', { bookKey, txtPath: state.txtPath, manifestPath: state.isPack ? undefined : (state.manifestPath || undefined) });
+      // EPUB / .lg：daemon 会生成两份文件——导入用契约 txt（只含可提交章）+ 回读用全书清单（跳过章补站点现有译文）
+      if (state.isPack) {
         if (v.txtPath) state.txtPath = v.txtPath;
         if (v.manifestPath) state.manifestPath = v.manifestPath;
         state.readbackTxtPath = v.readbackTxtPath || '';
@@ -1736,9 +1739,18 @@ function openLgImportPanel(card, bookKey) {
         '<div>' + (c.ok ? '<span class="ok">✓</span>' : (c.status === 'fetch' ? '<span style="color:#8a5a00">⚠</span>' : '<span class="bad">✗</span>')) + ' ' +
         esc(c.title || c.chapterId) + '（' + c.count + ' 段）' + (c.ok ? '' : '：' + esc(c.reason)) + '</div>').join('');
       const convNote = v.converted ? ('<div class="muted">↻ ' + esc(v.convertNote || '已识别文件格式并自动对齐') + '</div>') : '';
-      const diag = v.diagnostics ? ('<div class="muted">EPUB 诊断：条目 ' + v.diagnostics.epubItems + ' / 站点 ' + v.diagnostics.siteItems +
-        ' · 对齐 ' + v.diagnostics.paired + ' 章 · 保留站点旧译 ' + v.diagnostics.keptSiteTotal + ' 段 · 并段 ' + v.diagnostics.mergedTotal + ' 段' +
-        (v.cached ? '（本次命中转换缓存）' : '') + '</div>') : '';
+      const diag = v.diagnostics
+        ? (v.diagnostics.projectItems != null
+          ? ('<div class="muted">.lg 诊断：条目 ' + v.diagnostics.projectItems + ' / 已译 ' + v.diagnostics.projectProcessed +
+            (v.diagnostics.projectDuplicatedResolved ? '（复用同文 ' + v.diagnostics.projectDuplicatedResolved + '）' : '') +
+            ' · 站点 ' + v.diagnostics.siteChapters + ' 章 · 按' + esc(v.diagnostics.alignSource || '') + '对齐 · 无译文自动跳过 ' + ((v.diagnostics.missing || []).length) + ' 章' +
+            (v.diagnostics.readbackFilled ? ' · 回读补站点旧译 ' + v.diagnostics.readbackFilled + ' 章' : '') +
+            (v.diagnostics.readbackMarkers ? ' · 回读用缺失标记 ' + v.diagnostics.readbackMarkers + ' 章' : '') +
+            (v.cached ? '（本次命中转换缓存）' : '') + '</div>')
+          : ('<div class="muted">EPUB 诊断：条目 ' + v.diagnostics.epubItems + ' / 站点 ' + v.diagnostics.siteItems +
+            ' · 对齐 ' + v.diagnostics.paired + ' 章 · 保留站点旧译 ' + v.diagnostics.keptSiteTotal + ' 段 · 并段 ' + v.diagnostics.mergedTotal + ' 段' +
+            (v.cached ? '（本次命中转换缓存）' : '') + '</div>'))
+        : '';
       const authNote = v.needAuth ? '<div class="bad">凭据失效（401）：点「重新同步凭据」后再校验/提交</div>' : '';
       const vConn = (v.fetchFailed || []).length;
       const vMis = v.mismatchCount != null ? v.mismatchCount : Math.max(0, v.total - v.okCount - vConn);

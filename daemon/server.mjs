@@ -14,6 +14,7 @@ import { createJobQueue } from './job-queue.mjs';
 import { restoreSnapshot, applyProposal } from './glossary-io.mjs';
 import { exportBookSource, splitResultLines, verifyImport, alignLgResult, readImportState } from './lg-align.mjs';
 import { prepareEpubImport, buildEpubReadbackManifest } from './epub-import.mjs';
+import { readLgProject, prepareLgProjectImport, isLgProjectPath } from './lg-project.mjs';
 import { PRESET_NAMES, presetInfo, readTextPreserveConfig } from './preserve.mjs';
 import { VERSION } from './version.mjs';
 import { createProxyFetch, normalizeProxyConfig, assertProxyConfig, curlAvailable } from './proxy.mjs';
@@ -23,6 +24,8 @@ import { PROFILES, defaultEndpoint } from './llm-protocol.mjs';
 
 const DAEMON_DIR = path.dirname(fileURLToPath(import.meta.url));
 const UPLOAD_MAX_BYTES = 20 * 1024 * 1024;
+// LG 工程库是 SQLite 主库全文（几十 MB 起，`items` 表把整本书逐段落库），与 txt/EPUB 的 20MB 不是一个量级
+const UPLOAD_MAX_LG_BYTES = 512 * 1024 * 1024;
 
 const CORS_BASE = {
   'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
@@ -969,24 +972,56 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
         return;
       }
       if (req.method === 'POST' && url.pathname === '/lg/upload') {
+        // 流式直传（Content-Type: application/octet-stream）：二进制大文件（.lg 工程库几十 MB）
+        // 走 base64 会在 Node 侧同时压三份（chunk 数组 + 字符串 + 解码缓冲），这里直接落盘。
+        const rawName = String(url.searchParams.get('filename') || '');
+        if (url.searchParams.get('raw') === '1' || /^application\/octet-stream/i.test(String(req.headers['content-type'] || ''))) {
+          const ext = path.extname(rawName).toLowerCase();
+          if (!['.lg', '.epub'].includes(ext)) { send(400, { ok: false, error: '直传只支持 .lg / .epub' }); return; }
+          const declared = Number(req.headers['content-length'] || 0);
+          if (declared > UPLOAD_MAX_LG_BYTES) { send(400, { ok: false, error: `文件超过 ${Math.round(UPLOAD_MAX_LG_BYTES / 1048576)}MB 上限` }); return; }
+          fs.mkdirSync(lgDirsResolved.uploadsDir, { recursive: true });
+          const file = path.join(lgDirsResolved.uploadsDir, `upload-${Date.now()}-${safeFilename(rawName)}`);
+          let bytes = 0;
+          try {
+            await new Promise((resolve, reject) => {
+              const out = fs.createWriteStream(file);
+              req.on('data', (c) => { bytes += c.length; });
+              req.pipe(out);
+              out.on('finish', resolve);
+              out.on('error', reject);
+              req.on('error', reject);
+            });
+            if (bytes > UPLOAD_MAX_LG_BYTES) { try { fs.unlinkSync(file); } catch { } send(400, { ok: false, error: '文件超过上限' }); return; }
+            if (bytes === 0) { try { fs.unlinkSync(file); } catch { } send(400, { ok: false, error: '空文件' }); return; }
+            send(200, { ok: true, path: file, bytes });
+          } catch (e) {
+            try { fs.unlinkSync(file); } catch { }
+            send(400, { ok: false, error: `接收文件失败：${(e && e.message) || e}` });
+          }
+          return;
+        }
         const body = await readBody();
-        const isEpub = path.extname(String(body.filename || '')).toLowerCase() === '.epub';
+        const ext0 = path.extname(String(body.filename || '')).toLowerCase();
+        const isEpub = ext0 === '.epub';
+        const isLg = ext0 === '.lg';
+        const limit = isLg ? UPLOAD_MAX_LG_BYTES : UPLOAD_MAX_BYTES;
         let buf = null;
-        if (isEpub) {
-          // EPUB 是二进制：前端 base64 送来，落盘前限 20MB（解码后）
+        if (isEpub || isLg) {
+          // 二进制：前端 base64 送来，落盘前限宽（解码后）
           const raw = String(body.content == null ? '' : body.content);
           const b64 = raw.includes(',') && raw.startsWith('data:') ? raw.slice(raw.indexOf(',') + 1) : raw;
           const approx = Math.floor(b64.length * 3 / 4);
-          if (approx > UPLOAD_MAX_BYTES) { send(400, { ok: false, error: 'EPUB 超过 20MB 上限' }); return; }
-          try { buf = Buffer.from(b64, 'base64'); } catch { send(400, { ok: false, error: 'EPUB 内容不是合法 base64' }); return; }
-          if (buf.length > UPLOAD_MAX_BYTES) { send(400, { ok: false, error: 'EPUB 超过 20MB 上限' }); return; }
+          if (approx > limit) { send(400, { ok: false, error: `${isLg ? 'LG 工程' : 'EPUB'} 超过 ${Math.round(limit / 1048576)}MB 上限（大文件请用 ?raw=1 直传）` }); return; }
+          try { buf = Buffer.from(b64, 'base64'); } catch { send(400, { ok: false, error: `${isLg ? 'LG 工程' : 'EPUB'} 内容不是合法 base64` }); return; }
+          if (buf.length > limit) { send(400, { ok: false, error: `${isLg ? 'LG 工程' : 'EPUB'} 超过 ${Math.round(limit / 1048576)}MB 上限` }); return; }
         } else {
           const content = String(body.content == null ? '' : body.content);
           if (Buffer.byteLength(content, 'utf8') > UPLOAD_MAX_BYTES) { send(400, { ok: false, error: '文件超过 20MB 上限' }); return; }
           buf = Buffer.from(content, 'utf8');
         }
         const ext = path.extname(String(body.filename || '')).toLowerCase();
-        if (!['.txt', '.json', '.md', '.epub'].includes(ext)) { send(400, { ok: false, error: '仅支持 .txt / .json / .md / .epub' }); return; }
+        if (!['.txt', '.json', '.md', '.epub', '.lg'].includes(ext)) { send(400, { ok: false, error: '仅支持 .txt / .json / .md / .epub / .lg' }); return; }
         fs.mkdirSync(lgDirsResolved.uploadsDir, { recursive: true });
         const file = path.join(lgDirsResolved.uploadsDir, `upload-${Date.now()}-${safeFilename(body.filename)}`);
         fs.writeFileSync(file, buf);
@@ -1053,6 +1088,65 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
       const manifestLinesOf = (prep) => {
         try { return JSON.parse(fs.readFileSync(prep.manifestPath, 'utf8')).linesTotal || 0; } catch { return 0; }
       };
+      // 契约 txt + manifest 就绪后的逐章校验（EPUB / .lg 共用）；dtoById 是准备阶段已抓到的
+      // chapter-task 响应（.lg 导入用它免掉第二次整本抓取）。
+      const verifyPreparedFiles = async (book, prep) => {
+        const lines = splitResultLines(fs.readFileSync(prep.txtPath, 'utf8'));
+        const manifest = JSON.parse(fs.readFileSync(prep.manifestPath, 'utf8'));
+        const client = makeClient(book);
+        const dtoById = prep.dtoById && typeof prep.dtoById.get === 'function' ? prep.dtoById : null;
+        return verifyImport({
+          resultLines: lines, manifest,
+          getChapter: (chapterId, volumeId) => (dtoById && dtoById.has(String(chapterId)))
+            ? dtoById.get(String(chapterId))
+            : client.getChapterTask(book, chapterId, 'gpt', volumeId),
+        });
+      };
+      // .lg 入口：解析 LG 工程（SQLite）→ 与站点当前目录/原文对齐 → 契约 txt + manifest 落 uploads/，
+      // 之后走与 txt 完全相同的 verifyImport / lg-import 链路。缓存键带版本号：对齐规则改动后
+      // （回退原文的判定、整章未译清空）旧契约必须失效。
+      const LG_PREP_CACHE_VERSION = 'v1';
+      const runLgProjectPrepare = async (book, lgPath) => {
+        const fileSha = sha1Buf(fs.readFileSync(lgPath));
+        const cachePath = path.join(lgDirsResolved.uploadsDir, `.lg-prep-${book.key.replace(/[^\w.-]/g, '_')}-${fileSha}.${LG_PREP_CACHE_VERSION}.json`);
+        const txtPath = cachePath.replace(/\.json$/, '.txt');
+        const manifestPath = `${txtPath}.manifest.json`;
+        const rbTxt = txtPath.replace(/\.txt$/, '.readback.txt');
+        let payload;
+        let cached = false;
+        let dtoById = null;
+        if (fs.existsSync(txtPath) && fs.existsSync(manifestPath) && fs.existsSync(cachePath)) {
+          payload = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+          cached = true;
+        } else {
+          const project = readLgProject(lgPath);
+          log.log(`[lg] 工程 ${project.stats.items} 条 / 已译 ${project.stats.processed} / 来源 ${project.remote ? project.remote.key : '未登记'}`);
+          const prepared = await prepareLgProjectImport({
+            client: makeClient(book), book, project,
+            onProgress: (m) => log.log(`[lg] ${m}`),
+          });
+          fs.writeFileSync(txtPath, prepared.lines.join('\n') + (prepared.lines.length ? '\n' : ''), 'utf8');
+          fs.writeFileSync(manifestPath, JSON.stringify(prepared.manifest, null, 2), 'utf8');
+          if (prepared.readback) {
+            fs.writeFileSync(rbTxt, prepared.readback.lines.join('\n') + (prepared.readback.lines.length ? '\n' : ''), 'utf8');
+            fs.writeFileSync(`${rbTxt}.manifest.json`, JSON.stringify(prepared.readback.manifest, null, 2), 'utf8');
+          }
+          payload = {
+            converted: true, convertMode: 'lg', note: prepared.note,
+            diagnostics: prepared.diagnostics, chapters: prepared.chapters, warnings: prepared.warnings,
+            project: { items: project.stats.items, processed: project.stats.processed, bytes: project.bytes },
+          };
+          fs.writeFileSync(cachePath, JSON.stringify(payload), 'utf8');
+          dtoById = new Map((prepared.siteChapters || []).map((c) => [String(c.chapterId), {
+            paragraphJp: c.paragraphs || [], paragraphsZh: c.paragraphsZh || [], glossaryId: c.glossaryId || '',
+          }]));
+        }
+        return {
+          ...payload, txtPath, manifestPath, cached, dtoById,
+          readbackTxtPath: fs.existsSync(rbTxt) ? rbTxt : '',
+          readbackManifestPath: fs.existsSync(`${rbTxt}.manifest.json`) ? `${rbTxt}.manifest.json` : '',
+        };
+      };
       if (req.method === 'POST' && url.pathname === '/lg/verify') {
         const body = await readBody();
         const book = store.getBook(String(body.bookKey || ''));
@@ -1062,15 +1156,7 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
           if (body.manifestPath) { send(400, { ok: false, error: 'EPUB 导入不需要清单（daemon 按站点目录自动生成）' }); return; }
           try {
             const prep = await runEpubPrepare(book, resolveLgPath(body.txtPath));
-            const verified = await (async () => {
-              const lines = splitResultLines(fs.readFileSync(prep.txtPath, 'utf8'));
-              const manifest = JSON.parse(fs.readFileSync(prep.manifestPath, 'utf8'));
-              const client = makeClient(book);
-              return verifyImport({
-                resultLines: lines, manifest,
-                getChapter: (chapterId, volumeId) => client.getChapterTask(book, chapterId, 'gpt', volumeId),
-              });
-            })();
+            const verified = await verifyPreparedFiles(book, prep);
             send(200, {
               ok: true,
               globalError: verified.globalError,
@@ -1079,6 +1165,46 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
               convertError: '',
               diagnostics: prep.diagnostics || null,
               prepChapters: (prep.chapters || []).filter((c) => c.status === 'skip').slice(0, 60).map((c) => ({ chapterId: c.chapterId, title: c.title || '', reason: c.reason || '', fetch: !!c.fetch })),
+              okCount: verified.okCount, total: verified.total, untranslated: verified.untranslated,
+              needAuth: !!verified.needAuth,
+              mismatchCount: verified.mismatchCount || 0,
+              fetchFailed: verified.fetchFailed || [],
+              fetchRounds: verified.fetchRounds || 0,
+              linesIn: manifestLinesOf(prep),
+              linesTotal: manifestLinesOf(prep),
+              chapters: verified.chapters.map((c) => ({ chapterId: c.chapterId, title: c.title || '', count: c.count, start: c.start, ok: c.ok, status: c.status || (c.ok ? 'ok' : 'mismatch'), reason: c.reason || '' })),
+              note: verified.globalError
+                ? '校验未通过'
+                : (verified.okCount === verified.total
+                  ? '全部章节通过，可提交'
+                  : `部分章节未通过，提交时自动跳过（内容不符 ${verified.mismatchCount || 0} · 连接失败 ${(verified.fetchFailed || []).length}）`),
+              txtPath: prep.txtPath, manifestPath: prep.manifestPath,
+              readbackTxtPath: prep.readbackTxtPath || '', readbackManifestPath: prep.readbackManifestPath || '',
+            });
+            return;
+          } catch (e) {
+            const code = (e && e.code) === 'need_auth' ? 401 : 400;
+            send(code, { ok: false, error: (e && e.message) || String(e), needAuth: (e && e.code) === 'need_auth' });
+            return;
+          }
+        }
+        // .lg 入口：txtPath 指向 LinguaGacha 工程库（/lg/upload 已按扩展名落盘），同样不需要清单
+        if (/\.lg$/i.test(String(body.txtPath || ''))) {
+          if (body.manifestPath) { send(400, { ok: false, error: '.lg 导入不需要清单（daemon 按站点目录自动生成）' }); return; }
+          const lgPath = resolveLgPath(body.txtPath);
+          if (!lgPath || !fs.existsSync(lgPath)) { send(400, { ok: false, error: '找不到 .lg 工程文件（先上传工程，或路径不在 exports/uploads 下）' }); return; }
+          try {
+            const prep = await runLgProjectPrepare(book, lgPath);
+            const verified = await verifyPreparedFiles(book, prep);
+            send(200, {
+              ok: true,
+              globalError: verified.globalError,
+              converted: prep.converted, convertMode: prep.convertMode, convertNote: prep.note,
+              cached: !!prep.cached,
+              convertError: '',
+              diagnostics: prep.diagnostics || null,
+              warnings: prep.warnings || [],
+              prepChapters: ((prep.diagnostics && prep.diagnostics.missing) || []).slice(0, 60),
               okCount: verified.okCount, total: verified.total, untranslated: verified.untranslated,
               needAuth: !!verified.needAuth,
               mismatchCount: verified.mismatchCount || 0,

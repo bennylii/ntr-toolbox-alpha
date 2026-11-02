@@ -49,19 +49,42 @@ export function chapterContentSha(paragraphsZh) {
 export const MANIFEST_VERSION = 1;
 
 // 收集逐章原文（需要 SiteClient；translatorId 固定 gpt——段落与翻译器无关）
-export async function collectChapters(client, book, onProgress = null) {
-  const tasks = await client.getTranslateTasks(book, 'gpt');
+// wantZh：顺带保留站点现有译文（同一份 chapter-task 响应里就有，不额外发请求）——
+// 站点 DTO 的字段是 `oldParagraphZh`（mock 用 `paragraphZh`，两个都认），
+// `.lg` 导入用它给「本地没有译文的章」铺回读基准，回读面板才能整本比对而不是把跳过章报成不一致。
+// 站点 5xx/429 很多（520 尤甚：一次整本要连打上百个 chapter-task），SiteClient 传输层对 HTTP 状态错误
+// 不重试，所以准备阶段自己兜几轮——否则一个 520 就让整本放弃（真机踩过）。
+export async function collectChapters(client, book, onProgress = null, {
+  wantZh = false, fetchRetryRounds = FETCH_RETRY_ROUNDS, fetchRetryDelayMs = FETCH_RETRY_DELAY_MS, onFetchRetry = null,
+} = {}) {
+  const maxRounds = Math.max(0, Number(fetchRetryRounds) || 0);
+  const withFetchRetry = async (fn, label) => {
+    for (let round = 0; ; round += 1) {
+      try { return await fn(); } catch (e) {
+        if (round >= maxRounds || !isRetryableFetchError(e)) throw e;
+        if (onFetchRetry) { try { onFetchRetry(round + 1, maxRounds, label, e); } catch { } }
+        await sleep((Number(fetchRetryDelayMs) || 0) * (round + 1));
+      }
+    }
+  };
+  const tasks = await withFetchRetry(() => client.getTranslateTasks(book, 'gpt'), 'toc');
   const chapters = [];
   for (const task of tasks) {
     for (const item of task.toc || []) {
       if (!item.chapterId) continue;
-      const dto = await client.getChapterTask(book, item.chapterId, 'gpt', task.volumeId);
-      chapters.push({
+      const dto = await withFetchRetry(
+        () => client.getChapterTask(book, item.chapterId, 'gpt', task.volumeId),
+        item.titleJp || item.chapterId,
+      );
+      const chapter = {
         chapterId: item.chapterId,
         volumeId: task.volumeId || '',
         title: item.titleJp || '',
         paragraphs: (dto.paragraphJp || []).map((p) => String(p == null ? '' : p)),
-      });
+      };
+      if (wantZh) chapter.paragraphsZh = ((dto.paragraphZh || dto.oldParagraphZh) || []).map((p) => String(p == null ? '' : p));
+      if (wantZh) chapter.glossaryId = dto.glossaryId || '';
+      chapters.push(chapter);
       if (onProgress) onProgress(chapters.length, item.titleJp || item.chapterId);
     }
   }
@@ -127,7 +150,9 @@ export function looksLikeSiteFormat(lines) {
 //   文库（WenkuNovelVolumeRepository.kt）：整章无译文 → `// 该分段翻译缺失。`（一行顶掉整章）
 // 命中即按「该章译文全空」处理：按清单 count 行原位铺空串，未译章不再把整本对齐带崩
 // （随后 verifyImport 的空/非空模式校验会把它判成不可提交，只跳过这一章）。
-const MISSING_TRANSLATION_MARKER = /^(?:(?:百度|有道|GPT|Sakura)翻译缺失。|该章节缺失。|\/\/\s*该分段翻译缺失。)$/;
+// 大小写不敏感：站点 `TranslatorId` 的 Kotlin 枚举名是 `Gpt`（`makeTxt.kt` 直接写 `"${translation}翻译缺失。"`），
+// 真机导出的标记就是 `Gpt翻译缺失。`——只认大写 `GPT` 会让整本站点格式对齐因「非空行数不一致」被拒。
+const MISSING_TRANSLATION_MARKER = /^(?:(?:百度|有道|GPT|Sakura)翻译缺失。|该章节缺失。|\/\/\s*该分段翻译缺失。)$/i;
 export const isMissingTranslationMarker = (line) => MISSING_TRANSLATION_MARKER.test(String(line == null ? '' : line).trim());
 
 // 文库没有整本原文导出（站点禁用 mode=jp、下载逐卷、导出无标题块结构）——站点格式自动对齐对它不成立
@@ -866,10 +891,12 @@ export async function verifySubmitted({ client, book, resultLines, manifest = nu
   const kana = /[\u3041-\u3096\u30a1-\u30fa]/;
   const ne = (a) => (a || []).filter((l) => String(l).trim() !== '');
   // 整章只有一行「翻译缺失」标记 == 该章没有译文：保留标记文本再比（同标记才算一致；
-  // 「本地百度翻译缺失。 vs 站点 GPT翻译缺失。」这类不同标记要如实报不一致，不折叠成空蒙混过关）
+  // 「本地百度翻译缺失。 vs 站点 GPT翻译缺失。」这类不同标记要如实报不一致，不折叠成空蒙混过关）。
+  // 但大小写要归一：站点枚举名是 `Gpt`，导出写 `Gpt翻译缺失。`；本地/LG 侧通常是 `GPT翻译缺失。`。
+  const canonicalMarker = (line) => String(line).trim().replace(/^gpt(?=翻译缺失)/i, 'GPT').replace(/^sakura(?=翻译缺失)/i, 'Sakura');
   const neNoMarker = (a) => {
     const list = ne(a);
-    return (list.length === 1 && isMissingTranslationMarker(list[0])) ? [String(list[0]).trim()] : list;
+    return (list.length === 1 && isMissingTranslationMarker(list[0])) ? [canonicalMarker(list[0])] : list;
   };
   const chapters = [];
   const mismatches = [];

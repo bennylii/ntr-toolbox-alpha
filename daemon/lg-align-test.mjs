@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { buildSourceExport, manifestOf, splitResultLines, verifyImport, convertSiteFormat, convertSiteFormatLoose, splitBlocks, looksLikeSiteFormat, alignLgResult, applyImportReport, verifySubmitted, manifestFingerprint, chapterContentSha, createLgImportRunner, createLgReadbackRunner, fetchSiteExportLines, isMissingTranslationMarker, isRetryableFetchError, FETCH_RETRY_ROUNDS, LG_IMPORT_STATE_KEY, MANIFEST_VERSION } from './lg-align.mjs';
+import { buildSourceExport, manifestOf, splitResultLines, verifyImport, convertSiteFormat, convertSiteFormatLoose, splitBlocks, looksLikeSiteFormat, alignLgResult, applyImportReport, verifySubmitted, manifestFingerprint, chapterContentSha, createLgImportRunner, createLgReadbackRunner, fetchSiteExportLines, isMissingTranslationMarker, isRetryableFetchError, collectChapters, FETCH_RETRY_ROUNDS, LG_IMPORT_STATE_KEY, MANIFEST_VERSION } from './lg-align.mjs';
 
 let pass = 0;
 let fail = 0;
@@ -43,6 +43,38 @@ await t('manifest 结构与书绑定', () => {
   assert.equal(manifest.version, MANIFEST_VERSION);
   assert.equal(manifest.book.key, 'web:mock/x');
   assert.ok(manifest.chapters[0].jpSha1.length === 40);
+});
+await t('collectChapters：5xx 抖动按轮次重拉；401/403 不重试', async () => {
+  let calls = 0;
+  const flaky = {
+    getTranslateTasks: async () => [{ volumeId: '', toc: [{ chapterId: 't1', titleJp: '一' }, { chapterId: 't2', titleJp: '二' }] }],
+    getChapterTask: async (book, id) => {
+      calls += 1;
+      if (id === 't2' && calls < 4) throw Object.assign(new Error('HTTP 520 chapter-task'), { code: 'bad_gateway', noRetry: true });
+      return { paragraphJp: chapterStore.get(id), glossaryId: GLOSSARY_ID };
+    },
+  };
+  const chapters = await collectChapters(flaky, {}, null, { fetchRetryRounds: 2, fetchRetryDelayMs: 0 });
+  assert.equal(chapters.length, 2);
+  assert.deepEqual(chapters.map((c) => c.chapterId), ['t1', 't2']);
+  assert.equal(calls, 4, 't2 两次失败（首轮 + 第 1 轮重试），第 2 轮重试成功');
+  // wantZh：站点 DTO 用 oldParagraphZh（mock 用 paragraphZh），回读基准必须能读到
+  let zhCalls = 0;
+  const withZh = {
+    getTranslateTasks: async () => [{ volumeId: '', toc: [{ chapterId: 't1', titleJp: '一' }] }],
+    getChapterTask: async () => { zhCalls += 1; return { paragraphJp: chapterStore.get('t1'), oldParagraphZh: ['旧译一', '', '旧译三'], glossaryId: GLOSSARY_ID }; },
+  };
+  const [zhChapter] = await collectChapters(withZh, {}, null, { wantZh: true });
+  assert.deepEqual(zhChapter.paragraphsZh, ['旧译一', '', '旧译三']);
+  assert.equal(zhChapter.glossaryId, GLOSSARY_ID);
+  assert.equal(zhCalls, 1);
+  let denied = 0;
+  const forbidden = {
+    getTranslateTasks: async () => [{ volumeId: '', toc: [{ chapterId: 't1', titleJp: '一' }] }],
+    getChapterTask: async () => { denied += 1; throw Object.assign(new Error('401 未授权'), { code: 'unauthorized' }); },
+  };
+  await assert.rejects(() => collectChapters(forbidden, {}, null, { fetchRetryRounds: 3, fetchRetryDelayMs: 0 }));
+  assert.equal(denied, 1, '凭据问题重试无意义，只打一次');
 });
 
 console.log('== LG 对齐：结果行解析 ==');
@@ -734,6 +766,19 @@ await t('verifySubmitted：两侧都是缺译标记但标记不同（百度 vs G
   const r2 = await verifySubmitted({ client: readbackClient(siteZh), book, resultLines: siteZh });
   assert.equal(r2.ok, true, JSON.stringify(r2.mismatches));
   assert.equal(r2.okCount, 3);
+});
+await t('verifySubmitted：缺译标记大小写不同（站点 Gpt / 本地 GPT）→ 仍算一致', async () => {
+  const book = { key: 'web:mock/x', kind: 'web', providerId: 'mock', novelId: 'x' };
+  const siteZh = siteFormat((ch) => translate(ch.paragraphs), [], { missing: ['t2'] })
+    .map((l) => (l === 'GPT翻译缺失。' ? 'Gpt翻译缺失。' : l));
+  const local = siteFormat((ch) => translate(ch.paragraphs), [], { missing: ['t2'] });
+  const r = await verifySubmitted({ client: readbackClient(siteZh), book, resultLines: local });
+  assert.equal(r.ok, true, JSON.stringify(r.mismatches));
+  assert.equal(r.okCount, 3);
+  // 站点 TranslatorId 的 Kotlin 枚举名就是 Gpt（makeTxt.kt 直接拼 `${translation}翻译缺失。`）→ 标记识别大小写无关
+  assert.equal(isMissingTranslationMarker('Gpt翻译缺失。'), true);
+  assert.equal(isMissingTranslationMarker('gpt翻译缺失。'), true);
+  assert.equal(isMissingTranslationMarker('GPT翻译缺失。'), true);
 });
 
 console.log('== runner：断点续跑 / 401 need-auth ==');
