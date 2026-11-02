@@ -10,18 +10,20 @@ All notable changes 按版本记录；版本号跟随油猴脚本 `@version`。
 - 控制台「导入 LG 译文 / 回读校验」现在直接收 **`.lg`**（LG 的 SQLite 工程库），不需要先在 LG 里导出 txt、也不需要清单：`daemon/lg-project.mjs` 只读打开上传副本，`items(id,data)` 按 `data.row` 还原行序，`meta` 读工程信息。
 - 译文取值**照抄 LG 自己的导出语义**：`PROCESSED` → `dst`（空串是译者有意留空，不回退）；`DUPLICATED` → 同组（`file_path` + `src` + 可见 `name_src`）首个 `PROCESSED` 的 `dst`；其余状态 → 回退 `src`（LG 写出时就是空译文回退原文，逐段空/非空模式才对得上）。`DUPLICATED` 找不到锚点同样回退原文，不发明译文。
 - **来源核对**：`meta.remote_source` 归一成 `web:<provider>/<novel>` / `wenku:<id>`，与当前项目不一致直接拒绝（`lg_book_mismatch`，防选错工程）；没有该键只警告。
+- **同书多站点**（kakuyomu 原站 / novelup 转载）：导入/回读面板新增「允许工程来源与当前项目不一致」勾选（`allowBookMismatch:true`）——来源核对降级为警告 + `diagnostics.remoteMismatch`，缓存键带 `-allow`（未勾选不会命中放行版本）。跨项目**禁用折叠空行块序**（目标站多一个卷/分组标题块就会整体错位一章），改走 `alignLgByContent` 整章内容匹配：忽略空白后整章相等 → 直接配对；转载副本的零星修订按单调游标附近 Dice 相似度 ≥0.90 兜底（**非空行数必须一致**）；配不上/行数不等 → 该章铺空并跳过上传，逐章原因写入报告。
 - **对齐**：工程 `src` 就是站点 `mode=jp` 整本导出的镜像，优先当基准（**零额外请求**）；站点后来加更/改文对不上时再抓站点当前导出。严格 sha1 → 折叠空行块序两级回落。
 - **整章未译保护**：LG 里没翻的章会因状态回退而「逐行等于原文」——这类章自动清空并跳过，避免把日文原文 PUT 到站点中文译文上。
 - **回读基准（重建清单）**：同一份 `chapter-task` 顺带保留站点现有译文（`oldParagraphZh`），有译文的章用本地行、没译文但有站点旧译的章用站点旧译；**站点也没译过**（`mode=zh` 只写一行 `Gpt翻译缺失。`）则补单行 `GPT翻译缺失。` 并把清单 `count` 重建为 1——否则「本地空 vs 站点标记」会把跳过章误报成不一致。站点 `TranslatorId` 是 Kotlin 枚举 `Gpt`，标记识别改为大小写不敏感，回读比较时 `Gpt`/`GPT`、`Sakura`/`sakura` 归一（不同译者标记仍如实报不一致）。
 - 准备结果落 `daemon/uploads/.lg-prep-<book>-<sha>.v1.*`（契约 txt / manifest / 回读 txt），缓存键含 `LG_PREP_CACHE_VERSION`（现 `v1`），之后复用 `verifyImport` / `lg-import` 断点续跑链路。
 - 上传走 **`POST /lg/upload?raw=1` 二进制流式直传**（`application/octet-stream`，512MB 上限；GUI 不再把几十 MB 的工程库 base64 化），base64 字段仍兼容。
 - 真机闭环 `web:novelup/708130486`（23.5MB / 11637 条 / 已译 7545 / 复用同文 171）：站点当前 138 章 ↔ 工程 139 章（工程原文已过期）→ 回落站点当前原文 + 折叠空行块序，`alignMode:'loose'`，**136/138 章校验通过**；未过 2 章 = 缺译标记章 + 工程无该章译文（尾部截断），提交时跳过。真机提交 **136/136 成功（0 失败）**，随后回读 **138/138 一致**（跳过章用「翻译缺失」标记单行对齐；`sync:false` 抽查确认站点原文/译文未被日文覆盖）。
+- 真机同书另一站点 `web:kakuyomu/16817330667252358272`（kakuyomu 原站）：工程来源是 novelup → 勾选放行后走内容匹配，站点 138 章里 `contentMatched 136`（119 章忽略空白整章相等 + 17 章 Dice 相似度 ≥0.979 且行数一致）/ `contentSkipped 2`（第 136/137 話 らぶ・ファントム（８）（９），工程里没有对应内容）→ 校验 **136/138**，提交 **136/136 成功（0 失败）**，回读 **138/138 一致**；`sync:false` 抽查第 1/15/53/70/120/136 章（含相似度配对章）逐行一致，第 137/138 章站点译文仍为空、未被覆盖。
 
 ### 修复（整本抓取遇到 5xx 直接放弃）
 - `collectChapters`（LG 导出 / `.lg` / EPUB 准备共用的站点目录 + 逐章原文抓取）遇到 `HTTP 5xx|429` 不再一枪放弃：按 `FETCH_RETRY_ROUNDS`（2 轮，间隔递增）只重拉失败章；`401/403`、4xx 与内容问题仍然不重试。真机 `chapter-task` 偶发 `HTTP 520`（一次整本要连打上百次），旧逻辑 5 秒就把整本 `verify` 打回，现在可跑完 138 章（218s）。
 
 ### 测试
-- 新增 `daemon/lg-project-test.mjs`（17 例）：SQLite 行序 / 状态回退 / `DUPLICATED` 锚点 / 坏 JSON / 非 SQLite / 缺表 / 上限 / `parseRemoteSource` / 来源不一致拒绝 / 无 remote 警告 / 工程原文严格对齐 / 卷标题块 / 尾部截断回落站点原文 / 整章未译清空与跳过 / 回读补站点旧译 / 站点也无译文时回读补缺失标记并重建清单（`verifySubmitted` 3/3）。
+- 新增 `daemon/lg-project-test.mjs`（22 例）：SQLite 行序 / 状态回退 / `DUPLICATED` 锚点 / 坏 JSON / 非 SQLite / 缺表 / 上限 / `parseRemoteSource` / 来源不一致拒绝 / 无 remote 警告 / 工程原文严格对齐 / 卷标题块 / 尾部截断回落站点原文 / 整章未译清空与跳过 / 回读补站点旧译 / 站点也无译文时回读补缺失标记并重建清单（`verifySubmitted` 3/3）/ 跨项目放行后的整章内容对齐（忽略空白 / 相似度兜底 / 段落数不等跳过 / 整章仍是工程原文时清空跳过）。
 - `lg-align-test` 63 例（新增 `collectChapters` 5xx 分轮重拉、401 不重试、缺译标记大小写不敏感）、`daemon-test` 210 例（新增 `.lg` 三例：`?raw=1` 直传 / `/lg/verify` 对齐 3/3 与缓存命中 / `/run lg-import` 提交 3 章 + 回读 3/3）、`quality-test` 38 例，全绿。
 
 ## 未发布（daemon v0.8.0-alpha.20）

@@ -7,7 +7,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
   readLgProject, parseRemoteSource, isLgProjectPath, lgLooksLikeSiteFormat, lgChapterTitles,
-  prepareLgProjectImport, LG_PROJECT_VERSION,
+  prepareLgProjectImport, alignLgByContent, LG_PROJECT_VERSION,
 } from './lg-project.mjs';
 import { buildSourceExport, manifestOf, verifySubmitted } from './lg-align.mjs';
 
@@ -67,8 +67,14 @@ const siteFormat = (paragraphsOf, { titles = [], missing = [] } = {}) => {
   }
   return lines;
 };
-// 把站点格式行按 row 拆成 items（.lg 就是这些行的 SQLite 存储）
-const linesToItems = (lines, dstOf = (l) => l) => lines.map((src, row) => item(row, src, src.trim() === '' ? '' : dstOf(src), src.trim() === '' ? 'RULE_SKIPPED' : 'PROCESSED'));
+// 把站点格式行按 row 拆成 items（.lg 就是这些行的 SQLite 存储）。
+// 注意标题行：LG 翻译的是标题文本，`# ` 前缀要保留（否则 splitBlocks 认不出块）
+const linesToItems = (lines, dstOf = (l) => l) => lines.map((src, row) => {
+  const blank = src.trim() === '';
+  const head = /^#\s/.test(src);
+  const dst = blank ? '' : (head ? `# ${dstOf(src.replace(/^#\s*/, ''))}` : dstOf(src));
+  return item(row, src, dst, blank ? 'RULE_SKIPPED' : 'PROCESSED');
+});
 // 桩站点：同一份 CHAPTERS + 可指定站点现有译文
 const makeClient = ({ zhOf = (ch) => translate(ch.paragraphs) } = {}) => ({
   getTranslateTasks: async () => [{ volumeId: '', toc: CHAPTERS.map((c) => ({ chapterId: c.chapterId, titleJp: c.title })) }],
@@ -266,6 +272,91 @@ await t('整章译文全空（LG 里整章没翻）→ 折叠空行版对齐、�
   const m = r.diagnostics.missing.find((x) => x.chapterId === 't2');
   assert.ok(m && /没有该章译文/.test(m.reason), JSON.stringify(r.diagnostics.missing));
   assert.deepEqual(r.readback.lines.slice(start, start + 4), translate(CHAPTERS[1].paragraphs), '回读用站点现有译文');
+});
+
+console.log('== .lg 跨项目导入：同书多站点（allowBookMismatch）==');
+const BOOK_OTHER = { key: 'web:mock2/y', kind: 'web', providerId: 'mock2', novelId: 'y', title: '测试书（转载站）' };
+// 转载站副本：目录/段落结构相同，正文只有空白差异（半角/全角空格位置不同）
+const CHAPTERS_MIRROR = CHAPTERS.map((c) => ({
+  ...c,
+  paragraphs: c.paragraphs.map((p) => (p.trim() === '' ? p : ' ' + p)),
+}));
+const makeMirrorClient = (chapters = CHAPTERS_MIRROR) => ({
+  getTranslateTasks: async () => [{ volumeId: '', toc: chapters.map((c) => ({ chapterId: c.chapterId, titleJp: c.title })) }],
+  getChapterTask: async (book, chapterId) => {
+    const ch = chapters.find((c) => c.chapterId === chapterId);
+    return { paragraphJp: ch.paragraphs, paragraphZh: ch.paragraphs.map((p) => (p.trim() === '' ? '' : '站点旧译')), glossaryId: `g-${chapterId}` };
+  },
+  // 跨项目路径不应回落「站点整本原文的块序对齐」——一旦调用就说明走错了分支
+  getText: async () => { throw new Error('跨项目导入不应抓站点整本导出'); },
+});
+const mkMirrorProject = () => mkDb(linesToItems(siteFormat((ch) => ch.paragraphs), (l) => `【译】${l}`), { remote_source: REMOTE });
+
+await t('跨项目：不勾选「允许来源不一致」→ 仍硬拒（lg_book_mismatch）', async () => {
+  const file = mkMirrorProject();
+  await assert.rejects(
+    () => prepareLgProjectImport({ client: makeMirrorClient(), book: BOOK_OTHER, project: readLgProject(file) }),
+    (e) => e.code === 'lg_book_mismatch',
+  );
+});
+await t('跨项目 + 放行：来源不符只警告；按整章内容（忽略空白）对齐，不再按块下标', async () => {
+  const file = mkMirrorProject();
+  const r = await prepareLgProjectImport({ client: makeMirrorClient(), book: BOOK_OTHER, project: readLgProject(file), allowBookMismatch: true });
+  assert.equal(r.diagnostics.remoteMismatch, true);
+  assert.equal(r.diagnostics.alignMode, 'content');
+  assert.equal(r.diagnostics.contentMatched, 3);
+  assert.equal(r.diagnostics.contentSkipped, 0);
+  assert.ok(r.warnings.some((w) => /与当前项目 web:mock2\/y 不一致/.test(w)), JSON.stringify(r.warnings));
+  assert.equal(r.manifest.book.key, BOOK_OTHER.key, '清单按目标项目重建');
+  assert.deepEqual(r.lines, translate(CHAPTERS.flatMap((c) => c.paragraphs)), '译文按站点段落/空行模式铺回');
+});
+await t('跨项目 + 某章段落数不等 → 该章铺空跳过，其余章照常导入', async () => {
+  const file = mkMirrorProject();
+  const chapters = CHAPTERS_MIRROR.map((c) => (c.chapterId === 't2' ? { ...c, paragraphs: [...c.paragraphs, '　追加段落。'] } : c));
+  const r = await prepareLgProjectImport({ client: makeMirrorClient(chapters), book: BOOK_OTHER, project: readLgProject(file), allowBookMismatch: true });
+  assert.equal(r.diagnostics.alignMode, 'content');
+  assert.equal(r.diagnostics.contentMatched, 2);
+  assert.equal(r.diagnostics.contentSkipped, 1);
+  const m = r.diagnostics.missing.find((x) => x.chapterId === 't2');
+  assert.ok(m && /找不到内容相同的章节|段落数不一致/.test(m.reason), JSON.stringify(r.diagnostics.missing));
+  assert.ok(r.warnings.some((w) => /找不到内容相同的原文/.test(w)), JSON.stringify(r.warnings));
+  const e2 = r.manifest.chapters.find((x) => x.chapterId === 't2');
+  assert.deepEqual(r.lines.slice(e2.start, e2.start + e2.count), ['', '', '', '', ''], '跳过章整章为空');
+  const e3 = r.manifest.chapters.find((x) => x.chapterId === 't3');
+  assert.equal(r.lines[e3.start], '【译】　魔王が現れた。', '其余章不受影响');
+});
+await t('跨项目 + 某章整章逐行仍是原文 → 清空跳过（按 .lg 自己的 src 判，不靠站点原文）', async () => {
+  const src = siteFormat((ch) => ch.paragraphs);
+  const items = linesToItems(src, (l) => `【译】${l}`);
+  for (const it of items) {
+    if (!CHAPTERS[1].paragraphs.includes(it.data.src)) continue;
+    it.data.dst = it.data.src; // LG 里没翻，状态回退成了原文
+  }
+  const file = mkDb(items, { remote_source: REMOTE });
+  const r = await prepareLgProjectImport({ client: makeMirrorClient(), book: BOOK_OTHER, project: readLgProject(file), allowBookMismatch: true });
+  assert.equal(r.diagnostics.alignMode, 'content');
+  assert.equal(r.diagnostics.contentRaw, 1);
+  const m = r.diagnostics.missing.find((x) => x.chapterId === 't2');
+  assert.ok(m && /未翻译/.test(m.reason), JSON.stringify(r.diagnostics.missing));
+  const e2 = r.manifest.chapters.find((x) => x.chapterId === 't2');
+  assert.deepEqual(r.lines.slice(e2.start, e2.start + e2.count), ['', '', '', ''], '未译章整章为空，绝不铺原文');
+  const e1 = r.manifest.chapters.find((x) => x.chapterId === 't1');
+  assert.equal(r.lines[e1.start], '【译】　旅館の朝。', '其余章照常导入');
+});
+await t('内容匹配的相似度兜底：整章有零星修订（行数一致、相似度 ≥0.90）→ 按相似度配对', () => {
+  const jpParas = Array.from({ length: 8 }, (_, i) => `　第${i + 1}段のテキストです。` + 'あ'.repeat(12));
+  const siteParas = jpParas.map((p, i) => (i === 3 ? p + '（改訂）' : p));
+  const srcLines = ['书名', '', '############', '简介一句。', '', '', '# 第一章', '', ...jpParas, '', ''];
+  const dstLines = srcLines.map((l) => (l.trim() === '' ? '' : `【译】${l}`));
+  const chapters = [{ chapterId: 'f1', volumeId: '', title: '第一章', paragraphs: siteParas, paragraphsZh: [] }];
+  const built = buildSourceExport(chapters);
+  const res = alignLgByContent({ srcLines, dstLines, chapters, manifest: manifestOf(BOOK_OTHER, built) });
+  assert.equal(res.ok, true);
+  assert.equal(res.contentMatched, 1);
+  assert.equal(res.contentFuzzy, 1);
+  assert.equal(res.contentSkipped, 0);
+  assert.equal(res.lines.length, built.linesTotal);
+  assert.equal(res.lines[0], `【译】${jpParas[0]}`);
 });
 
 for (const file of DBS) { for (const suffix of ['', '-wal', '-shm']) { try { fs.unlinkSync(file + suffix); } catch { } } }

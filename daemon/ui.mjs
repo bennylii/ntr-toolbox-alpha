@@ -1584,6 +1584,10 @@ function openLgReadbackPanel(card, bookKey, preset = {}) {
   const epubHint = document.createElement('span'); epubHint.className = 'muted';
   epubHint.textContent = '也可选 .epub / .lg：daemon 会先按站点目录生成契约译文，再与站点回读比对';
   txtRow.append(epubHint);
+  const rbAllowLabel = document.createElement('label'); rbAllowLabel.className = 'muted';
+  const rbAllowInput = document.createElement('input'); rbAllowInput.type = 'checkbox';
+  rbAllowLabel.append(rbAllowInput, document.createTextNode(' 允许工程来源与当前项目不一致（同书多站点）'));
+  txtRow.append(rbAllowLabel);
   const mfRow = mkRow();
   const mfLabel = document.createElement('span'); mfLabel.textContent = '清单 json（可选）：';
   const mfInput = document.createElement('input'); mfInput.type = 'file'; mfInput.accept = '.json,application/json';
@@ -1621,7 +1625,7 @@ function openLgReadbackPanel(card, bookKey, preset = {}) {
       if (mfFile) state.manifestPath = await uploadFile(mfFile);
       // EPUB / .lg：先让 daemon 生成回读全书清单（校验端点顺带落盘）
       if (/.(epub|lg)$/i.test(state.txtPath)) {
-        const prep = await post('/lg/verify', { bookKey, txtPath: state.txtPath });
+        const prep = await post('/lg/verify', { bookKey, txtPath: state.txtPath, allowBookMismatch: rbAllowInput.checked });
         if (prep.globalError || !prep.txtPath) { report.textContent = '转换失败：' + (prep.globalError || '未知错误'); runBtn.disabled = false; return; }
         state.txtPath = prep.readbackTxtPath || prep.txtPath;
         state.manifestPath = prep.readbackManifestPath || prep.manifestPath;
@@ -1669,6 +1673,12 @@ function openLgImportPanel(card, bookKey) {
   const epubHint = document.createElement('span'); epubHint.className = 'muted';
   epubHint.textContent = '也可选 .epub / .lg（daemon 解析并与站点章节/段落自动对齐，无需清单）';
   txtRow.append(epubHint);
+  // 同书多站点（kakuyomu 原站 / novelup 转载）时，.lg 的 remote_source 必然与当前项目不同：
+  // 默认硬拒防选错工程，勾选后按当前项目站点目录/原文对齐（对不上的章照样跳过）。
+  const allowLabel = document.createElement('label'); allowLabel.className = 'muted';
+  const allowInput = document.createElement('input'); allowInput.type = 'checkbox';
+  allowLabel.append(allowInput, document.createTextNode(' 允许工程来源与当前项目不一致（同书多站点）'));
+  txtRow.append(allowLabel);
   // 清单
   const mfRow = mkRow();
   const mfLabel = document.createElement('span'); mfLabel.textContent = '清单 json：';
@@ -1720,7 +1730,7 @@ function openLgImportPanel(card, bookKey) {
       state.txtPath = await uploadFile(txtFile);
       const mfFile = mfInput.files && mfInput.files[0];
       if (mfFile && !state.isPack) state.manifestPath = await uploadFile(mfFile);
-      const v = await post('/lg/verify', { bookKey, txtPath: state.txtPath, manifestPath: state.isPack ? undefined : (state.manifestPath || undefined) });
+      const v = await post('/lg/verify', { bookKey, txtPath: state.txtPath, manifestPath: state.isPack ? undefined : (state.manifestPath || undefined), allowBookMismatch: state.isPack && allowInput.checked });
       // EPUB / .lg：daemon 会生成两份文件——导入用契约 txt（只含可提交章）+ 回读用全书清单（跳过章补站点现有译文）
       if (state.isPack) {
         if (v.txtPath) state.txtPath = v.txtPath;

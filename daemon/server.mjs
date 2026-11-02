@@ -1106,9 +1106,11 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
       // 之后走与 txt 完全相同的 verifyImport / lg-import 链路。缓存键带版本号：对齐规则改动后
       // （回退原文的判定、整章未译清空）旧契约必须失效。
       const LG_PREP_CACHE_VERSION = 'v1';
-      const runLgProjectPrepare = async (book, lgPath) => {
+      const runLgProjectPrepare = async (book, lgPath, allowBookMismatch = false) => {
         const fileSha = sha1Buf(fs.readFileSync(lgPath));
-        const cachePath = path.join(lgDirsResolved.uploadsDir, `.lg-prep-${book.key.replace(/[^\w.-]/g, '_')}-${fileSha}.${LG_PREP_CACHE_VERSION}.json`);
+        // 来源不一致的放行是显式确认：缓存键带 -allow，避免「先放行校验」后「未勾选校验」误命中缓存绕过核对。
+        const flagSuffix = allowBookMismatch ? '-allow' : '';
+        const cachePath = path.join(lgDirsResolved.uploadsDir, `.lg-prep-${book.key.replace(/[^\w.-]/g, '_')}-${fileSha}.${LG_PREP_CACHE_VERSION}${flagSuffix}.json`);
         const txtPath = cachePath.replace(/\.json$/, '.txt');
         const manifestPath = `${txtPath}.manifest.json`;
         const rbTxt = txtPath.replace(/\.txt$/, '.readback.txt');
@@ -1120,9 +1122,10 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
           cached = true;
         } else {
           const project = readLgProject(lgPath);
-          log.log(`[lg] 工程 ${project.stats.items} 条 / 已译 ${project.stats.processed} / 来源 ${project.remote ? project.remote.key : '未登记'}`);
+          log.log(`[lg] 工程 ${project.stats.items} 条 / 已译 ${project.stats.processed} / 来源 ${project.remote ? project.remote.key : '未登记'}${allowBookMismatch ? '（允许来源不一致）' : ''}`);
           const prepared = await prepareLgProjectImport({
             client: makeClient(book), book, project,
+            allowBookMismatch: !!allowBookMismatch,
             onProgress: (m) => log.log(`[lg] ${m}`),
           });
           fs.writeFileSync(txtPath, prepared.lines.join('\n') + (prepared.lines.length ? '\n' : ''), 'utf8');
@@ -1194,7 +1197,7 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
           const lgPath = resolveLgPath(body.txtPath);
           if (!lgPath || !fs.existsSync(lgPath)) { send(400, { ok: false, error: '找不到 .lg 工程文件（先上传工程，或路径不在 exports/uploads 下）' }); return; }
           try {
-            const prep = await runLgProjectPrepare(book, lgPath);
+            const prep = await runLgProjectPrepare(book, lgPath, body.allowBookMismatch === true);
             const verified = await verifyPreparedFiles(book, prep);
             send(200, {
               ok: true,
