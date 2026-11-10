@@ -31,7 +31,7 @@
                                                            │  ├─ LlmScheduler ×2（启用池）      │
                                                            │  ├─ 爬虫（外部 GPL 包，动态加载）   │
                                                            │  ├─ 账号续期（auth.novelia.cc）    │
-                                                           │  ├─ SQLite（21 张表）             │
+                                                           │  ├─ SQLite（22 张表）             │
                                                            │  └─ Windows 托盘（tray.ps1）      │
                                                            └──────────────┬───────────────────┘
                                                                           ▼
@@ -48,7 +48,7 @@
 - **mock**：`mock-llm/server.mjs` 一个进程同时模拟 LLM 上游与站点 API（8788 主车道 / 8790 daemon 车道）。
 - **KeywordGacha 原项目**：`keywordgacha/`（junction → `C:\cache\keywordgacha`，用户 fork 独立 git 仓库，已 gitignore 不入库）——术语管线提示词与轮次收敛的出处，含「分析结果 → auto-novel 术语表」导出。
 
-## 3. 数据模型（SQLite，21 张表）
+## 3. 数据模型（SQLite，22 张表）
 
 | 归属 | 表 | 说明 |
 |---|---|---|
@@ -58,6 +58,7 @@
 | 术语 | `ledger` `chunks` `snapshots` | 术语管线账本、分块缓存、写回前快照（回滚用） |
 | 规则/提示词 | `rules` `prompts` | 文本处理链规则、提示词四槽（bookKey='' 为全局） |
 | 质检 | `warnings` | 七码警告逐条落库（check 任务全量替换该书） |
+| 审校 | `chapter_edits` | 逐行译文修订提案（Agent 只写本地、人审后应用）；只存 diff：`oldText/newText/lineNo` + 原文 `sourceHash` 快照 + 状态机 `pending→applied/rejected/stale/failed/superseded` |
 | Agent | `agent_sessions` `agent_messages` `agent_decisions` | 会话/时间线/审批与追问（绑书 = 项目绑定） |
 | 运维 | `runs` `usage` `metrics` `locks` `config` | run 记录、用量、RSS 采样、书锁（唯一 holder + 心跳 + 死 PID 接管、TTL 15 分钟）、全局配置（唯一的「全局层」） |
 
@@ -134,7 +135,7 @@ SCAN（分块缓存）→ EXTRACT（爬楼式轮次收敛）→ VERIFY（证据�
 ### 4.7 Agent（本地助手）
 
 - **循环**：系统提示（含【当前项目】与技能目录）→ 模型 → 顺序派发工具 → `role:'tool'` 回填 → 至无工具调用或 `maxSteps`；支持中止/失败续聊/摘要压缩（`summaryUpTo` 切点）。
-- **工具分层**：只读（自动）/ 执行（队列）/ 写入（审批）。审批 = decision broker（预览即真实 diff；GUI 卡片/CLI y/N；`workspace_apply` 的批次预览与实际提交是同一份差异）。
+- **工具分层**：只读（自动）/ 执行（队列）/ 写入（审批）/ **提案（本地）**。审批 = decision broker（预览即真实 diff；GUI 卡片/CLI y/N；`workspace_apply` 的批次预览与实际提交是同一份差异）。`propose_chapter_edits` 属「提案」层：只读站点取校验快照、只写本地 `chapter_edits`、不需审批、**不写站点**；`list_reviews` 是它的只读配套。**不提供 apply / write_chapter 工具**——站点译文的单行写入只发生在控制台审校页人工点「应用」之后（§4.12，架构红线）。
 - **章节级只读**：`list_chapters`（目录：章数/`chapterId`/标题/卷归属/原文 `createAt`/书籍更新时间；web = 站点 `syncAt`，文库 = `latestPublishAt`，站点没给就是 `null`——**不用 daemon 本地进度时间冒充**）与 `read_chapter`（单章原文+译文按段对齐，缺译处空串、空段保留、段号不塌陷；`translationCurrent` 用站点同款判据 `oldGlossaryId === glossaryId`；原文为空返回 `sourceEmpty` + 提示调 `sync_source`）。两者只复用 `SiteClient.getChapterCatalog()` / `getChapterTask(..., {sync:false})`，**不抓整本正文、不写库、不写站点、不需审批**——CodeAct 沙箱里的 `ws.read({subkind:'chapter'})` 之外，普通工具循环也有章节粒度的入口。
 - **源文同步（写）**：`sync_source({book, scope:'meta'|'chapter', chapterId?, force?})`（需审批）——官方爬虫抓源站写回站点，**只同步原文不翻译**。`meta` 走 `writeNovelMetadata`（仅追加语义）、`chapter` 走 `writeChapterSource`（`force=false` 已存在跳过 / `force=true` 覆盖）；守卫限 web 六源站，空章节（0 段）写前拒绝，写回失败**不回退站点服务端同步**。并发两层：同书**书锁**（`agent-sync` holder，与翻译运行器互斥）+ `CrawlerService.runExclusive()` **共享爬虫锁**（工作区钩子与 Agent 抓取全串行）。
 - **项目绑定**：会话绑书（控制台新会话挂当前项目）；每轮注入【当前项目】，工具 book 参数缺省即此书。
@@ -179,6 +180,25 @@ SCAN（分块缓存）→ EXTRACT（爬楼式轮次收敛）→ VERIFY（证据�
 
 `daemon.cmd` / `tray.cmd` → `launch.ps1` / `tray.ps1`（PowerShell NotifyIcon，零依赖）：一键启动/重启（按端口定位进程）/停止/状态；托盘隐藏拉起 daemon（端口自读 `config.serve.port`/`.serve-port`），菜单 = 控制台/状态/日志/重启/退出，意外退出气泡提醒；日志按端口分文件（`.tray-<端口>.log`）。
 
+### 4.12 审校队列（Agent 提案 → 人审 → 应用）
+
+LG 的 Agent 能直接改 `items`；本项目**不允许 Agent 直写站点译文**，改为三段式（2026-11 决策）：
+
+```
+Agent propose_chapter_edits ──(只读站点取旧译快照 + 写本地 chapter_edits)──▶ 审校队列
+                                                                              │
+控制台「审校」页（/ui#review）：核对上下文 / 改新译 / 驳回 / 恢复              │
+                                                                              ▼
+                                        人工点「应用」─▶ POST /reviews/apply ──▶ 站点 uploadChapter
+```
+
+- **四层**：`store.mjs`（`chapter_edits`，只存行级 diff：不驻留整章正文）→ `review-service.mjs`（server / Agent 工具 / 测试共用唯一实现）→ `server.mjs` 的 5 条 `/reviews*` 路由 → `ui.mjs` 的审校 tab。
+- **校验**：提案快照 `oldText`（旧译）与 `sourceHash`（`paragraphJp` 的 sha1）；应用时逐行复核，原文或旧译变了就标 `stale` 不上传。按 `(bookKey, chapterId, translator, volumeId)` 分组，每组 `acquireBookLock(review-apply)` + 一次 `uploadChapter`（构造**完整长度**数组，未选中行保持站点旧译）+ 非致命回读。单次上限 20 章 / 500 行。
+- **状态机**：`pending → applied | rejected | stale | failed | superseded`；`reopen` 只接 rejected/failed（stale 旧译已过期不可恢复）；`setChapterEditState` 带 `from` 守卫防并发/双击把已 applied 改回 stale。
+- **术语表标记门槛**：整章有旧译但 `oldGlossaryId !== glossaryId` 时，上传会把整章旧译标成当前术语表产出，需 UI 二次确认带 `force` 重发。
+- **不写进度**：应用不碰 `progress/ledger/segcache`——补一行 ≠ 整章完成，否则翻译管线（`translate-pipeline.mjs` 的 `state==='done'` 判据）会永久跳过该章。
+- **边界**：`/lg/apply`、LG 导入 runner、工作区翻译、`run_translate` 仍是用户显式发起的整批直写，不经审校页；排队的同书翻译任务若之后运行仍会覆盖已应用编辑，确认面板会警告。
+
 ## 5. 控制面 API 速查
 
 | 方法/路径 | 用途 |
@@ -195,6 +215,7 @@ SCAN（分块缓存）→ EXTRACT（爬楼式轮次收敛）→ VERIFY（证据�
 | `POST /settings` | llm / agent（含 llm 子对象）/ **workerOff** / origin / serve（port、origins）/ textPreserve.preset / proxy（enabled、url、noProxy）；workers 整池保存，`llm.workerId` 与 `agent.llm.workerId` 一并写入，末尾统一校正失效选择（`workerRoles` 已忽略） |
 | `POST /proxy/test` | 出网代理探测：同一目标「直连 / 代理」各一次，返回状态与耗时（判断是否被墙）+ `curlFallback`/`curlAvailable` |
 | `POST /books` `/rules` `/prompts` `/snapshots/restore` `/proposals/close|apply` `/lg/export|upload|verify` | 各域写操作 |
+| `GET /reviews` `/reviews/context`、`POST /reviews/edit` `/decide` `/apply` | 审校队列：列表/筛选/摘要、行上下文、行内编辑、驳回/恢复、**人工应用**（唯一站点写入口，§4.12） |
 | `POST /agent/session/rename` `/agent/session/delete` | 会话重命名 / 删除（删除连带消息与决定；跑轮次中 409） |
 | `POST /agent/message/regenerate` `/agent/message/edit` | 重新生成该轮回答 / 编辑用户消息后重发（均按截断点重跑，见 §4.7） |
 

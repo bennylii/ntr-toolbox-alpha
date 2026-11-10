@@ -53,7 +53,9 @@ llm-protocol.mjs            三协议请求形态唯一实现（completions / re
 worker-pool.mjs             端点池（停用、poolEnabled/resolveWorkerId/resolveSelections、一次性迁移、/auth 与保存合并）
 scheduler.mjs               LlmScheduler（两个实例共用全部启用端点，按调用点 workerId 点名；并发门/冷却/RPM；全部请求走 llm-protocol）
 job-queue.mjs                单队列 FIFO（四类任务共用；progress 通道）
-store.mjs                    SQLite（21 表：全局 config vs 其余按 bookKey 分账；含 workspace_ops）
+store.mjs                    SQLite（22 表：全局 config vs 其余按 bookKey 分账；含 workspace_ops / chapter_edits）
+review-service.mjs           审校队列唯一实现（propose/list/context/edit/reject/reopen/apply；apply 是唯一站点写入口，书锁 + 原文/旧译双校验）
+review-test.mjs              审校队列单测（假 client，无需 mock）
 ---- Agent ----
 agent-loop.mjs / agent-session.mjs           工具循环 / 会话与审批 broker / 摘要压缩
 agent-llm.mjs / agent-events.mjs             模型调用规范化 / 事件流（SSE + 轮询回退）
@@ -75,6 +77,7 @@ README.md                     使用说明（命令/控制台/托盘/各专项�
 | 了解整体架构 / 设计决策 | `docs/architecture.md` |
 | 改油猴功能 | `ntr-toolbox-alpha.user.js` → `tools/.gen-dev.mjs` → `tools/engine-test.mjs` + 相关 `.e2e-*` |
 | 改 daemon 功能 | `daemon/index.mjs` + 对应模块 → `daemon/daemon-test.mjs`（先起 8790 mock） |
+| 改审校队列 / 提案应用 | `daemon/review-service.mjs`（唯一实现）+ `store.mjs`（`chapter_edits`）+ `server.mjs`（`/reviews*`）+ `ui.mjs`（审校 tab）→ `daemon/review-test.mjs`；红线见 `docs/architecture.md` §4.12 |
 | 找某个行为的规格 | `docs/cleanroom/spec-01..18` |
 | 改 GPT 工作区（旧 `/workspace/gpt` 移植） | `daemon/workspace-task.mjs` + `workspace-runner.mjs` + `translate-pipeline.mjs`（`segmentMode:'sakura'`）→ `daemon/workspace-test.mjs`；规格 `docs/cleanroom/spec-14`；同步桥在 user.js 的 `readWorkspaceGptSnapshot`/`daemonPushWorkspace`/`daemonApplyWorkspaceOps`；原生任务入口在 `moduleQueueGPTV2`/`moduleDaemonQueueAdd`/`daemonAddTasks` |
 | 改工作区双向同步 / 爬虫 / 账号续期 | `daemon/workspace-runner.mjs` + `store.mjs`（ops/origin）+ user.js `applyWorkspaceOp`（spec-17）；`book-lock.mjs` + `instance-lock.mjs`（锁）；`crawler-service.mjs` + `browser-bridge.mjs` + user.js `daemonBridgeLoop`（spec-16）；`auth-session.mjs`（spec-18） |
@@ -103,6 +106,7 @@ node daemon/index.mjs serve --port 7331      # 控制台 /ui + 控制面（或�
 PORT=8790 node mock-llm/server.mjs           # daemon 测试车道 mock（8790）
 node daemon/daemon-test.mjs                  # daemon 冒烟（需 8790 mock）
 node daemon/quality-test.mjs                 # 等纯函数套件（quality/translate/workspace/crawler/auth/processors/prompt/glossary-io/lg-align/lg-project/agent*，无需 mock）
+node daemon/review-test.mjs                  # 审校队列单测（propose/apply 双校验/书锁/状态机；假 client，无需 mock）
 ```
 
 测试用 Chrome（独立 profile，绝不用日常 Chrome）：
@@ -148,6 +152,7 @@ CDP_PORT=9334 node tools/.run-suite.mjs tools/.e2e-xxx.js "http://127.0.0.1:8789
 
 ## 已知陷阱
 
+- **Agent 绝不直写站点译文**（2026-11 审校队列决策）：daemon 的 Agent **没有、也不应该有** `write_chapter` / `apply` 工具。个别行修句只走 `propose_chapter_edits`（只读站点取快照 + 写本地 `chapter_edits`，**不需审批、不写站点**），站点译文只在控制台「审校」页人工点「应用」后由 `POST /reviews/apply` 写入（`review-service.mjs` 是唯一实现：书锁 + 逐行 `oldText`/`sourceHash` 双校验 + 完整数组合并上传）。`/lg/apply`、`run_translate`、工作区翻译是用户显式发起的整批直写，不受此限。别顺手给 Agent 加回写站点工具（§4.12）。
 - **站点会话键换过**：2026-10 起是 `web-kit:session:v1`（`{token, adminMode}`，无旧键迁移），旧键 `auth-v2` 只作回落。读 token 一律走 `readSiteToken()`（user.js）/ `SITE_SESSION_SOURCES`，**别再写死 `auth-v2`**——写死会让 daemon 拿不到凭据、全线 401。核对结论见 `docs/upstream-sync.md` ①。
 - **站点列表分页是双结构、统计文案没有「百度」段**（2026-10-25 核对，`docs/upstream-sync.md` ③④）：`/novel` 列表页 2026-10 起用 web-kit **XPagination**（`nav[aria-label="分页"]` + 原生 `<button>`「上一页/下一页」，禁用=原生 `disabled`），评论区残留 naive-ui `.n-pagination`（禁用=class `--disabled`）——找下一页一律走共享 `SitePagination`（先 `.n-pagination` 再 nav），**别删任一回落**；详情页统计 span 自 2026-05（上游 `d5f259b2` 移除百度翻译）就是「总计 N / 有道 N / GPT N / Sakura N」，`statsRe` 的「百度」段是**可选组**（可选组下 total/GPT/Sakura 捕获组索引不变）。
 - **旧 GPT 工作区已删除（2026-10 上游 `fd90b2d4`）**：`/workspace/gpt` 重定向到 `/workspace/gpt-pipeline`，`/workspace` 默认重定向到 `/workspace/sakura-pipeline`。GPT 翻译器**只在 `workspace-gpt-pipeline`**，任务队列仍与 `workspace-gpt` 共用；按路径取键一律用 `StorageUtils.keysForPath()`（过渡路径 `/workspace/gpt` 也映射到 pipeline workers）。普通链路只走 `readWorkspaceGptWorkers()`，**别再读 `workspace-gpt.workers`**——那是死数据，唯一入口是「合并旧工作区翻译器」模块。「复制翻译器到 BETA 工作区」「工作区翻译器自动同步」两个模块已删除（`docs/upstream-sync.md` ①②）。

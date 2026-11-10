@@ -2,9 +2,22 @@
 
 All notable changes 按版本记录；版本号跟随油猴脚本 `@version`。
 
-## 未发布（daemon v0.8.0-alpha.21）
+## 未发布（daemon v0.8.0-alpha.22）
 
-本轮只改 daemon（新增 `.lg` 工程导入 + 整本抓取重试），油猴脚本未改。
+本轮只改 daemon（新增 `.lg` 工程导入 + 整本抓取重试 + 审校队列），油猴脚本未改。
+
+### 新增（审校队列：Agent 提案 → 控制台人审 → 人工应用）
+
+LG 的 Agent 能直接改 `items`；本项目明确**不允许 Agent 直写站点译文**。个别行修句改为三段式：Agent `propose_chapter_edits`（只读站点取旧译快照 + 写本地 `chapter_edits`，不需审批、不写站点）→ 控制台新 tab「审校」（`/ui#review`：筛选/表格多选/上下文/行内编辑/驳回/恢复）→ 人工点「应用」才由 `POST /reviews/apply` 写站点。**不提供 apply / write_chapter 工具**，这是架构红线。
+
+- 存储：`store.mjs` 新增第 22 张表 `chapter_edits`（只存行级 diff：`oldText/newText/lineNo` + 原文 `sourceHash` 快照 + 状态机 `pending→applied/rejected/stale/failed/superseded`），`forgetBook` 联动删除，启动时 `pruneChapterEdits(90)` 清终态过期行。
+- 服务：`daemon/review-service.mjs`（新，server / Agent 工具 / 测试共用的唯一实现）——`propose/list/context/editText/reject/reopen/apply`；`apply` 是唯一站点写入口：按 `(bookKey, chapterId, translator, volumeId)` 分组、`acquireBookLock(review-apply)`、逐行 `sourceHash` + `oldText` 双校验、术语表标记门槛（`force` 二次确认）、构造完整长度数组合并上传（未选中行保持站点旧译）、非致命回读；**不写 `progress/ledger/segcache`**（补一行 ≠ 整章完成，否则翻译管线会永久跳过该章）。
+- 接口：`server.mjs` 加 `GET /reviews`、`GET /reviews/context`、`POST /reviews/edit` / `/decide` / `/apply`；`/status` 每本书补 `reviews.pending` + 全局 `reviewSummary`。
+- Agent 工具：`propose_chapter_edits`（`requiresApproval:false`，回执带 `/ui#review` 深链）、`list_reviews`（只读）；`index.mjs` 装配同一 `reviewService` 并注入 `deps.review` / `uiBase`。
+- 控制台：`ui.mjs` 新增「审校」tab（全量渲染 + 签名跳过、一次拉 1000 条、不分页、`hasMore` 提示收窄；按章分组应用确认、同书翻译任务警告、`glossary_mismatch` 二次确认带 `force` 重发；待审徽标 15s 轮询；`#review` 深链；筛选记忆）。
+- 技能/文档：`quality-workflow`（含 `references/review.md`）与 `translation-workflow` 把「个别行修句提案」统一路由到 `propose_chapter_edits`，红线补「daemon 没有、也不应该有写站点译文的 Agent 工具」；`docs/architecture.md` §4.12、`daemon/README.md`、`AGENTS.md` 同步。
+- 测试：`review-test.mjs`（新，23 例：双校验/书锁/术语表门槛/回读/状态机/上下文/列表/并发二次 apply）；`agent-test.mjs` +3（49/0）；`daemon-test.mjs` 加 10 条 HTTP 全链路（218 通过，`/proxy/test` 死代理返回 200 是既有环境抖动，与本改动无关）。
+- 边界：`/lg/apply`、LG 导入、工作区翻译、`run_translate` 仍是用户显式发起的整批直写，不经审校页；提案后若该章跑过 `run_translate`/`sync_source`，审校项整批标「失效」需重新提案。
 
 ### 新增（LinguaGacha 工程 `.lg` 直接导入）
 - 控制台「导入 LG 译文 / 回读校验」现在直接收 **`.lg`**（LG 的 SQLite 工程库），不需要先在 LG 里导出 txt、也不需要清单：`daemon/lg-project.mjs` 只读打开上传副本，`items(id,data)` 按 `data.row` 还原行序，`meta` 读工程信息。

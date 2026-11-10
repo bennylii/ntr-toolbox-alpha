@@ -131,12 +131,17 @@ node daemon/index.mjs forget    <bookKey>
   - 目录：`daemon/work/<sessionId>/`（已 gitignore）；通用会话（未绑书）没有工作区。
 - **审批**：默认 manual —— 标记 `requiresApproval` 的工具（写术语表/回滚/改规则与提示词等）会挂起为 decision，CLI 里 y/N 确认；`--auto` 跳过审批（等价 auto 模式）。追问（`ask_user`）同样是 decision。
 - **工具（A1–A3）**：
-  - 只读（自动）：`list_books`、`book_status`、`read_book`（按行窗口）、`read_translations`（对齐对窗口）、**`list_chapters`（章节目录：章数/chapterId/标题/卷归属/原文时间/书籍更新时间；文库可按 `volumeId` 过滤；只取目录不抓整本）**、**`read_chapter`（单章原文+译文按段对齐：缺译处空串、空段保留、段号 `n` 从 1 起；只请求该章、`sync:false`、不写库不写站点；原文为空返回 `sourceEmpty:true` + 同步提示）**、`list_proposals`、`list_snapshots`、`quality_report`、`list_warnings`（读落库的质检警告：摘要+明细+证据）、`list_skills`、`read_skill`、`export_glossary`、`export_lg_source`（站点原文 → LG 纯文本+清单）；
+  - 只读（自动）：`list_books`、`book_status`、`read_book`（按行窗口）、`read_translations`（对齐对窗口）、**`list_chapters`（章节目录：章数/chapterId/标题/卷归属/原文时间/书籍更新时间；文库可按 `volumeId` 过滤；只取目录不抓整本）**、**`read_chapter`（单章原文+译文按段对齐：缺译处空串、空段保留、段号 `n` 从 1 起；只请求该章、`sync:false`、不写库不写站点；原文为空返回 `sourceEmpty:true` + 同步提示）**、`list_proposals`、`list_snapshots`、`quality_report`、`list_warnings`（读落库的质检警告：摘要+明细+证据）、**`list_reviews`（审校队列：待审/已应用/失效计数与逐行提案，只读）**、`list_skills`、`read_skill`、`export_glossary`、`export_lg_source`（站点原文 → LG 纯文本+清单）；
   - 执行（需审批）：`run_translate`（补翻并上传译文）、`run_glossary`（术语管线，可能直写）、`run_check`（只读质检，自动）、**`sync_source`（官方爬虫同步源站原文：`scope=meta` 目录仅追加 / `scope=chapter` 单章正文；`force=true` 覆盖已有源文；只写原文不翻译；书锁 + 共享爬虫锁；空章节拒绝写入；失败不回退站点服务端同步）**；
   - 写入（需审批）：`glossary_apply`（快照+全量替换+回读校验）、`glossary_rollback`（回滚前自动再存快照）、`import_glossary`（LG JSON；regex 条目入本地规则且默认禁用）、`import_lg_result`（LG 译文结果导入 GPT 端，preview=完整校验报告）；`set_rule`/`delete_rule`、`set_prompt`；`close_proposal` 为本地状态、自动执行；
   - 交互：`doing`（进度）、`ask_user`（追问）。
+- **审校队列（`propose_chapter_edits`，本地写入、不需审批）**：个别行修句/补译的**唯一** Agent 入口。它只读站点旧译做校验快照、把逐行 diff 写进本地 `chapter_edits`，**不写站点**；回执给出 `/ui#review` 深链。
+  - 三段式：**Agent 提案 → 控制台「审校」页人工核对上下文/改新译/驳回 → 人工点「应用」才写站点**。`POST /reviews/apply` 是全项目唯一由审校触发的站点写入口（书锁 + 原文/旧译双校验 + 按章合并上传 + 非致命回读），Agent **没有 apply / write_chapter 工具**，这条是架构红线，别顺手加回来。
+  - `/lg/apply`、LG 导入 runner、工作区翻译、`run_translate` 仍是用户显式发起的整批直写，不经审校页——别误以为审校页会拦截所有写入。
+  - 提案带原文 `sha1` 与旧译快照：之后该章跑过 `run_translate` / `sync_source`，审校项整批标「失效」，需重新提案。应用不写 `progress/ledger/segcache`（补一行 ≠ 整章完成，否则翻译管线会跳过该章）。
+  - 与 `run_translate` 的关系：整章问题用 `run_translate (expire)` 重跑，别用 `propose_chapter_edits` 逐行堆；反之只改一行也别跑整章重译（会把人工修订冲掉）。应用后建议 `run_check` 复核。
 - **单队列**：执行类工具与 `/run` 共用进程内 FIFO（同一时刻只跑一个 runBook），不会和浏览器/其它会话抢同一本书。
-- **控制面新增**：`GET /snapshots`、`POST /snapshots/restore`、`POST /proposals/close`、`POST /proposals/apply`（人工/A4 GUI 用）。
+- **控制面新增**：`GET /snapshots`、`POST /snapshots/restore`、`POST /proposals/close`、`POST /proposals/apply`（人工/A4 GUI 用）；审校队列接口 `GET /reviews`、`GET /reviews/context`、`POST /reviews/edit` / `/decide` / `/apply`。
 - **技能**：`skills/` 下的 SKILL.md 包会作为目录注入系统提示，模型用 `read_skill` 读取正文与 `references/**`；现有 glossary-extract / acceptance-scan / text-preserve，工作流三件套 glossary-workflow / translation-workflow / quality-workflow，以及两个隐藏前置技能：`writing-guide`（写作准则：translation-guide / creative-guide 两份细则，被三个工作流声明为必读前置）与 `agent-charter`（任务宪章：虚构边界、角色成年、忠实叙事、首行锚定、禁语与稀释——系统提示要求任务开始前先加载）。隐藏技能不进可见目录，但 `read_skill` 可读、`@点名` 可用。
 - **多实例/测试**：`--db <path>` 可指定另一个 SQLite（并行车道互不干扰）。
 
@@ -305,7 +310,8 @@ node daemon/glossary-io-test.mjs        # LG 互通单测（解析/分流/往返
 node daemon/lg-align-test.mjs           # LG 译文对齐单测（导出行映射/解析容忍/三层校验；无需 mock）
 node daemon/lg-project-test.mjs         # LG 工程 .lg 解析 + 导入准备单测（SQLite 行序/状态回退/来源核对/对齐；无需 mock）
 node daemon/proxy-test.mjs              # 出网代理单测（配置/直连匹配/绝对形式+CONNECT 回环集成；无需 mock）
-node daemon/agent-test.mjs              # Agent 单测（参数解析/裁剪/会话/压缩/决策/循环/截断重跑；无需 mock）
+node daemon/agent-test.mjs              # Agent 单测（参数解析/裁剪/会话/压缩/决策/循环/截断重跑/审校提案工具；无需 mock）
+node daemon/review-test.mjs             # 审校队列单测（propose/apply 双校验/书锁/术语表门槛/状态机/上下文/列表；假 client，无需 mock）
 node daemon/agent-skills-test.mjs       # 技能目录单测（frontmatter/发现/读取/逃逸；无需 mock）
 MOCK_ORIGIN=http://127.0.0.1:8790 node daemon/daemon-test.mjs   # 冒烟：全管线/跳过/续跑/控制面/调度器/三协议/端点选择与停用/质检/处理链/模板/互通/助手/设置页/LG导入（含 .lg 工程）/工作区双向（reorder/clear/retry-top/原生 add/top 顺序/locks 填充态/单实例）/爬虫/auth（210 例）
 powershell -File daemon/tray.ps1 -TestSpawn -Port 7377          # 托盘冒烟：拉起(临时db)→等就绪→杀掉；-SmokeGui N 只验 GUI 初始化
