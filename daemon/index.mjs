@@ -631,6 +631,9 @@ switch (command) {
     const port = Math.max(1, Number(flags.port) || Number(cfgServe.port) || 7331);
     try { fs.writeFileSync(path.join(here, '.serve-port'), String(port), 'utf8'); } catch { }
     workspaceRunner.recover();   // 崩溃/重启遗留的 running → pending（仍需手动点开始）
+    // 审校队列：启动时清理 90 天前的终态行（pending 永不清理）
+    try { const n = store.pruneChapterEdits(90); if (n > 0) log.log(`[review] 清理 ${n} 条过期审校记录`); }
+    catch (e) { log.error(`[review] 清理失败：${(e && e.message) || e}`); }
     // 运行锁 janitor：每 60s 清理死进程/过期锁；serve 本身有 HTTP 服务保活
     const lockJanitor = setInterval(() => {
       try {

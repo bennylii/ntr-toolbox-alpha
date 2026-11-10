@@ -112,6 +112,21 @@ CREATE TABLE IF NOT EXISTS workspace_ops (
   appliedAt INTEGER DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_workspace_ops_state ON workspace_ops(state, id);
+
+-- 审校队列（Agent 只提案、人审后应用）：只存行级 diff，不存整章正文
+CREATE TABLE IF NOT EXISTS chapter_edits (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  bookKey TEXT NOT NULL, chapterId TEXT NOT NULL, volumeId TEXT DEFAULT '',
+  translator TEXT DEFAULT 'gpt',
+  lineNo INTEGER NOT NULL,
+  oldText TEXT DEFAULT '', newText TEXT NOT NULL,
+  sourceHash TEXT DEFAULT '',          -- 提案时 paragraphJp 的 sha1：原文变了就整批 stale
+  state TEXT DEFAULT 'pending',        -- pending | applied | rejected | stale | failed | superseded
+  source TEXT DEFAULT 'agent',         -- agent | check | manual
+  note TEXT DEFAULT '', agentSession TEXT DEFAULT '',
+  createdAt INTEGER, decidedAt INTEGER, appliedAt INTEGER, error TEXT DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_chapter_edits_book ON chapter_edits(bookKey, state, chapterId, lineNo);
 `;
 
 const parseJson = (text, fallback) => {
@@ -192,6 +207,7 @@ export class Store {
       'DELETE FROM chaptermeta WHERE bookKey = ?',
       'DELETE FROM locks WHERE bookKey = ?',
       'DELETE FROM workspace_jobs WHERE bookKey = ?',
+      'DELETE FROM chapter_edits WHERE bookKey = ?',
     ]) this.db.prepare(sql).run(key);
   }
 
@@ -679,6 +695,156 @@ export class Store {
   }
   setProposalStatus(id, status) {
     this.db.prepare('UPDATE proposals SET status = ? WHERE id = ?').run(String(status || 'closed'), Number(id) || 0);
+  }
+
+  // ---- 审校队列（chapter_edits）：行级译文修订提案，人工在控制台审校页应用 ----
+  // 只存 diff：oldText/newText/行号与校验快照，进程内不驻留章节正文。
+  addChapterEdits(rows) {
+    const list = Array.isArray(rows) ? rows : [];
+    if (list.length === 0) return [];
+    const ids = [];
+    const now = Date.now();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const supersede = this.db.prepare(
+        "UPDATE chapter_edits SET state = 'superseded', decidedAt = ? WHERE bookKey = ? AND chapterId = ? AND volumeId = ? AND translator = ? AND lineNo = ? AND state = 'pending'",
+      );
+      const insert = this.db.prepare(
+        `INSERT INTO chapter_edits(bookKey, chapterId, volumeId, translator, lineNo, oldText, newText, sourceHash, state, source, note, agentSession, createdAt)
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)`,
+      );
+      for (const r of list) {
+        const bookKey = String(r.bookKey || '');
+        const chapterId = String(r.chapterId || '');
+        const volumeId = String(r.volumeId || '');
+        const translator = String(r.translator || 'gpt');
+        const lineNo = Number(r.lineNo) || 0;
+        supersede.run(now, bookKey, chapterId, volumeId, translator, lineNo);
+        const info = insert.run(
+          bookKey, chapterId, volumeId, translator, lineNo,
+          String(r.oldText == null ? '' : r.oldText), String(r.newText == null ? '' : r.newText),
+          String(r.sourceHash || ''), String(r.source || 'agent'), String(r.note || ''), String(r.agentSession || ''), now,
+        );
+        ids.push(Number(info.lastInsertRowid));
+      }
+      this.db.exec('COMMIT');
+    } catch (e) {
+      try { this.db.exec('ROLLBACK'); } catch { /* 事务可能已结束 */ }
+      throw e;
+    }
+    return ids;
+  }
+
+  listChapterEdits({ bookKey = '', state = '', source = '', q = '', limit = 200, offset = 0 } = {}) {
+    const lim = Math.max(1, Math.min(1000, Math.floor(Number(limit) || 200)));
+    const off = Math.max(0, Math.floor(Number(offset) || 0));
+    const where = [];
+    const args = [];
+    if (bookKey) { where.push('bookKey = ?'); args.push(String(bookKey)); }
+    if (state && state !== 'all') { where.push('state = ?'); args.push(String(state)); }
+    if (source) { where.push('source = ?'); args.push(String(source)); }
+    if (q) {
+      where.push('(oldText LIKE ? OR newText LIKE ? OR chapterId LIKE ?)');
+      const like = '%' + String(q) + '%';
+      args.push(like, like, like);
+    }
+    const clause = where.length ? 'WHERE ' + where.join(' AND ') : '';
+    // 固定排序：同章行号升序，审校时按章连续看；不按 createdAt（批次乱序会让同章行散开）
+    const rows = this.db.prepare(
+      `SELECT * FROM chapter_edits ${clause} ORDER BY bookKey, chapterId, lineNo, id LIMIT ? OFFSET ?`,
+    ).all(...args, lim + 1, off);
+    const hasMore = rows.length > lim;
+    return { rows: hasMore ? rows.slice(0, lim) : rows, hasMore };
+  }
+
+  countChapterEdits({ bookKey = '', state = '', source = '', q = '' } = {}) {
+    const where = [];
+    const args = [];
+    if (bookKey) { where.push('bookKey = ?'); args.push(String(bookKey)); }
+    if (state && state !== 'all') { where.push('state = ?'); args.push(String(state)); }
+    if (source) { where.push('source = ?'); args.push(String(source)); }
+    if (q) {
+      where.push('(oldText LIKE ? OR newText LIKE ? OR chapterId LIKE ?)');
+      const like = '%' + String(q) + '%';
+      args.push(like, like, like);
+    }
+    const clause = where.length ? 'WHERE ' + where.join(' AND ') : '';
+    const row = this.db.prepare(`SELECT COUNT(*) AS n FROM chapter_edits ${clause}`).get(...args);
+    return Number(row.n) || 0;
+  }
+
+  getChapterEdit(id) {
+    return this.db.prepare('SELECT * FROM chapter_edits WHERE id = ?').get(Number(id) || 0) || null;
+  }
+
+  // 按 id 批量取（apply 分组用；不过滤 state，由服务层再筛 pending）
+  getChapterEditsByIds(ids) {
+    const list = (Array.isArray(ids) ? ids : []).map((x) => Number(x) || 0).filter((x) => x > 0);
+    if (list.length === 0) return [];
+    const ph = list.map(() => '?').join(',');
+    return this.db.prepare(`SELECT * FROM chapter_edits WHERE id IN (${ph}) ORDER BY bookKey, chapterId, lineNo, id`).all(...list);
+  }
+
+  updateChapterEditText(id, text) {
+    const r = this.db.prepare("UPDATE chapter_edits SET newText = ? WHERE id = ? AND state = 'pending'")
+      .run(String(text == null ? '' : text), Number(id) || 0);
+    return (Number(r.changes) || 0) > 0;
+  }
+
+  // 批量改状态：from 守卫防止并发/双击把已 applied 的行改回 stale。
+  // node:sqlite 没有数组绑定，按 ids 长度拼占位符。
+  setChapterEditState(ids, state, { from = ['pending'], error = '' } = {}) {
+    const list = (Array.isArray(ids) ? ids : []).map((x) => Number(x) || 0).filter((x) => x > 0);
+    if (list.length === 0) return 0;
+    const fromStates = Array.isArray(from) && from.length ? from.map(String) : ['pending'];
+    const idPh = list.map(() => '?').join(',');
+    const fromPh = fromStates.map(() => '?').join(',');
+    const now = Date.now();
+    const target = String(state);
+    const sql = `UPDATE chapter_edits SET state = ?, error = ?, decidedAt = ?, appliedAt = ?
+                 WHERE id IN (${idPh}) AND state IN (${fromPh})`;
+    const appliedAt = target === 'applied' ? now : 0;
+    const r = this.db.prepare(sql).run(target, String(error || ''), now, appliedAt, ...list, ...fromStates);
+    return Number(r.changes) || 0;
+  }
+
+  // 恢复待审：清掉上一轮的应用/判定痕迹，只接受 rejected/failed（stale 不允许）
+  reopenChapterEdits(ids) {
+    const list = (Array.isArray(ids) ? ids : []).map((x) => Number(x) || 0).filter((x) => x > 0);
+    if (list.length === 0) return 0;
+    const ph = list.map(() => '?').join(',');
+    const r = this.db.prepare(
+      `UPDATE chapter_edits SET state = 'pending', error = '', decidedAt = 0, appliedAt = 0
+       WHERE id IN (${ph}) AND state IN ('rejected','failed')`,
+    ).run(...list);
+    return Number(r.changes) || 0;
+  }
+
+  reviewSummary(bookKey = '') {
+    const rows = bookKey
+      ? this.db.prepare('SELECT state, COUNT(*) AS n FROM chapter_edits WHERE bookKey = ? GROUP BY state').all(String(bookKey))
+      : this.db.prepare('SELECT state, COUNT(*) AS n FROM chapter_edits GROUP BY state').all();
+    const out = { pending: 0, applied: 0, rejected: 0, stale: 0, failed: 0, superseded: 0, total: 0 };
+    for (const r of rows) {
+      if (Object.prototype.hasOwnProperty.call(out, r.state)) out[r.state] = Number(r.n) || 0;
+      out.total += Number(r.n) || 0;
+    }
+    return out;
+  }
+
+  reviewCountsByBook() {
+    const rows = this.db.prepare("SELECT bookKey, state, COUNT(*) AS n FROM chapter_edits WHERE state = 'pending' GROUP BY bookKey").all();
+    const out = {};
+    for (const r of rows) out[r.bookKey] = { pending: Number(r.n) || 0 };
+    return out;
+  }
+
+  pruneChapterEdits(days = 90) {
+    const cutoff = Date.now() - Math.max(1, Number(days) || 90) * 24 * 60 * 60 * 1000;
+    const r = this.db.prepare(
+      "DELETE FROM chapter_edits WHERE state IN ('applied','rejected','stale','failed','superseded') AND COALESCE(decidedAt, appliedAt, createdAt, 0) < ?",
+    ).run(cutoff);
+    return Number(r.changes) || 0;
   }
 
   // ---- runs / metrics ----
