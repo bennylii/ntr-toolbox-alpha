@@ -650,6 +650,68 @@ console.log('== Agent：sync_source（假 crawler + 假 client；书锁/守卫/�
   });
 }
 
+console.log('== Agent：审校提案/列表工具（只写本地，不写站点；无需审批） ==');
+{
+  const { createWriteTools } = await imp('agent-tools-write.mjs');
+  const { createReadTools } = await imp('agent-tools-read.mjs');
+  const { createReviewService } = await imp('review-service.mjs');
+  const localStore = store;
+  localStore.upsertBook({ key: 'web:syosetu/reviewtool', kind: 'web', providerId: 'syosetu', novelId: 'reviewtool', origin: 'http://x', title: '审校工具书' });
+  localStore.db.prepare('DELETE FROM chapter_edits WHERE bookKey = ?').run('web:syosetu/reviewtool');
+  let uploads = 0;
+  const fakeClient = {
+    getChapterTask: async () => ({
+      paragraphJp: ['原文1', '原文2', '原文3'],
+      oldParagraphZh: ['旧译1', '旧译2', '旧译3'],
+      glossaryId: 'g1', glossary: {}, oldGlossaryId: 'g1', oldGlossary: {},
+    }),
+    uploadChapter: async () => { uploads += 1; return {}; },
+  };
+  const makeClient = () => fakeClient;
+  const svc = createReviewService({ store: localStore, makeClient, log: quiet });
+  const ctx = { store: localStore, sessionId: 'sess-review', log: quiet, deps: { engine: null, makeClient, review: svc, uiBase: 'http://127.0.0.1:7331' } };
+  const writeTools = createWriteTools();
+  const readTools = createReadTools({ store: localStore, engine: null, makeClient, log: quiet });
+  const propose = new Map(writeTools.map((x) => [x.name, x])).get('propose_chapter_edits');
+  const listReviews = new Map(readTools.map((x) => [x.name, x])).get('list_reviews');
+
+  await t('propose_chapter_edits：无需审批；提案只写本地、uploadChapter 计数为 0', async () => {
+    assert.equal(propose.requiresApproval, false, '本地队列写入不触发审批');
+    const r = await propose.execute({ book: 'web:syosetu/reviewtool', chapterId: 'c1', edits: [{ n: 2, text: '新译2' }], note: '质检假名残留' }, ctx);
+    assert.equal(r.ok, true);
+    assert.equal(r.created, 1);
+    assert.equal(r.book, 'web:syosetu/reviewtool');
+    assert.equal(r.uiUrl, 'http://127.0.0.1:7331/ui#review', '回执给控制台深链');
+    assert.ok(r.next.includes('不') && r.next.includes('站点'), 'next 说明不写站点');
+    assert.equal(uploads, 0, 'propose 绝不上传');
+    const rows = localStore.listChapterEdits({ bookKey: 'web:syosetu/reviewtool', state: 'pending' }).rows;
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].source, 'agent');
+    assert.equal(rows[0].note, '质检假名残留');
+    assert.equal(rows[0].agentSession, 'sess-review');
+  });
+
+  await t('propose_chapter_edits：注入缺省时按 ctx 惰性装配 review 服务（agent-test 无需改装配）', async () => {
+    const ctx2 = { store: localStore, sessionId: 's2', log: quiet, deps: { engine: null, makeClient } };
+    const r = await propose.execute({ book: 'web:syosetu/reviewtool', chapterId: 'c2', edits: [{ n: 1, text: '新译1' }] }, ctx2);
+    assert.equal(r.ok, true);
+    assert.equal(r.uiUrl, '', 'CLI 模式没有 uiBase');
+  });
+
+  await t('list_reviews：摘要与筛选（默认 pending / state=all / q）', async () => {
+    const pending = await listReviews.execute({ book: 'web:syosetu/reviewtool' }, ctx);
+    assert.equal(pending.count, 2);
+    assert.equal(pending.summary.pending, 2);
+    assert.equal(pending.total, 2);
+    const all = await listReviews.execute({ book: 'web:syosetu/reviewtool', state: 'all' }, ctx);
+    assert.equal(all.count, 2);
+    const q = await listReviews.execute({ q: '新译2', state: 'all' }, ctx);
+    assert.equal(q.count, 1, 'q 命中新译文本');
+    assert.equal(uploads, 0, 'list_reviews 只读');
+  });
+  localStore.db.prepare('DELETE FROM chapter_edits WHERE bookKey = ?').run('web:syosetu/reviewtool');
+}
+
 console.log(`\n通过 ${pass}，失败 ${fail}`);
 store.close();
 process.exit(fail === 0 ? 0 : 1);

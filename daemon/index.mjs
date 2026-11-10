@@ -37,6 +37,7 @@ const { acquireInstanceLock } = await imp('instance-lock.mjs');
 const { collectChapters, buildSourceExport, manifestOf, splitResultLines, verifyImport, alignLgResult, exportBookSource, applyImportReport, createLgImportRunner, createLgReadbackRunner, readImportState } = await imp('lg-align.mjs');
 const { createAgentLlm } = await imp('agent-llm.mjs');
 const { createAgentLoop } = await imp('agent-loop.mjs');
+const { createReviewService } = await imp('review-service.mjs');
 const { doingTool, askUserTool } = await imp('agent-tools.mjs');
 const { createReadTools } = await imp('agent-tools-read.mjs');
 const { createWriteTools } = await imp('agent-tools-write.mjs');
@@ -240,6 +241,8 @@ const skillCatalog = createSkillCatalog({
   roots: [{ dir: skillsUserRoot, source: 'user' }, { dir: path.join(repoRoot, 'skills'), source: 'builtin' }],
   log,
 });
+// 审校队列：server 与 Agent 工具共用同一个实例（store/makeClient 同源）
+const reviewService = createReviewService({ store, makeClient, log });
 const readTools = createReadTools({ store, engine, makeClient, log });
 const agentLlm = createAgentLlm({
   scheduler: agentScheduler,
@@ -272,6 +275,7 @@ const agentLoop = createAgentLoop({
     deps: {
       engine,
       makeClient,
+      review: reviewService,
       getProxy,
       skills: skillCatalog,
       skillsUserRoot,
@@ -645,10 +649,12 @@ switch (command) {
     }, 60 * 1000);
     if (lockJanitor.unref) lockJanitor.unref();
     authSession.start();         // 自动续期（配置了用户名密码/refresh 才动作）
+    // 审校提案回执里的控制台深链：deps 是共享引用，工具在调用时读；port 只在 serve 分支可用
+    agentLoop.options.deps.uiBase = 'http://127.0.0.1:' + port;
     await startServer({
       store, pipeline, glossaryPipeline, checkPipeline, scheduler, agentScheduler, queue: jobQueue,
       makeClient, engine, agentLoop, agentEvents, port, log, lgImportRunner, lgReadbackRunner,
-      workspaceRunner, authSession, crawlerService, browserBridge,
+      workspaceRunner, authSession, crawlerService, browserBridge, reviewService,
     });
     log.log('serve 模式：Ctrl-C 退出');
     await new Promise(() => { });

@@ -3521,6 +3521,126 @@ await t('mock 保真：术语表 PUT 内容未变 → 400，客户端按成功�
   assert.deepEqual(put.lastGlossaryPut.body, glossary);
 });
 
+// ---- 审校队列 HTTP 全链路（/reviews*；真 SiteClient → 8790 mock，回读 oldParagraphZh 验证落行） ----
+console.log('== 审校队列：/reviews API（edit → decide → apply → 回读） ==');
+{
+  const { createReviewService } = await imp('review-service.mjs');
+  const RV_BOOK = `mock-trans-review-${RUN}`;   // uploadsOf 回读只在这个家族生效
+  const rvKey = `web:mock/${RV_BOOK}`;
+  store.upsertBook({ key: rvKey, kind: 'web', providerId: 'mock', novelId: RV_BOOK, origin: MOCK, title: '审校 HTTP 测试' });
+  store.db.prepare('DELETE FROM chapter_edits WHERE bookKey = ?').run(rvKey);
+  const rvBook = store.getBook(rvKey);
+  const rvClient = makeClient(rvBook);
+  // 先铺一版旧译，让 chapter-task 回读 oldParagraphZh（mock 只在上传过之后给）
+  await t('审校夹具：给 mock 书铺一版旧译（chapter-task 才会回读）', async () => {
+    await rvClient.uploadChapter(rvBook, 'c1', {
+      glossaryId: 'g-current',   // 与 mock 的 TRANS_GLOSSARY_ID 一致，避免 glossary_mismatch 门槛
+      paragraphsZh: Array.from({ length: 6 }, (_, i) => `旧译第${i + 1}行：爱丽丝在读魔导书。`),
+    }, 'gpt', '');
+    const dto = await rvClient.getChapterTask(rvBook, 'c1', 'gpt', '', { sync: false });
+    assert.equal(dto.paragraphJp.length, 6);
+    assert.equal(dto.oldParagraphZh.length, 6, JSON.stringify(dto.oldParagraphZh));
+  });
+  const rvService = createReviewService({ store, makeClient, log: quiet });
+  const rvServer = await startServer({ store, pipeline: null, glossaryPipeline: null, scheduler: null, queue: createJobQueue({ resolveRunner: () => null, log: quiet }), makeClient, engine, port: 7373, log: quiet, reviewService: rvService });
+  const RV = 'http://127.0.0.1:7373';
+  const rvGet = async (p) => fetch(RV + p).then(async (r) => ({ status: r.status, body: await r.json() }));
+  const rvPost = async (p, body) => fetch(RV + p, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then(async (r) => ({ status: r.status, body: await r.json() }));
+
+  let rvIds = [];
+  await t('/reviews propose（经同款服务）→ GET /reviews 列表 + summary + 排序', async () => {
+    const p = await rvService.propose({ book: rvKey, chapterId: 'c1', edits: [
+      { n: 2, text: '新译第2行：修订过的译文。' },
+      { n: 4, text: '新译第4行：修订过的译文。' },
+    ], note: '质检修句' });
+    rvIds = p.ids;
+    assert.equal(p.count, 2);
+    const list = await rvGet('/reviews?book=' + encodeURIComponent(rvKey) + '&state=all');
+    assert.equal(list.status, 200, JSON.stringify(list.body));
+    assert.equal(list.body.rows.length, 2);
+    assert.equal(list.body.rows[0].lineNo, 2, '按行号升序');
+    assert.equal(list.body.rows[1].lineNo, 4);
+    assert.equal(list.body.summary.pending, 2);
+    assert.equal(list.body.total, 2);
+    assert.equal(list.body.hasMore, false);
+    const pendingOnly = await rvGet('/reviews?book=' + encodeURIComponent(rvKey));
+    assert.equal(pendingOnly.body.rows.length, 2, '默认只列 pending');
+  });
+
+  await t('/reviews/context：拉第 2 行前后 3 行，当前行高亮', async () => {
+    const c = await rvGet('/reviews/context?id=' + rvIds[0] + '&radius=2');
+    assert.equal(c.status, 200, JSON.stringify(c.body));
+    assert.equal(c.body.from, 1);
+    assert.equal(c.body.to, 4);
+    assert.equal(c.body.rows.find((r) => r.current).n, 2);
+    assert.ok(c.body.rows.every((r) => r.jp.includes('アリス')), '原文按段返回');
+  });
+
+  await t('/reviews/edit → 行内改新译；校验基准不动', async () => {
+    const e = await rvPost('/reviews/edit', { id: rvIds[0], text: '新译第2行：人审后再改一版。' });
+    assert.equal(e.status, 200, JSON.stringify(e.body));
+    const row = store.getChapterEdit(rvIds[0]);
+    assert.equal(row.newText, '新译第2行：人审后再改一版。');
+    assert.equal(row.oldText, '旧译第2行：爱丽丝在读魔导书。', '编辑不动校验基准');
+  });
+
+  await t('/reviews/decide：reject → rejected；reopen → pending', async () => {
+    const rj = await rvPost('/reviews/decide', { ids: [rvIds[1]], decision: 'reject' });
+    assert.equal(rj.body.changed, 1);
+    assert.equal(store.getChapterEdit(rvIds[1]).state, 'rejected');
+    const ro = await rvPost('/reviews/decide', { ids: [rvIds[1]], decision: 'reopen' });
+    assert.equal(ro.body.changed, 1);
+    assert.equal(store.getChapterEdit(rvIds[1]).state, 'pending');
+    const bad = await rvPost('/reviews/decide', { ids: [rvIds[1]], decision: 'nope' });
+    assert.equal(bad.status, 400);
+  });
+
+  await t('/reviews/apply：回读站点落行，未涉及行保持旧译；/status 带 reviews.pending', async () => {
+    const ap = await rvPost('/reviews/apply', { ids: rvIds });
+    assert.equal(ap.status, 200, JSON.stringify(ap.body));
+    assert.equal(ap.body.results.length, 1);
+    assert.equal(ap.body.results[0].applied, 2, JSON.stringify(ap.body.results[0]));
+    const dto = await rvClient.getChapterTask(rvBook, 'c1', 'gpt', '', { sync: false });
+    assert.equal(dto.oldParagraphZh[1], '新译第2行：人审后再改一版。', '第 2 行已落站点');
+    assert.equal(dto.oldParagraphZh[3], '新译第4行：修订过的译文。', '第 4 行已落站点');
+    assert.equal(dto.oldParagraphZh[0], '旧译第1行：爱丽丝在读魔导书。', '未涉及行保持站点旧译');
+    assert.equal(dto.oldParagraphZh.length, 6, '上传完整 6 段');
+    const st = await rvGet('/status');
+    const b = st.body.books.find((x) => x.key === rvKey);
+    assert.equal(b.reviews.pending, 0, '应用后无待审');
+    assert.equal(st.body.reviewSummary.applied, 2);
+  });
+
+  await t('/reviews/apply：站点旧译已变 → stale=1 且不上传该行', async () => {
+    // c3 在 mock 里是 2 段（c2 是 4 段），按 paragraphJp 长度铺旧译
+    await rvClient.uploadChapter(rvBook, 'c3', { glossaryId: 'g-current', paragraphsZh: ['旧译1', '旧译2'] }, 'gpt', '');
+    const p = await rvService.propose({ book: rvKey, chapterId: 'c3', edits: [{ n: 2, text: '新译2' }] });
+    const cur = await rvClient.getChapterTask(rvBook, 'c3', 'gpt', '', { sync: false });
+    const changed = cur.oldParagraphZh.slice();
+    changed[1] = '站点中途改过的第2行';
+    await rvClient.uploadChapter(rvBook, 'c3', { glossaryId: cur.glossaryId, paragraphsZh: changed }, 'gpt', '');
+    const ap = await rvPost('/reviews/apply', { ids: p.ids });
+    assert.equal(ap.status, 200, JSON.stringify(ap.body));
+    assert.equal(ap.body.results[0].applied, 0);
+    assert.equal(ap.body.results[0].stale, 1, JSON.stringify(ap.body.results[0]));
+    assert.equal(store.getChapterEdit(p.ids[0]).state, 'stale');
+  });
+
+  await t('/reviews 参数守卫：缺 ids → 400；未装配服务 → 500', async () => {
+    const noIds = await rvPost('/reviews/apply', {});
+    assert.equal(noIds.status, 400, JSON.stringify(noIds.body));
+    const noSvc = await startServer({ store, pipeline: null, glossaryPipeline: null, scheduler: null, queue: createJobQueue({ resolveRunner: () => null, log: quiet }), makeClient, engine, port: 7374, log: quiet });
+    try {
+      const r = await fetch('http://127.0.0.1:7374/reviews?book=x').then(async (x) => ({ status: x.status, body: await x.json() }));
+      assert.equal(r.status, 500, JSON.stringify(r.body));
+      assert.ok(r.body.error.includes('未装配'));
+    } finally { noSvc.close(); }
+  });
+
+  await t('清理：审校测试服务器', () => { rvServer.close(); });
+  store.db.prepare('DELETE FROM chapter_edits WHERE bookKey = ?').run(rvKey);
+}
+
 console.log(`\n通过 ${pass}，失败 ${fail}`);
 store.close();
 process.exit(fail === 0 ? 0 : 1);

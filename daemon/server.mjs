@@ -80,7 +80,7 @@ const normalizeContextLines = (raw, field) => {
   return Number.isFinite(n) ? Math.max(0, Math.min(20, n)) : 0;
 };
 
-export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, scheduler, agentScheduler = null, queue, makeClient, engine, agentLoop, agentEvents, port = 7331, log = console, lgImportRunner = null, lgReadbackRunner = null, lgDirs = null, workspaceRunner = null, authSession = null, crawlerService = null, browserBridge = null }) {
+export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, scheduler, agentScheduler = null, queue, makeClient, engine, agentLoop, agentEvents, port = 7331, log = console, lgImportRunner = null, lgReadbackRunner = null, lgDirs = null, workspaceRunner = null, authSession = null, crawlerService = null, browserBridge = null, reviewService = null }) {
   // 单队列（控制面 /run 与 Agent 工具共用；未传入时按本进程管线自建）
   const jobQueue = queue || createJobQueue({
     resolveRunner: (job) => ({ glossary: glossaryPipeline, check: checkPipeline, translate: pipeline }[job]),
@@ -230,14 +230,17 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
         return;
       }
       if (req.method === 'GET' && url.pathname === '/status') {
+        const reviewCounts = store.reviewCountsByBook();
         const books = store.listBooks().map((b) => ({
           ...b,
           progress: store.listProgress(b.key).length,
+          reviews: reviewCounts[b.key] || { pending: 0 },
         }));
         send(200, {
           ok: true,
           version: VERSION,
           books,
+          reviewSummary: store.reviewSummary(),
           runs: store.listRuns(10),
           metrics: store.metricsSummary().slice(-6),
           queue: jobQueue.list().slice(-20),
@@ -530,6 +533,69 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
       }
       if (req.method === 'GET' && url.pathname === '/progress') {
         send(200, { ok: true, progress: store.listProgress(url.searchParams.get('book') || '') });
+        return;
+      }
+      // ---- 审校队列（Agent 只提案；/reviews/apply 是唯一站点写入口，人工确认后触发） ----
+      if (url.pathname.startsWith('/reviews')) {
+        if (!reviewService) { send(500, { ok: false, error: '审校服务未装配' }); return; }
+        const num = (name, def, lo, hi) => {
+          if (!url.searchParams.has(name)) return def;
+          const n = Number(url.searchParams.get(name));
+          return Number.isFinite(n) ? Math.max(lo, Math.min(hi, Math.floor(n))) : def;
+        };
+        try {
+          if (req.method === 'GET' && url.pathname === '/reviews') {
+            const data = reviewService.list({
+              book: url.searchParams.get('book') || '',
+              state: url.searchParams.get('state') || 'pending',
+              source: url.searchParams.get('source') || '',
+              q: url.searchParams.get('q') || '',
+              limit: num('limit', 200, 1, 1000),
+              offset: num('offset', 0, 0, Number.MAX_SAFE_INTEGER),
+            });
+            send(200, { ok: true, ...data });
+            return;
+          }
+          if (req.method === 'GET' && url.pathname === '/reviews/context') {
+            const data = await reviewService.context({
+              id: url.searchParams.get('id') || 0,
+              book: url.searchParams.get('book') || '',
+              chapterId: url.searchParams.get('chapterId') || '',
+              volumeId: url.searchParams.get('volumeId') || '',
+              translator: url.searchParams.get('translator') || 'gpt',
+              // 不带 line 时让服务层按审校项的 lineNo 推导（不要硬塞 1 覆盖行号）
+              ...(url.searchParams.has('line') ? { line: num('line', 1, 1, Number.MAX_SAFE_INTEGER) } : {}),
+              radius: num('radius', 3, 0, 10),
+            });
+            send(200, { ok: true, ...data });
+            return;
+          }
+          if (req.method === 'POST' && url.pathname === '/reviews/edit') {
+            const body = await readBody();
+            send(200, { ok: true, ...reviewService.editText({ id: body.id, text: body.text }) });
+            return;
+          }
+          if (req.method === 'POST' && url.pathname === '/reviews/decide') {
+            const body = await readBody();
+            const decision = String(body.decision || '');
+            if (!['reject', 'reopen'].includes(decision)) { send(400, { ok: false, error: 'decision 必须是 reject 或 reopen' }); return; }
+            const result = decision === 'reject' ? reviewService.reject({ ids: body.ids }) : reviewService.reopen({ ids: body.ids });
+            send(200, { ok: true, ...result });
+            return;
+          }
+          if (req.method === 'POST' && url.pathname === '/reviews/apply') {
+            const body = await readBody();
+            const results = await reviewService.apply({ ids: body.ids, force: body.force === true });
+            send(200, { ok: true, results });
+            return;
+          }
+        } catch (e) {
+          const code = (e && e.code) || 'review_error';
+          send(code === 'bad_arguments' || code === 'not_found' || code === 'too_many' ? 400 : 500,
+            { ok: false, error: String((e && e.message) || e), code });
+          return;
+        }
+        send(404, { ok: false, error: '未知审校接口' });
         return;
       }
       if (req.method === 'GET' && url.pathname === '/proposals') {

@@ -4,6 +4,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { checkAligned } from './quality.mjs';
 import { effectivePreserveRules } from './preserve.mjs';
+import { createReviewService } from './review-service.mjs';
 
 const cut = (text, n) => {
   const s = String(text == null ? '' : text);
@@ -252,6 +253,41 @@ export function createReadTools({ store, engine, makeClient, log = console, text
             id: p.id, bookKey: p.bookKey, kind: p.kind, status: p.status, at: p.at, note: p.note,
             entries: (p.entries || []).slice(0, 20),
             entriesTotal: (p.entries || []).length,
+          })),
+        };
+      },
+    },
+    {
+      name: 'list_reviews',
+      description: '列出审校队列（chapter_edits）：待审/已应用/已驳回/失效的逐行修句提案。只读，不写站点。'
+        + '用来回答「还有多少条待审 / 哪些已应用 / 哪些因原文变化失效」；应用请让用户在控制台「审校」页操作。',
+      parameters: {
+        type: 'object',
+        properties: {
+          book: { type: 'string', description: '可选：只看某本书（不填=全部）' },
+          state: { type: 'string', description: "pending（默认）/ applied / rejected / stale / failed / superseded / all" },
+          source: { type: 'string', description: '可选：agent / check / manual' },
+          q: { type: 'string', description: '可选：在旧译/新译/章节 id 里搜关键词' },
+          limit: { type: 'number', description: '默认 20，上限 50' },
+        },
+      },
+      async execute(args, ctx) {
+        const limit = Math.min(50, Math.max(1, Math.floor(Number(args.limit) || 20)));
+        const deps = (ctx && ctx.deps) || {};
+        const svc = deps.review || createReviewService({
+          store, makeClient: deps.makeClient || makeClient, log: (ctx && ctx.log) || console,
+        });
+        const out = svc.list({
+          book: args.book, state: args.state || 'pending', source: args.source, q: args.q, limit,
+        });
+        return {
+          count: out.rows.length,
+          total: out.total,
+          summary: out.summary,
+          reviews: out.rows.map((r) => ({
+            id: r.id, bookKey: r.bookKey, chapterId: r.chapterId, lineNo: r.lineNo,
+            source: r.source, state: r.state, at: r.createdAt, error: r.error,
+            oldText: cut(r.oldText, 200), newText: cut(r.newText, 200),
           })),
         };
       },
