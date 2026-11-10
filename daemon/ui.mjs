@@ -433,12 +433,12 @@ export const UI_HTML = `<!doctype html>
     <nav id="side-nav">
       <button data-tab="agent" data-title="助手" class="active"><span class="ico" data-icon="0xE8BD"></span>助手</button>
       <button data-tab="jobs" data-title="任务"><span class="ico" data-icon="0xE823"></span>任务</button>
+      <button data-tab="review" data-title="审校"><span class="ico" data-icon="0xE70F"></span>审校<span id="review-badge" class="ws-badge" style="display:none"></span></button>
       <button data-tab="workspace" data-title="GPT 工作区"><span class="ico" data-icon="0xE8F4"></span>GPT 工作区</button>
       <button data-tab="settings" data-title="设置"><span class="ico" data-icon="0xE713"></span>设置</button>
       <button data-tab="rules" data-title="规则"><span class="ico" data-icon="0xE71C"></span>规则</button>
       <button data-tab="prompts" data-title="提示词"><span class="ico" data-icon="0xE8A5"></span>提示词</button>
       <button data-tab="books" data-title="项目"><span class="ico" data-icon="0xE8F1"></span>项目</button>
-      <button data-tab="review" data-title="审校"><span class="ico" data-icon="0xE70F"></span>审校<span id="review-badge" class="ws-badge" style="display:none"></span></button>
       <button data-tab="status" data-title="状态"><span class="ico" data-icon="0xE9D9"></span>状态</button>
     </nav>
     <div class="divider"></div>
