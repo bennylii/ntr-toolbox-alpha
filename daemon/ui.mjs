@@ -221,6 +221,23 @@ export const UI_HTML = `<!doctype html>
   .ws-link { color: var(--link); }
   .ws-link:hover { text-decoration: underline; }
   .ws-job-log { max-height: 280px; overflow: auto; background: var(--window); border: 1px solid var(--line); padding: 4px 6px; font-size: 11px; }
+  /* ---- 审校队列（Agent 提案 → 人审 → 应用） ---- */
+  .rv-toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 6px; }
+  .rv-toolbar .spacer { flex: 1 1 auto; }
+  .rv-table-wrap { max-height: 460px; overflow: auto; border: 1px solid var(--line); background: var(--window); }
+  .rv-table-wrap table { min-width: 860px; }
+  .rv-table-wrap td { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .rv-table-wrap tr.rv-current > td { background: var(--hl-soft); }
+  .rv-detail { margin-top: 8px; border: 1px solid var(--line); background: var(--window); padding: 8px 10px; }
+  .rv-detail h3 { margin: 0 0 6px; font-size: 12.5px; }
+  .rv-ctx { border-collapse: collapse; margin-bottom: 8px; }
+  .rv-ctx td { padding: 2px 6px; border: 1px solid var(--line); font-size: 11.5px; white-space: pre-wrap; word-break: break-word; }
+  .rv-ctx tr.rv-hit td { background: var(--hl-soft); font-weight: 700; }
+  .rv-ctx .jp { color: var(--muted); width: 42%; }
+  .rv-apply-box { margin-top: 8px; border: 1px solid var(--hl); background: var(--face); padding: 8px 10px; }
+  .rv-apply-box .muted { display: block; margin: 4px 0; }
+  .rv-warn { color: #8a5a00; }
+  .rv-badge-count { margin-left: 4px; }
   .ws-log-line { white-space: pre-wrap; word-break: break-word; line-height: 1.45; }
   .ws-log-line .t { color: var(--muted); margin-right: 4px; }
   .ws-log-line .s { display: inline-block; min-width: 52px; color: var(--navy, #1f3864); font-weight: 700; }
@@ -421,6 +438,7 @@ export const UI_HTML = `<!doctype html>
       <button data-tab="rules" data-title="规则"><span class="ico" data-icon="0xE71C"></span>规则</button>
       <button data-tab="prompts" data-title="提示词"><span class="ico" data-icon="0xE8A5"></span>提示词</button>
       <button data-tab="books" data-title="项目"><span class="ico" data-icon="0xE8F1"></span>项目</button>
+      <button data-tab="review" data-title="审校"><span class="ico" data-icon="0xE70F"></span>审校<span id="review-badge" class="ws-badge" style="display:none"></span></button>
       <button data-tab="status" data-title="状态"><span class="ico" data-icon="0xE9D9"></span>状态</button>
     </nav>
     <div class="divider"></div>
@@ -770,6 +788,36 @@ export const UI_HTML = `<!doctype html>
     <fieldset><legend>项目列表（点卡片展开详情）</legend><div id="books-table"></div></fieldset>
   </div>
 
+  <div class="page" id="tab-review" data-title="审校">
+    <div class="muted" style="margin-bottom:8px">助手的修句提案先进这里（本地队列，不写站点）：核对上下文、可改新译、驳回或恢复；站点译文只在点「应用」后才写入。原文变化或旧译被改过的提案会标为失效，需重新提案。</div>
+    <fieldset><legend>筛选与操作</legend>
+      <div class="rv-toolbar">
+        <label>书 <select id="rv-book"><option value="">全部</option></select></label>
+        <label>状态 <select id="rv-state">
+          <option value="pending">待审</option><option value="applied">已应用</option>
+          <option value="rejected">已驳回</option><option value="stale">失效</option>
+          <option value="failed">失败</option><option value="superseded">被取代</option>
+          <option value="all">全部</option></select></label>
+        <label>来源 <select id="rv-source"><option value="">全部</option><option value="agent">agent</option><option value="check">check</option><option value="manual">manual</option></select></label>
+        <label>关键词 <input type="text" id="rv-q" size="18" placeholder="旧译/新译/章节 id"></label>
+        <span class="spacer"></span>
+        <label><input type="checkbox" id="rv-select-all"> 全选</label>
+        <button class="btn" id="rv-reject">驳回选中</button>
+        <button class="btn" id="rv-reopen">重新待审</button>
+        <button class="btn primary" id="rv-apply">应用选中（0）</button>
+        <button class="btn" id="rv-refresh">刷新</button>
+      </div>
+      <div class="muted" id="rv-info">—</div>
+    </fieldset>
+    <fieldset><legend>提案列表</legend>
+      <div class="rv-table-wrap" id="rv-table-wrap"><table id="rv-table"><thead><tr>
+        <th></th><th>书</th><th>章节</th><th>行</th><th>旧译</th><th>新译</th><th>来源</th><th>状态</th><th>时间</th>
+      </tr></thead><tbody id="rv-tbody"></tbody></table></div>
+      <div class="muted" id="rv-more" style="display:none;margin-top:4px"></div>
+    </fieldset>
+    <div id="rv-detail"></div>
+  </div>
+
   <div class="page" id="tab-status" data-title="状态">
     <fieldset><legend>概览</legend><div id="status-box"></div></fieldset>
   </div>
@@ -831,6 +879,7 @@ document.querySelectorAll('#side-nav button').forEach((btn) => btn.addEventListe
   wsStopPolling();
   if (btn.dataset.tab === 'agent') { agentInit(); return; }
   if (btn.dataset.tab === 'settings') { if (!POOL_DIRTY) loadSettings(); refresh(); return; }
+  if (btn.dataset.tab === 'review') { refresh(); rvRefresh(true); return; }
   refresh();
 }));
 // 助手页要精确填满内容区（自己管滚动），靠这个类把内容区的内边距与滚动条让开；
@@ -3246,6 +3295,270 @@ setInterval(function () {
   const active = document.getElementById('tab-agent').classList.contains('active');
   if (active && AGENT.session && !AGENT.polling) agentRefresh();
 }, 4000);
+
+// ---------------- 审校队列（Agent 提案 → 人审 → 应用；站点写入只发生在 apply） ----------------
+// 全量渲染 + 签名跳过（与工作区队列同款）：一次拉 limit=1000，签名没变就不重建。
+let RV_ROWS = [];
+let RV_SELECTED = new Set();
+let RV_SIG = '';
+let RV_CURRENT = 0;        // 详情面板当前审校项 id
+let RV_APPLY_STAGE = null; // { ids, force } 二次确认用
+const RV_FILTER_KEY = 'ntr-daemon-review-filter';
+const rvStateLabel = { pending: '待审', applied: '已应用', rejected: '已驳回', stale: '失效', failed: '失败', superseded: '被取代' };
+const rvBadgeClass = (s) => (s === 'applied' ? 'ok' : (s === 'failed' || s === 'stale' ? 'bad' : ''));
+const rvTime = (t) => t ? new Date(t).toLocaleString() : '—';
+const rvRestoreFilter = () => {
+  try {
+    const f = JSON.parse(localStorage.getItem(RV_FILTER_KEY) || '{}');
+    if (f.book !== undefined) $('rv-book').value = f.book;
+    if (f.state !== undefined) $('rv-state').value = f.state;
+    if (f.source !== undefined) $('rv-source').value = f.source;
+  } catch (e) { }
+};
+const rvSaveFilter = () => {
+  try { localStorage.setItem(RV_FILTER_KEY, JSON.stringify({ book: $('rv-book').value, state: $('rv-state').value, source: $('rv-source').value })); } catch (e) { }
+};
+const rvFilterQuery = () => {
+  const p = new URLSearchParams();
+  const book = $('rv-book').value, state = $('rv-state').value, source = $('rv-source').value, q = $('rv-q').value.trim();
+  if (book) p.set('book', book);
+  p.set('state', state || 'pending');
+  if (source) p.set('source', source);
+  if (q) p.set('q', q);
+  p.set('limit', '1000');
+  return p.toString();
+};
+function rvSignature(data) {
+  let sig = rvFilterQuery() + '|' + (data.rows || []).length + '|' + (data.hasMore ? 1 : 0) + '|';
+  for (const r of data.rows || []) {
+    sig += r.id + ':' + r.state + ':' + r.newText + ':' + r.error + ':' + r.chapterId + ':' + r.lineNo + '|';
+  }
+  return sig;
+}
+function rvRender(data) {
+  const sig = rvSignature(data);
+  if (sig === RV_SIG) { rvUpdateApplyCount(); return; }
+  RV_SIG = sig;
+  RV_ROWS = data.rows || [];
+  // 清掉已不在本次结果里的选中项
+  const live = new Set(RV_ROWS.map((r) => r.id));
+  RV_SELECTED = new Set([...RV_SELECTED].filter((id) => live.has(id)));
+  const tbody = $('rv-tbody');
+  tbody.innerHTML = RV_ROWS.map(function (r) {
+    const sel = RV_SELECTED.has(r.id) ? ' checked' : '';
+    const cur = r.id === RV_CURRENT ? ' class="rv-current"' : '';
+    return '<tr' + cur + ' data-rv="' + r.id + '">' +
+      '<td><input type="checkbox" data-rv-check="' + r.id + '"' + sel + '></td>' +
+      '<td title="' + esc(r.bookKey) + '">' + esc(String(r.bookKey).split('/').pop() || r.bookKey) + '</td>' +
+      '<td title="' + esc(r.chapterId) + '">' + esc(r.chapterId) + '</td>' +
+      '<td>' + r.lineNo + '</td>' +
+      '<td title="' + esc(r.oldText) + '">' + esc(r.oldText) + '</td>' +
+      '<td title="' + esc(r.newText) + '">' + esc(r.newText) + '</td>' +
+      '<td>' + esc(r.source) + '</td>' +
+      '<td><span class="ws-badge ' + rvBadgeClass(r.state) + '">' + (rvStateLabel[r.state] || esc(r.state)) + '</span></td>' +
+      '<td>' + rvTime(r.createdAt) + '</td></tr>';
+  }).join('') || '<tr><td colspan="9"><span class="muted">当前筛选下没有审校项。</span></td></tr>';
+  const sum = data.summary || {};
+  $('rv-info').textContent = '显示 ' + RV_ROWS.length + ' 条 / 本次筛选共 ' + (data.total != null ? data.total : RV_ROWS.length) +
+    ' 条 · 待审 ' + (sum.pending || 0) + ' / 已应用 ' + (sum.applied || 0) + ' / 失效 ' + (sum.stale || 0) + ' / 失败 ' + (sum.failed || 0);
+  const more = $('rv-more');
+  if (data.hasMore) { more.style.display = 'block'; more.textContent = '仅显示前 1000 条，请收窄筛选（书 / 状态 / 关键词）；不做分页以免漏看。'; }
+  else { more.style.display = 'none'; more.textContent = ''; }
+  // 书下拉（保持已选值）：来源优先用 /status 的登记书，补上本次结果里出现的 bookKey，
+  // 这样即使 /status 还没返回（深链直接切页）也能筛这本书。
+  const bsel = $('rv-book');
+  const curBook = bsel.value;
+  const known = new Set([...bsel.options].map((o) => o.value).filter(Boolean));
+  const titles = {};
+  for (const b of (STATE.books || [])) titles[b.key] = b.title || b.key;
+  const keys = new Set(Object.keys(titles));
+  for (const r of RV_ROWS) keys.add(r.bookKey);
+  for (const key of keys) {
+    if (!key || known.has(key)) continue;
+    const o = document.createElement('option');
+    o.value = key; o.textContent = titles[key] || key;
+    bsel.appendChild(o);
+  }
+  if (curBook) bsel.value = curBook;
+  // 勾选与点行事件
+  document.querySelectorAll('#rv-tbody [data-rv-check]').forEach(function (cb) {
+    cb.addEventListener('change', function () {
+      const id = Number(cb.dataset.rvCheck);
+      if (cb.checked) RV_SELECTED.add(id); else RV_SELECTED.delete(id);
+      rvUpdateApplyCount();
+    });
+  });
+  document.querySelectorAll('#rv-tbody tr[data-rv]').forEach(function (tr) {
+    tr.addEventListener('click', function (ev) {
+      if (ev.target && ev.target.tagName === 'INPUT') return;
+      rvOpenDetail(Number(tr.dataset.rv));
+    });
+  });
+  rvUpdateApplyCount();
+  rvUpdateBadge(data.summary || {});
+}
+function rvUpdateApplyCount() {
+  const btn = $('rv-apply');
+  const pendingIds = RV_ROWS.filter((r) => r.state === 'pending' && RV_SELECTED.has(r.id)).map((r) => r.id);
+  btn.textContent = '应用选中（' + pendingIds.length + '）';
+  btn.disabled = pendingIds.length === 0;
+  return pendingIds;
+}
+function rvUpdateBadge(summary) {
+  const el = $('review-badge');
+  const n = Number(summary.pending) || 0;
+  if (n > 0) { el.style.display = ''; el.textContent = String(n); el.className = 'ws-badge ok rv-badge-count'; }
+  else { el.style.display = 'none'; el.textContent = ''; }
+}
+async function rvRefresh(force) {
+  try {
+    const data = await api('/reviews?' + rvFilterQuery());
+    if (force) RV_SIG = '';
+    rvRender(data);
+    rvSaveFilter();
+  } catch (e) { toast('审校列表加载失败：' + e.message, true); }
+}
+async function rvOpenDetail(id) {
+  RV_CURRENT = id;
+  const row = RV_ROWS.find((r) => r.id === id);
+  const box = $('rv-detail');
+  if (!row) { box.innerHTML = ''; return; }
+  box.innerHTML = '<div class="rv-detail"><h3>审校 #' + id + ' · ' + esc(row.bookKey) + ' / ' + esc(row.chapterId) + ' / 第 ' + row.lineNo + ' 行 · <span class="ws-badge ' + rvBadgeClass(row.state) + '">' + (rvStateLabel[row.state] || row.state) + '</span></h3>' +
+    '<div class="muted" id="rv-ctx-hint">加载上下文…</div><div id="rv-ctx"></div>' +
+    '<div style="margin-top:6px"><label>建议译文（可改，仅待审项可保存）<br><textarea id="rv-edit-text" rows="3">' + esc(row.newText) + '</textarea></label></div>' +
+    '<div style="display:flex;gap:6px;margin-top:6px;flex-wrap:wrap">' +
+    '<button class="btn primary" id="rv-save">保存修改</button>' +
+    '<button class="btn" id="rv-one-reject">驳回这一条</button>' +
+    '<button class="btn" id="rv-one-apply">应用这一条</button>' +
+    '<button class="btn ghost" id="rv-close">关闭</button></div>' +
+    (row.error ? '<div class="muted bad" style="margin-top:6px">上次结果：' + esc(row.error) + '</div>' : '') +
+    '<div id="rv-one-result" class="muted" style="margin-top:6px"></div></div>';
+  $('rv-save').disabled = row.state !== 'pending';
+  $('rv-one-reject').disabled = row.state !== 'pending';
+  $('rv-one-apply').disabled = row.state !== 'pending';
+  $('rv-close').addEventListener('click', function () { RV_CURRENT = 0; box.innerHTML = ''; RV_SIG = ''; rvRefresh(false); });
+  $('rv-save').addEventListener('click', async function () {
+    try { await post('/reviews/edit', { id: id, text: $('rv-edit-text').value }); toast('已保存'); RV_SIG = ''; rvRefresh(false); }
+    catch (e) { toast(e.message, true); }
+  });
+  $('rv-one-reject').addEventListener('click', async function () {
+    try { await rvDecide([id], 'reject'); RV_CURRENT = 0; box.innerHTML = ''; RV_SIG = ''; rvRefresh(false); }
+    catch (e) { toast(e.message, true); }
+  });
+  $('rv-one-apply').addEventListener('click', function () { rvShowApply([id], false); });
+  // 上下文：按行拉前后 3 行
+  try {
+    const c = await api('/reviews/context?id=' + id + '&radius=3');
+    $('rv-ctx-hint').textContent = '上下文（原文 / 站点当前译文，第 ' + c.line + ' 行高亮，共 ' + c.total + ' 段）：';
+    $('rv-ctx').innerHTML = '<table class="rv-ctx">' + (c.rows || []).map(function (r) {
+      return '<tr class="' + (r.current ? 'rv-hit' : '') + '"><td>' + r.n + '</td><td class="jp">' + esc(r.jp) + '</td><td>' + esc(r.zh) + '</td></tr>';
+    }).join('') + '</table>';
+  } catch (e) { $('rv-ctx-hint').textContent = '上下文加载失败：' + e.message; }
+}
+async function rvDecide(ids, decision) {
+  await post('/reviews/decide', { ids: ids, decision: decision });
+  for (const id of ids) RV_SELECTED.delete(id);
+  RV_SIG = '';
+}
+function rvShowApply(ids, force, mismatchGroups) {
+  const groups = new Map();
+  for (const r of RV_ROWS) {
+    if (!ids.includes(r.id) || r.state !== 'pending') continue;
+    const key = r.bookKey + ' / ' + r.chapterId;
+    groups.set(key, (groups.get(key) || 0) + 1);
+  }
+  const box = $('rv-detail');
+  let html = '<div class="rv-apply-box"><b>确认应用</b><div class="muted">会覆盖站点对应行的译文，其余行保持站点现状。按章合并，一次上传一章。</div>';
+  for (const [k, n] of groups) html += '<div class="muted">· ' + esc(k) + '：' + n + ' 行</div>';
+  // 队列里还有同书翻译任务的警告（/status 只给最近 20 条，best-effort）
+  const books = new Set([...groups.keys()].map((k) => k.split(' / ')[0]));
+  const busy = (STATE.queue || []).filter((q) => (q.state === 'running' || q.state === 'queued') && books.has(q.bookKey));
+  if (busy.length) html += '<div class="muted rv-warn">注意：队列里还有同书翻译任务，应用后运行可能会覆盖本次修改。</div>';
+  if (mismatchGroups && mismatchGroups.length) html += '<div class="muted rv-warn">其中 ' + mismatchGroups.length + ' 章的旧译术语表与当前不一致；强制应用会把整章旧译标记为当前术语表产出。</div>';
+  html += '<div style="display:flex;gap:6px;margin-top:8px"><button class="btn primary" id="rv-confirm">' + (force ? '强制应用' : '确认应用') + '</button>' +
+    '<button class="btn ghost" id="rv-cancel">取消</button></div><div id="rv-apply-result" class="muted" style="margin-top:6px"></div></div>';
+  box.innerHTML = html;
+  RV_APPLY_STAGE = { ids: ids, force: force };
+  $('rv-cancel').addEventListener('click', function () { RV_APPLY_STAGE = null; box.innerHTML = ''; });
+  $('rv-confirm').addEventListener('click', async function () {
+    const stage = RV_APPLY_STAGE;
+    if (!stage) return;
+    $('rv-confirm').disabled = true;
+    try {
+      const r = await post('/reviews/apply', { ids: stage.ids, force: stage.force });
+      const results = r.results || [];
+      let applied = 0, stale = 0, failed = 0;
+      const mismatch = [];
+      for (const g of results) {
+        applied += g.applied || 0; stale += g.stale || 0; failed += g.failed || 0;
+        if (g.code === 'glossary_mismatch') mismatch.push(g);
+      }
+      let msg = '已应用 ' + applied + ' / 失效 ' + stale + ' / 失败 ' + failed;
+      const errs = results.filter((g) => g.error).map((g) => g.code + '：' + g.error);
+      if (errs.length) msg += '。' + errs.join('；');
+      msg += '。建议重跑 run_check 复核。';
+      $('rv-apply-result').textContent = msg;
+      $('rv-confirm').disabled = false;
+      $('rv-cancel').textContent = '完成';
+      RV_SELECTED = new Set();
+      RV_CURRENT = 0;
+      RV_SIG = '';
+      // 有待 force 的组：换成二次确认，只重发那些仍 pending 的 ids
+      if (mismatch.length && !stage.force) {
+        const reIds = mismatch.reduce((acc, g) => acc.concat(g.ids || []), []);
+        RV_APPLY_STAGE = null;
+        setTimeout(function () { rvShowApply(reIds, true, mismatch); }, 400);
+        return;
+      }
+      RV_APPLY_STAGE = null;
+      setTimeout(function () { rvRefresh(false); }, 300);
+    } catch (e) {
+      $('rv-apply-result').textContent = '应用失败：' + e.message;
+      $('rv-confirm').disabled = false;
+    }
+  });
+}
+// 工具条事件
+$('rv-book').addEventListener('change', function () { RV_SIG = ''; rvRefresh(false); });
+$('rv-state').addEventListener('change', function () { RV_SIG = ''; rvRefresh(false); });
+$('rv-source').addEventListener('change', function () { RV_SIG = ''; rvRefresh(false); });
+$('rv-q').addEventListener('change', function () { RV_SIG = ''; rvRefresh(false); });
+$('rv-q').addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); RV_SIG = ''; rvRefresh(false); } });
+$('rv-refresh').addEventListener('click', function () { RV_SIG = ''; rvRefresh(true); });
+$('rv-select-all').addEventListener('change', function () {
+  const on = this.checked;
+  for (const r of RV_ROWS) { if (r.state === 'pending') { if (on) RV_SELECTED.add(r.id); else RV_SELECTED.delete(r.id); } }
+  document.querySelectorAll('#rv-tbody [data-rv-check]').forEach(function (cb) { cb.checked = on && RV_SELECTED.has(Number(cb.dataset.rvCheck)); });
+  rvUpdateApplyCount();
+});
+$('rv-reject').addEventListener('click', async function () {
+  const ids = [...RV_SELECTED];
+  if (!ids.length) { toast('先勾选要驳回的项', true); return; }
+  try { await rvDecide(ids, 'reject'); toast('已驳回 ' + ids.length + ' 条'); RV_SIG = ''; rvRefresh(false); }
+  catch (e) { toast(e.message, true); }
+});
+$('rv-reopen').addEventListener('click', async function () {
+  const ids = [...RV_SELECTED];
+  if (!ids.length) { toast('先勾选要恢复的项', true); return; }
+  try { await rvDecide(ids, 'reopen'); toast('已恢复待审 ' + ids.length + ' 条'); RV_SIG = ''; rvRefresh(false); }
+  catch (e) { toast(e.message, true); }
+});
+$('rv-apply').addEventListener('click', function () {
+  const ids = rvUpdateApplyCount();
+  if (!ids.length) { toast('先勾选待审项', true); return; }
+  rvShowApply(ids, false);
+});
+// 待审徽标：15s 轮询（只取计数）
+function rvBadgeTick() {
+  api('/reviews?limit=1').then(function (d) { rvUpdateBadge(d.summary || {}); }).catch(function () { });
+}
+setInterval(rvBadgeTick, 15000);
+// 启动时：还原筛选 + 深链 #review
+rvRestoreFilter();
+if (location.hash === '#review') {
+  const btn = document.querySelector('#side-nav button[data-tab=review]');
+  if (btn) btn.click();
+} else { rvBadgeTick(); }
 
 // ---------------- 输入框指令（@技能 / 斜杠命令 / 系统指令） ----------------
 const AGENT_COMMANDS = [
