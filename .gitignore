@@ -46,6 +46,7 @@ daemon/skills-user/   # 用户技能根（面板可编辑 / agent 沙箱可写�
 daemon/.tmp-ws-root/
 daemon/.serve-port
 daemon/*.serve.lock
+daemon/*.serve.lock.stale-*
 daemon/uploads/
 daemon/.tmp-*/
 daemon/exports/

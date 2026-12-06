@@ -9,6 +9,7 @@ import {
   segmentLines, segmentLinesByLength, translateSegment,
   splitEmptyParagraphs, mergeEmptyParagraphs, splitSakuraParagraphs, mergeSakuraParagraphs,
   collectContextLines, truncateContextPairs, activeGlossaryPairs,
+  hasTranslatableText,
 } from './translate.mjs';
 import { selectTargets } from './workspace-task.mjs';
 import { LlmScheduler } from './scheduler.mjs';
@@ -249,9 +250,24 @@ export class TranslationPipeline {
           const segments = useSakura
             ? segmentLinesByLength(filled, segLength, { maxLines: segMaxLines })
             : segmentLines(filled);
+          // 日志的「可发请求行/段」与实际发送同源：判断必须用预处理后的文本（资源/保留段已投影成占位符，
+          // 如纯链接行投影后没有任何文字 → translateSegment 会 0 请求直接回填）。未投影的原文会高估。
+          // 只有结构化日志的消费者（工作区 UI）需要，CLI 不传 onLog 就跳过这次预投影。
+          let sendableLines = filled.length;
+          let sendableSegments = segments.length;
+          if (typeof onLog === 'function') {
+            sendableLines = 0;
+            sendableSegments = 0;
+            for (const seg of segments) {
+              const pre = seg.map((line) => processor.pre(line).text);
+              const n = pre.filter((line) => hasTranslatableText(line)).length;
+              sendableLines += n;
+              if (n > 0) sendableSegments += 1;
+            }
+          }
           emitLog({
             scope: 'chapter',
-            msg: `${chapterLabel}：原文 ${paragraphs.length} 段 → 可译 ${filled.length} 行 → ${segments.length} 个请求段`,
+            msg: `${chapterLabel}：原文 ${paragraphs.length} 段 → 可译 ${sendableLines} 行 → ${segments.length} 段（可发请求 ${sendableSegments} / 免译 ${segments.length - sendableSegments}）`,
             chapter: chapterLabel, chapterIndex: chapterIndex + 1, chapterTotal: chaptersTotal, segments: segments.length,
           });
           // 段偏移（segments 是 filled 的连续切片）：GPT 上下文收集要按本章原位往前/往后走

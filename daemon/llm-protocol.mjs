@@ -9,6 +9,8 @@
 //
 // 不负责：轮转、冷却、RPM、并发门、重试 —— 那些是 daemon/scheduler.mjs 的事。
 
+import { VERSION } from './version.mjs';
+
 export const P_COMPLETIONS = 'openai-completions';
 export const P_RESPONSES = 'openai-responses';
 export const P_ANTHROPIC = 'anthropic-messages';
@@ -241,9 +243,45 @@ export const requestUrl = (endpoint, protocol) => {
 // ---- 请求头 ----
 // 刻意不发 user-agent / x-stainless-*：那是 SDK 元数据，网关 CORS 会直接拒（对齐 pi-ai-fetch.ts）。
 // openrouter.ai 走 anthropic-messages 时要换回 Bearer 并摘掉 Anthropic 专属头（pi-ai-fetch.ts 同款特例）。
-export function headersFor(protocol, key, endpoint) {
+//
+// 特例：OpenCode Go（https://opencode.ai/inference/go/…）网关强制要求 x-opencode-session
+// （缺失直接 400 MissingSessionID），并要求客户端自报身份。只对这一个域名加头，其余端点
+// 保持「不发 UA」的原语义。
+const RE_OPENCODE_INFERENCE = /^https:\/\/opencode\.ai\/inference\//i;
+const OPENCODE_UA = `ntr-toolbox-daemon/${VERSION.replace(/^v/, '')}`;
+
+export const isOpencodeInference = (endpoint) => RE_OPENCODE_INFERENCE.test(String(endpoint || '').trim());
+
+// 同一条会话要稳定（网关按它做路由与提示词缓存）。按端点/模型/凭据派生，
+// 进程重启后不变；不同 worker 天然分桶。FNV-1a 足够，不需要 crypto。
+const hash32 = (s) => {
+  let h = 0x811c9dc5;
+  const str = String(s || '');
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(16).padStart(8, '0');
+};
+
+export const opencodeSessionId = (worker = {}) => 'ntr-'
+  + hash32([worker.id, worker.endpoint, worker.model].join('|'))
+  + '-' + hash32(worker.key).slice(0, 8);
+
+export function headersFor(protocol, key, endpoint, sessionOrWorker) {
   const k = String(key || 'no_key_required');
   const h = { 'Content-Type': 'application/json', Accept: 'application/json' };
+  if (isOpencodeInference(endpoint)) {
+    // 会话 id 只在这里派生一次：调用方要么传 worker（推荐），要么传已派生好的字符串。
+    // 刻意不提供「只按 key 猜一个」的回落——那会生成与 buildRequest 不同的 id，网关会把同一
+    // worker 的请求分进两个会话（提示词缓存命中率下降，日志里还看不出来）。
+    const sid = (sessionOrWorker && typeof sessionOrWorker === 'object')
+      ? opencodeSessionId(sessionOrWorker)
+      : String(sessionOrWorker || '').trim();
+    if (!sid) throw new Error('headersFor：OpenCode Go 端点必须提供 sessionId（传 worker 或 opencodeSessionId(worker)）');
+    h['User-Agent'] = OPENCODE_UA;
+    h['x-opencode-session'] = sid;
+  }
   if (protocol !== P_ANTHROPIC) { h.Authorization = 'Bearer ' + k; return h; }
   let host = '';
   try { host = new URL(String(endpoint || '')).hostname; } catch { host = ''; }
@@ -419,7 +457,7 @@ export function buildRequest({ worker = {}, messages = [], tools = null, toolCho
   const profile = normalizeProfile(worker.profile);
   const protocol = findProfile(profile.id).protocol;
   const url = requestUrl(worker.endpoint, protocol);
-  const headers = headersFor(protocol, worker.key, worker.endpoint);
+  const headers = headersFor(protocol, worker.key, worker.endpoint, worker);
   const params = profileParams(profile, worker);
 
   const msgs = (messages || []).map((m) => ({ ...m }));

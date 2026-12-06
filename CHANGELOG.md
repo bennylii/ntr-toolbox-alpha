@@ -2,9 +2,64 @@
 
 All notable changes 按版本记录；版本号跟随油猴脚本 `@version`。
 
-## 未发布（daemon v0.8.0-alpha.22）
+## 未发布（user.js + daemon v0.8.0-alpha.25）
 
-本轮只改 daemon（新增 `.lg` 工程导入 + 整本抓取重试 + 审校队列），油猴脚本未改。
+### 修复（401 自愈 / 「重新同步凭据」顺带整表覆盖 daemon 端点池）
+
+- 症状：上一轮只堵住了「自动同步（token 定时刷新）」这一条路，但 `pendingAuth` 还有几条**自动**入口：`lg-import` / `lg-readback` 遇到站点 401 会自己 `store.setConfig('authRequest', …)`，油猴 ≤5s 看到就把 `withWorkers: force` 置真，再把站点 `workspace-gpt-pipeline` 清单推给 `/auth` → `mergeAuthWorkers` 删掉 daemon 独有端点、同 id 模型/地址覆盖回站点旧值。项目卡「重新同步凭据」、审校 401 报错引导的「从站点同步」也走这条（按钮文案还写着「只取当前 token」）。
+- 修法（把「刷 token」与「导入翻译器」拆成两个信号）：
+  - daemon `POST /auth/request` 读 `{withWorkers}`（缺省 `false`）存进 `authRequest`；`/ping` 新增 `pendingAuthWorkers`（仅 `withWorkers:true` 时为真）。
+  - 油猴 `refreshDaemonGlance` 传 `forceWorkers`；`daemonAutoSync` 用 `intent`（`pendingAuthWorkers` 真 → `console-workers`，否则 `console-credentials`；非强制 → `auto`）。自动同步与 401 自愈都不带清单；只有控制台显式导入才带。`daemonPushCredentials` 只接受 `{intent}`，未知 intent 抛错（不再静默落到 `manual`）。
+  - 控制台 `requestTokenSync({ withWorkers })`：设置页「从站点同步」、项目卡「重新同步凭据」、LG 面板同步按钮一律 `false`；端点池区块新增「从站点导入翻译器」按钮（`withWorkers:true`）承接整表覆盖语义。完成提示按 `lastSync.workersCount` 区分「仅凭据 / N 个端点」（原来会显示 `? 个端点`）。
+- 测试：`daemon-test` 同步请求用例扩到 8 条断言（缺省 `withWorkers=false`、`/ping.pendingAuthWorkers` 两个分支、仅凭据写入不降级、只带 token 的推送不清「要清单」的位、带 workers 才清位、过期请求也不带清单信号、空 body/坏 JSON 不 500，另加 `lastWorkersAt` 不被仅凭据推送覆盖）；新增 `daemon/auth-request-test.mjs`（12 例：TTL 边界 / 不降级 / 过期后不继承 / 满足判定两分支）；`.e2e-daemon-sync` 拆成 5a「仅凭据」/ 5b「导入翻译器」两段（57 断言）；`.e2e-token-sync` 除「设置页按钮只发 `{withWorkers:false}`」外，新增第二段：点「从站点导入翻译器」→ 一次仅凭据推送（只推进 `lastSync.at`）不得结束等待、不得弹「已同步」、服务端保留请求 → 带 `workers` 的推送到达才恢复按钮并显示「N 个端点」；再多一轮「成功后再来一次仅凭据推送」：`lastWorkersAt` 不回退、状态行显示「上次清单 1 个」、再次点击不会被上一轮证据误判成功（13→28 断言）。控制台判据本身也改了：导入请求要求点击之后有一次带清单的推送（`lastSync.lastWorkersAt` 推进且 `authRequest` 已清），不再只看 `lastSync.at` 推进。补测：`translate-test` 50→55、`processors-test` 11→14、`lg-align-test` 63→65（401 自愈不降级）、`protocol-test` 缺 session 三变体。
+- 结构：请求标志的唯一实现抽到 `daemon/auth-request.mjs`（`requestAuth` / `authRequestFresh` / `isAuthRequestSatisfied` / `describeAuthRequest`）；`server.mjs` 的 `/auth/request`、`/ping`、`/settings` 与 `lg-align.mjs` 的两处 401 自愈全部改用它，`withWorkers` 取或——同一窗口内后写的仅凭据请求不再抹掉已挂起的导入请求；`/auth` 推送改为「满足才清位」（仅凭据推送不会吞掉清单请求，5 分钟 TTL 兜底）。`lastSync` 新增 `lastWorkersAt` / `lastWorkersCount`（只在带清单的推送里推进），控制台「导入翻译器」用它判断清单到达——只看 `lastSync.at`/`workersCount` 会被紧随其后的仅凭据推送覆盖成假阴性；`done()` 在端点池有未保存编辑且本次没有真正改池时不再 `loadSettings()`（避免静默清掉未保存的端点卡）；`/auth` 响应新增 `requestPending`。
+- 文档：spec-11 §1/§4/§7、architecture §4.10、daemon/README、AGENTS 新增陷阱「`pendingAuth` 只刷 token」。
+
+### 修复（`detectChinese` 兜底把英文输出放行；占位符/罗马数字误判）
+
+- 回归：上一轮兜底 `无假名 + 有汉字 → true` 漏掉了 `pEn` 约束——原公式里唯一能拦英文输出的条件就是 `pZh > pEn * 2`。整段 20 行里只要有一行含汉字（术语表人名 / 章节标题）且无假名，其余全是英文也会被判中文并上传。测试桩里 `'※※※啊※※※'` 一直是 `true`（旧公式就返回 true），上一轮注释把它当成「占比失败」写进了 CHANGELOG，结论错误。
+- 修法：兜底改为「剥掉符号后**汉字占 `letters` ≥ 50%** 且无假名才放行」；`letters` 用 `isTextChar`（排除 `\p{Nl}`/`\p{No}`）。判定前先剥预处理占位符 `\uE000n\uE001` / `\uE100n\uE101`——纯链接行、`※※※<br>※※※` 投影成占位符后不再被占位符里的 ASCII 数字骗成「可翻译」，0 请求原样返回后由 `processor.post` 无损还原。`translateSegment` 的中文判定只拼实际送译的行（`got.filter(!isSymbolOnlyLine)`），避免几十行分隔线里的 `…`/`—`+空格把漏译日文稀释成 `pZh>0.75`。
+- 测试：`translate-test` 50→55（新增：英文夹 1 个汉字仍判非中文、占位符/罗马数字算免译、符号行不参与段级中文判定；`isPassthroughLine` 空行∪符号行、`segmentHasTranslatableText` 全免译段；章节日志「可译行 / 可发请求段」计数、CLI 无 `onLog` 不预投影）；`processors-test` 11→14（`PROC_TOKEN_RE`/`stripProcessTokens` 单源、多位数序号、`lastIndex` 可复用）；回归对比脚本 45 个样本中「收紧 0 / 放行 1」（`她用了 OpenAI 的接口`，旧逻辑本就误判）。
+- 结构：免译判定收敛为单一谓词 `isPassthroughLine`（空行 ∪ 纯符号行）/ `segmentHasTranslatableText`（整段），删掉 `translateSegment` 里四处手写的 `trim()==='' || isSymbolOnlyLine(...)` 与同义的旧导出 `segmentNeedsTranslation`；预处理占位符编码的唯一来源移到 `daemon/processors.mjs`（`PROC_TOKEN_RE` / `stripProcessTokens`，`translate.mjs` 直接 import；正则由同一文件的 `RES_OPEN/PRE_OPEN` 常量拼出，不再手写 PUA 区间），不再靠两处硬编码字面量保持一致。工作区章节日志的「可译行 / 可发请求段」改用同一谓词 + 预处理后文本计数，不再把免译段算作请求段（只有传 `onLog` 的消费者才跑这次预投影，CLI 路径零额外成本）。
+
+### 其它
+
+- `daemon/llm-protocol.mjs`：`isOpencodeInference` 先 `.trim()` 再匹配（`normalizeEndpoint` 会 trim，漏判会少发 `x-opencode-session` → 400 `MissingSessionID`）；`headersFor` 的 OpenCode session 收敛成一条派生路径——传 worker（推荐）或已派生的字符串，缺 session 直接抛错，不再「只按 key 猜一个」（那条回落会生成与 `buildRequest` 不同的 id，网关把同一 worker 拆进两个会话，日志里看不出来）。
+- 油猴 `daemonPushCredentials` 改成语义化入口 `{ intent: 'manual' | 'auto' | 'console-credentials' | 'console-workers' }`，调用点不再自己拼 `silent/auto/skipWorkspace/withWorkers` 四个布尔的隐式合取（原先 `forceWorkers` 单独为真时静默无效）。
+- `.gitignore` 补 `daemon/*.serve.lock.stale-*`。
+- `ntr-toolbox-alpha.user.js @version` / `daemon/version.mjs` → `v0.8.0-alpha.25`。
+
+### 修复（curl 回退忽略环境代理变量：`/proxy/test` 死代理探测假通过）
+
+- 症状：`daemon-test` 的「POST /proxy/test：直连成功 / 死代理失败」一直失败，返回 `proxied.ok=true, status=200`。此前两轮把它记成「环境抖动」，结论错误。
+- 根因：`daemon/curl-fetch.mjs` 只传 `-x <代理>`，没关掉环境变量。curl 在 `-x` 与 `NO_PROXY` 同时存在时仍按 `NO_PROXY` **直连**（本机 shell 带 `NO_PROXY=127.0.0.1`），死代理因此根本没被使用；反方向同样成立——`proxy` 为空（noProxy 命中，调用方明确要直连）时，curl 会读环境 `HTTP(S)_PROXY` 把请求偷偷走代理。
+- 修法：显式给代理时追加 `--noproxy ""`；`proxy` 为空时追加 `--noproxy "*"`。
+- 复现/验证：`curl -x http://127.0.0.1:1 http://127.0.0.1:8799/` → 200（错），加 `--noproxy ""` → exit 7（对）；无 `-x` + 环境 `HTTP_PROXY=127.0.0.1:1` → exit 7（错），加 `--noproxy "*"` → 200（对）。
+- 测试：`daemon-test` **221/0**（原 220/1，唯一失败即此条）；断言本身正确，未改弱。
+
+### 修复（纯符号段被判「输出不是中文」→ 整段重试耗尽后失败）
+
+- 症状：含符号装饰的段落（`※※※`、`♡♡♡`、`★☆★`、`・・・`、`ーーー`、`――――――`，以及 `※※※あ※※※` 这类「少量文字 + 大量符号」）在 GPT 工作区/翻译里报 `输出语言不是中文`，重试 3 次后整章失败。实测 12/4–12/5 的失败任务里有 13 个失败段只剩 1 行，就是这样卡住的。
+- 根因：`detectChinese` 的判据是「汉字+中文标点占比 > 0.75」。符号（`♡※★・ー～` 等）既不算汉字也不算标点，纯符号行（`pZh = 0`）必判非中文；含假名的装饰行（`※※※あ※※※`）走不到 `pJp < 0.1`，同样必挂。模型对这两种行本来就只能原样返回，于是 3 次重试必然全废。注意 `※※※啊※※※`、`♡她♡`（无假名 + 有汉字）在旧公式下**本来就返回 true**，不是本 bug 的受害者。
+- 修法（`daemon/translate.mjs`，三层防护）：
+  1. 新增 `hasTranslatableText` / `segmentNeedsTranslation` / `isSymbolOnlyLine`（`\p{Script=Han|Hiragana|Katakana|Hangul|Latin}` + `\p{Nd}`，剥掉预处理占位符）。**整段没有任何语言字符 → 直接原样返回，0 请求、0 重试**。
+  2. **段内纯符号行不占编号、不发给模型**，按原文原位回填（与既有空行/`<图片>` 行同一套 `resetPending` 语义）；`translateLines` / `translateLinesPartial` 在补发阶段也做同一判断（`binaryTranslate` 逐行兜底时不会把单行符号发出去）。
+  3. `detectChinese` 退化兜底：比例判否之后，剥掉符号/空白若仍以汉字为主且无假名则放行（如 `※※※啊※※※`）。日文仍照旧拒绝（`※※※あ※※※`、`ドドドド`）。
+- 顺带修报错名：`输出行数不匹配` 的实际触发条件是一条 `#编号` 都没对上（`hit === 0`），真正原因常是模型改说「抱歉，我无法翻译这段」。改为 `未按 #编号 格式输出（模型返回：<前 80 字>）`，一眼能分清「拒译」与「格式不守」。
+- 测试：`translate-test` 新增 5 例（符号段 0 请求、符号行不占编号不串位、`binaryTranslate` 符号行不请求、符号比例不影响中文判定、报错带模型原文）；`quality-test` 38/0；`daemon-test` 219/0（当时）；`lg-align-test` 63/0。
+
+## 未发布（user.js + daemon v0.8.0-alpha.23）
+
+本轮改 daemon（新增 `.lg` 工程导入 + 整本抓取重试 + 审校队列 + OpenCode Go 端点）与油猴脚本（自动同步不再推送翻译器清单）。
+
+### 修复（自动同步把 daemon 端点池覆盖回站点旧清单）
+
+- 症状：控制台「设置 → 端点池」改模型/端点后点「保存端点池」正常落库，但过一会儿又变回旧值。实测保存链路本身正常（7371 空库 / 7372 live `daemon.db` 副本），根因在油猴自动同步：旧指纹是 `JSON({token, workers, origin})`，站点 access token 每 2 小时刷新一次就触发一次自动推送，把 `workspace-gpt-pipeline` 里的**旧翻译器清单整表覆盖** daemon 端点池（live 池的 id 全是站点侧截断 40 字的形状，佐证来源）。
+- 油猴：`daemonFingerprint(token)` 只含 `token+origin`；`daemonPushCredentials` 增加 `withWorkers`（默认 true），自动同步传 false 时 **body 省略 `workers`**（不是空数组——`[]` 会被 daemon 当成整表清空）；手动点「Daemon 连接」行为不变（带清单 + 成功提示）。控制台侧的清单推送在 alpha.25 改为独立的 `withWorkers` 请求标志（见上一条）。
+- daemon：`/auth` 原本就只在 `Array.isArray(body.workers)` 时动端点池，本次只改日志（「凭据 + N 个翻译器已更新」/「凭据已更新（未携带翻译器清单）」）与设置页文案（`workersCount=null` 显示「仅凭据（翻译器清单未推送）」，端点池说明改为自动同步不推清单）。
+- 验证：`.e2e-daemon-sync.js` 57/57（新增：自动重推 `workers === undefined`、指纹键只有 `token+origin`、仅凭据强制推送不带清单、导入翻译器强制推送带 `pipe-only`）；`daemon-test` 新增 1 例（`/auth` 不带 workers 时端点池原样保留、`lastSync.workersCount=null`）；`engine-test` 98/0、`protocol-test` 79/0。另在测试 daemon（7371 空库）上走通用户场景：手动导入站点清单 → 设置页改模型 → token 刷新触发自动同步 → 模型保持 → 控制台「从站点导入翻译器」再整表覆盖站点版本。
+- 文档：spec-11 §1/§4、architecture §4.10、README、daemon/README、debug-env/SETUP、AGENTS 已知陷阱同步。
+- `ntr-toolbox-alpha.user.js @version` / `daemon/version.mjs` → `v0.8.0-alpha.23`；`node tools/.gen-dev.mjs` 重建 dev 构建（alpha.25 再前移，见上）。
 
 ### 新增（审校队列：Agent 提案 → 控制台人审 → 人工应用）
 
@@ -18,6 +73,13 @@ LG 的 Agent 能直接改 `items`；本项目明确**不允许 Agent 直写站�
 - 技能/文档：`quality-workflow`（含 `references/review.md`）与 `translation-workflow` 把「个别行修句提案」统一路由到 `propose_chapter_edits`，红线补「daemon 没有、也不应该有写站点译文的 Agent 工具」；`docs/architecture.md` §4.12、`daemon/README.md`、`AGENTS.md` 同步。
 - 测试：`review-test.mjs`（新，23 例：双校验/书锁/术语表门槛/回读/状态机/上下文/列表/并发二次 apply）；`agent-test.mjs` +3（49/0）；`daemon-test.mjs` 加 10 条 HTTP 全链路（218 通过，`/proxy/test` 死代理返回 200 是既有环境抖动，与本改动无关）。
 - 边界：`/lg/apply`、LG 导入、工作区翻译、`run_translate` 仍是用户显式发起的整批直写，不经审校页；提案后若该章跑过 `run_translate`/`sync_source`，审校项整批标「失效」需重新提案。
+
+### 新增（OpenCode Go 端点支持）
+- `daemon/llm-protocol.mjs`：对 `https://opencode.ai/inference/*` 自动补 `x-opencode-session`（按端点/模型/凭据派生的稳定 id，进程重启不变、不同 worker 天然分桶）与 `User-Agent: ntr-toolbox-daemon/<version>`——Go 网关缺 session 头会直接 `400 MissingSessionID`，并要求客户端自报身份。其余端点保持「不发 UA」的原语义（网关 CORS 会拒）。
+- 端点池可直接加 `https://opencode.ai/inference/go/openai/v1` + 裸模型 id：`beam-free` / `longcat-2.5-free` / `iceman-contributor-free` 用默认档（OpenAI 兼容），`crouton-alpha-free` 用 `openai-responses` 档。
+- 真机验证（daemon 7356，经本机代理 6789）：四个 free 模型 `/workspace/test-worker` 均 `ok`（beam 1.1s / longcat 7.7s / iceman 4.8s / crouton 6.2s）；用 `buildTranslateMessages` 的真实 `#n:` 编号提示词抽样，`beam-free` 2.5s、`longcat-2.5-free` 6.1s 的返回都能被 `parseTranslateAnswer` 正常解析（编号未丢）。
+- 注意：Go 免费模型有地区/条款限制（Crouton、Beam 不对中国大陆开放，LongCat 2.5 需在 Console 把 Regions 设为 Global），且 key 到期后需在 Console 重新生成；换 key 只会让派生 session id 变化，无副作用。
+- `protocol-test` 新增 1 例（Go 头补齐 + session 稳定性 + 普通端点不受影响），79 通过。
 
 ### 新增（LinguaGacha 工程 `.lg` 直接导入）
 - 控制台「导入 LG 译文 / 回读校验」现在直接收 **`.lg`**（LG 的 SQLite 工程库），不需要先在 LG 里导出 txt、也不需要清单：`daemon/lg-project.mjs` 只读打开上传副本，`items(id,data)` 按 `data.row` 还原行序，`meta` 读工程信息。

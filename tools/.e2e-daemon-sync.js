@@ -1,4 +1,6 @@
 // 「Daemon 连接」：模块注册 + /ping 探测 + 站点会话凭据（web-kit:session:v1 → auth-v2 → auth 回落链）/翻译器推送 + 状态行/角标（对测试 stub，端口 7343）
+// 口径：手动推送带翻译器清单；自动同步只推 token（不带 workers）；控制台请求默认也只推 token，
+//      只有「从站点导入翻译器」（pendingAuthWorkers）才连带清单——避免覆盖 daemon 设置页里改过的端点池
 // 跑法（两步）：
 //   1) 起 stub：node tools/.run-daemon-stub.mjs
 //   2) cdp open http://127.0.0.1:8790/novel/mock-src + inject 后 evalf 本文件
@@ -113,6 +115,10 @@ try {
     if (c.__count >= 1) pushed = c;
   }
   check('token 变化 → 自动重推（auto 标记 + 新 token）', !!pushed && pushed.token === 'e2e-token-auto-1' && pushed.auto === true, pushed);
+  check('自动重推不带翻译器清单（body 省略 workers，不整表覆盖端点池）', !!pushed && pushed.workers === undefined, pushed && pushed.workers);
+  const fpNow = (() => { try { return JSON.parse(localStorage.getItem('ntr-daemon-auth-fp') || 'null'); } catch (e) { return null; } })();
+  check('自动同步指纹只含 token+origin（workers 不参与去重）',
+    !!fpNow && Object.keys(fpNow).sort().join(',') === 'origin,token', fpNow);
   check('自动更新提示出现', toastTexts.some((t) => /凭据已自动更新/.test(t)), toastTexts);
   toastTexts.length = 0;
   box.refreshDaemonGlance(true);
@@ -148,7 +154,32 @@ try {
   await sleep(1200);
   const d0 = await fetch('http://127.0.0.1:7343/last').then((r) => r.json());
   check('前置：指纹未变 → 无标志时仍零推送', d0.__count === 0, d0.__count);
+  // 5a) 仅刷凭据（默认 withWorkers=false）：401 自愈 / 「重新同步凭据」走这条，不能碰端点池
   await fetch('http://127.0.0.1:7343/request-auth', { method: 'POST' });
+  box.refreshDaemonGlance(true);
+  let forcedCred = null;
+  for (let i = 0; i < 20 && !forcedCred; i += 1) {
+    await sleep(300);
+    const c = await fetch('http://127.0.0.1:7343/last').then((r) => r.json());
+    if (c.__count >= 1) forcedCred = c;
+  }
+  check('仅凭据请求 → 指纹不变也强制推一次（auto 标记）',
+    !!forcedCred && forcedCred.auto === true && forcedCred.token === 'e2e-token-auto-1', forcedCred && forcedCred.token);
+  check('仅凭据请求不带翻译器清单（body 省略 workers，不整表覆盖端点池）',
+    !!forcedCred && forcedCred.workers === undefined, forcedCred && forcedCred.workers);
+  check('仅凭据推送提示出现（已按控制台请求同步）', toastTexts.some((t) => /已按控制台请求同步/.test(t)), toastTexts);
+  toastTexts.length = 0;
+  box.refreshDaemonGlance(true);
+  await sleep(1500);
+  const d1 = await fetch('http://127.0.0.1:7343/last').then((r) => r.json());
+  check('标志已被推送清掉 → 再次 tick 不重复', d1.__count === 1, d1.__count);
+
+  // 5b) 端点池「从站点导入翻译器」（withWorkers=true）：整表覆盖清单
+  await fetch('http://127.0.0.1:7343/reset', { method: 'POST' });
+  toastTexts.length = 0;
+  await fetch('http://127.0.0.1:7343/request-auth', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ withWorkers: true }),
+  });
   box.refreshDaemonGlance(true);
   let forced = null;
   for (let i = 0; i < 20 && !forced; i += 1) {
@@ -156,8 +187,8 @@ try {
     const c = await fetch('http://127.0.0.1:7343/last').then((r) => r.json());
     if (c.__count >= 1) forced = c;
   }
-  check('控制台请求 → 指纹不变也强制推一次（auto 标记）', !!forced && forced.auto === true && forced.token === 'e2e-token-auto-1', forced && forced.token);
-  check('强制推送提示出现（已按控制台请求同步）', toastTexts.some((t) => /已按控制台请求同步/.test(t)), toastTexts);
+  check('导入翻译器请求 → 强制推送仍带翻译器清单（手动语义不变）',
+    !!forced && Array.isArray(forced.workers) && forced.workers.some((w) => w && w.id === 'pipe-only'), forced && forced.workers);
   toastTexts.length = 0;
   box.refreshDaemonGlance(true);
   await sleep(1500);

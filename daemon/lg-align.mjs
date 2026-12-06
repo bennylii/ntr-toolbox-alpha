@@ -5,6 +5,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { requestAuth } from './auth-request.mjs';
 
 const sha1 = (text) => crypto.createHash('sha1').update(String(text == null ? '' : text), 'utf8').digest('hex');
 
@@ -711,7 +712,8 @@ export function createLgImportRunner({ store, makeClient, log = console }) {
       // 凭据失效收口：状态落库 + 帮用户发起「从站点同步」+ 进度打 need-auth，然后抛错让队列标 failed
       const finishNeedAuth = (message, stats) => {
         store.setBookState(bookKey, 'need-auth');
-        try { store.setConfig('authRequest', { at: Date.now(), ua: 'daemon/lg-import' }); } catch { }
+        // 仅凭据自愈：不连带翻译器清单（否则会把设置页里改过的端点池覆盖回站点旧清单）
+        try { requestAuth(store, { ua: 'daemon/lg-import' }); } catch { }
         const full = { ...stats, needAuth: true, message };
         report({ phase: 'need-auth', uploaded: stats.uploaded || 0, skipped: stats.skipped || 0, total: stats.total || 0, message: `${message}；已请求站点侧重推凭据（站点页面开着时几秒内到位），同步后点「继续提交」续跑` });
         store.finishRun(runId, 'failed', full);
@@ -957,7 +959,7 @@ export function createLgReadbackRunner({ store, makeClient, log = console }) {
         const msg = (e && e.message) || String(e);
         if (isUnauthorized(e)) {
           store.setBookState(bookKey, 'need-auth');
-          try { store.setConfig('authRequest', { at: Date.now(), ua: 'daemon/lg-readback' }); } catch { }
+          try { requestAuth(store, { ua: 'daemon/lg-readback' }); } catch { }
           report({ phase: 'need-auth', message: `${msg}；已请求站点侧重推凭据，同步后重跑` });
         } else {
           report({ phase: 'error', message: '失败：' + msg });

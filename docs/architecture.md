@@ -11,7 +11,7 @@
 │  n.novelia.cc 页面                                                          │
 │   ├─ 油猴 ntr-toolbox-alpha                                                 │
 │   │    ├─ 术语管线 UI（提取/队列/回滚/导入）──── 走站点 API（Bearer）          │
-│   │    ├─ Daemon 连接模块 ──── 自动同步凭据（/ping 探测 + /auth 推送，指纹去重）│
+│   │    ├─ Daemon 连接模块 ──── 自动刷新凭据（/ping 探测 + /auth，指纹去重；清单仅手动推）│
 │   │    ├─ 工作区同步 ──────── 快照上行 + 操作/完成状态应用（/workspace/ops/*）   │
 │   │    ├─ Addon 抓取桥 ────── 长轮询 /browser/next，搬运源站请求与响应           │
 │   │    └─ 面板角标 ────────── daemon 在线/离线                                 │
@@ -168,8 +168,8 @@ SCAN（分块缓存）→ EXTRACT（爬楼式轮次收敛）→ VERIFY（证据�
 ### 4.10 连接与凭据
 
 - `GET /ping`（免凭据，带版本）供探测；`POST /auth` 收 `{token, workers, origin, auto}`，只回元数据不回 token；
-- **自动同步**：油猴侧 5s glance tick 顺带做「指纹（token+workers+origin）变化才推」，页面加载即推、token 刷新 ≤5s 自愈，无变化零请求；`lastSync.mode = auto|manual` 可观测；
-- **控制台请求同步**：设置页「从站点同步」→ `POST /auth/request` 置位（5 分钟过期）→ 油猴从 `/ping.pendingAuth` 看到标志后绕过指纹去重强推一次 → `/auth` 清位；控制台轮询 `lastSync.at` 变化回报结果（token 只存在站点页面 localStorage，daemon 无法自取）；
+- **自动同步**：油猴侧 5s glance tick 顺带做「指纹（token+origin）变化才推」，页面加载即推、token 刷新 ≤5s 自愈，无变化零请求；**自动推送只带 token，不带翻译器清单**——站点侧 workers 只在手动「Daemon 连接」/控制台端点池「从站点导入翻译器」时上行，避免覆盖 daemon 设置页里改过的端点池；`lastSync.mode = auto|manual` 可观测（`workersCount=null` 表示仅凭据）；
+- **控制台请求同步**：设置页「从站点同步」只刷 token → `POST /auth/request {withWorkers:false}` 置位（5 分钟过期）→ 油猴从 `/ping.pendingAuth` 看到标志后绕过指纹去重强推一次 → `/auth` 满足后清位；端点池「从站点导入翻译器」传 `withWorkers:true`，`/ping.pendingAuthWorkers` 告知油猴这次要带清单。请求标志的唯一实现在 `daemon/auth-request.mjs`：窗口内 `withWorkers` 取或（401 自愈不能把「导入翻译器」降级），且带清单的请求只有真的收到 `workers` 数组才算满足（只带 token 的自动同步不会吞掉它，控制台也按这个判成功）。401 自愈（LG 导入/回读、审校、`need-auth` 项目卡）全部走仅凭据路径，不会顺带覆盖端点池（token 只存在站点页面 localStorage，daemon 无法自取）；
 - **账号自动续期**：设置页填用户名/密码 → daemon 调 `auth.novelia.cc` 登录，AES-256-GCM（密钥 `daemon/.auth-key`，已 gitignore）保存密码与 HttpOnly refresh-token；access 剩余 <20 分钟或站点 401 时单飞刷新，refresh 失效回退密码重登；`/auth/status` 只回脱敏摘要（spec-18）；
 - **抓取桥**：页面开着且装了 addon 时，油猴长轮询 `/browser/next` 执行源站请求并回传；`/ping.browserBridgeActive` 只表示 90 秒内有心跳（spec-16）；
 - CORS：内置 `n.novelia.cc` + localhost（不可移除）+ `config.serve.origins` 附加条目；仅监听 127.0.0.1；LNA/PNA 头已应答（真实用户首次需浏览器授权一次；headless 车道需禁用 LocalNetworkAccessChecks）。（规格 `docs/cleanroom/spec-11`）
@@ -204,8 +204,8 @@ Agent propose_chapter_edits ──(只读站点取旧译快照 + 写本地 chapt
 | 方法/路径 | 用途 |
 |---|---|
 | `GET /ping` `/status` `/settings` `/rules` `/prompts` `/books` `/progress` `/runs` `/proposals` `/snapshots` `/warnings` `/agent/*` | 只读面（探测/状态/配置回读/列表） |
-| `POST /auth` | 凭据 + 端点推送（油猴自动/手动共用，带 auto 标记；端点/model/key/接口格式以站点为准，停用状态按 id 保留）；收到即清「同步请求」标志，并重算三处端点选择；token 只在更晚过期时接受（spec-18） |
-| `POST /auth/request` | 控制台请求站点页面立刻推一次凭据（油猴经 `/ping.pendingAuth` 响应） |
+| `POST /auth` | 凭据 + 端点推送（油猴自动/手动共用，带 auto 标记；端点/model/key/接口格式以站点为准，停用状态按 id 保留）；按「请求是否满足」清「同步请求」标志（仅凭据推送不清带清单的请求），并重算三处端点选择；token 只在更晚过期时接受（spec-18） |
+| `POST /auth/request` | 控制台请求站点页面立刻推一次凭据（油猴经 `/ping.pendingAuth` 响应）；`{withWorkers}` 决定是否连带翻译器清单，唯一实现 `auth-request.mjs`（不降级、满足才清位） |
 | `GET /auth/status`、`POST /auth/login\|refresh\|clear\|config` | 账号自动续期：脱敏状态、登录（保存加密凭据）、立即刷新、清除凭据、**只切换自动续期开关**（勾选即存，不必重登）（spec-18） |
 | `GET /crawler/status`、`POST /crawler/config\|reload` | 浏览器爬虫：加载状态/六源站/有效传输/Addon 连接；保存路径与传输并热重载（spec-16） |
 | `POST /browser/hello\|result`、`GET /browser/next` | 页面 Addon 抓取桥：心跳、长轮询取请求（204 空闲）、回填响应（spec-16） |

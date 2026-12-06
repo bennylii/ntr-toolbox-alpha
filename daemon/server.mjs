@@ -17,6 +17,7 @@ import { prepareEpubImport, buildEpubReadbackManifest } from './epub-import.mjs'
 import { readLgProject, prepareLgProjectImport, isLgProjectPath } from './lg-project.mjs';
 import { PRESET_NAMES, presetInfo, readTextPreserveConfig } from './preserve.mjs';
 import { VERSION } from './version.mjs';
+import { authRequestFresh, requestAuth, isAuthRequestSatisfied, describeAuthRequest } from './auth-request.mjs';
 import { createProxyFetch, normalizeProxyConfig, assertProxyConfig, curlAvailable } from './proxy.mjs';
 import { resetSummaryIfBeyond } from './agent-session.mjs';
 import { poolView, poolEnabled, resolveSelections, mergeSavedWorkers, mergeAuthWorkers, findWorker, normalizeWorkers } from './worker-pool.mjs';
@@ -164,13 +165,9 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
   const serveConfig = () => store.getConfig('serve') || {};
   const extraOrigins = () => (Array.isArray(serveConfig().origins) ? serveConfig().origins : []);
 
-  // 「从站点同步」请求标志：控制台置位 → 油猴在 /ping 里看到 → 推一次凭据（/auth 清位）；5 分钟过期防陈旧请求
-  const AUTH_REQUEST_TTL_MS = 5 * 60 * 1000;
-  const authRequestFresh = () => {
-    const r = store.getConfig('authRequest');
-    if (!r || !r.at) return null;
-    return (Date.now() - Number(r.at)) < AUTH_REQUEST_TTL_MS ? r : null;
-  };
+  // 「从站点同步」请求标志：控制台置位 → 油猴在 /ping 里看到 → 推一次凭据（/auth 满足后清位）；
+  // 5 分钟过期防陈旧请求。唯一实现在 auth-request.mjs（多写入方共用，带清单的请求不可被仅凭据降级）。
+  const authReqNow = () => authRequestFresh(store);
 
   // LG 译文导入（GUI 与 CLI 同一套函数）：文件只在 exports/ 与 uploads/ 流转
   const lgDirsResolved = {
@@ -217,11 +214,14 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
       }
       if (req.method === 'GET' && url.pathname === '/ping') {
         // pendingAuth：控制台请求了「从站点同步」，等油猴下次探测时推凭据（免凭据接口，别泄露别的）
+        // pendingAuthWorkers：这次请求是否连带站点翻译器清单（默认 false = 只刷 token，不动端点池）
         // pendingWorkspace：控制台请求了「同步工作区」，油猴即使指纹未变也强推一次 workspace-gpt 快照
+        const authReq = authReqNow();
         const wsOps = workspaceRunner ? workspaceRunner.opsStatus() : null;
         send(200, {
           ok: true, name: 'ntr-daemon', port, version: VERSION,
-          pendingAuth: Boolean(authRequestFresh()),
+          pendingAuth: Boolean(authReq),
+          pendingAuthWorkers: Boolean(authReq && authReq.withWorkers),
           pendingWorkspace: Boolean(workspaceRunner && workspaceRunner.pendingSync()),
           pendingWorkspaceOps: wsOps ? Number(wsOps.pending) || 0 : 0,
           browserBridgeActive: Boolean(browserBridge && browserBridge.pendingCount && browserBridge.pendingCount() > 0),
@@ -278,7 +278,7 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
             // 设置页渲染「接口格式 / 思考强度」下拉与默认端点用（形状同 llm-protocol 的 PROFILES）
             workerProfiles: PROFILES.map((p) => ({ ...p, endpoint: defaultEndpoint(p.id) })),
             lastSync: store.getConfig('lastSync') || null,
-            authRequest: authRequestFresh(),
+            authRequest: authReqNow(),
             serve: { port, ...serveConfig() },
             proxy: normalizeProxyConfig(store.getConfig('proxy')),
             site: { retries: normalizeSiteRetries(store.getConfig('site')) },
@@ -648,11 +648,15 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
         return;
       }
       // 控制台「从站点同步」：置一条同步请求，油猴下次探测（≤5s）看到 pendingAuth 就推一次凭据
+      // withWorkers=true 才会连带站点翻译器清单（端点池区块的「导入翻译器」专用）；
+      // 缺省/其它入口一律只刷 token（否则 401 自愈会把设置页里改过的端点池整表覆盖）。
+      // 多写入方共用 requestAuth：同一窗口内已挂起的 withWorkers 请求不会被这次仅凭据请求降级。
       if (req.method === 'POST' && url.pathname === '/auth/request') {
-        const at = Date.now();
-        store.setConfig('authRequest', { at, ua: uaSummary(req.headers['user-agent']) });
-        log.log('[auth] 已请求站点页面同步凭据（等待推送）');
-        send(200, { ok: true, at });
+        let body = {};
+        try { body = await readBody(); } catch { body = {}; }   // 空 body/坏 JSON 按「仅凭据」处理，别 500
+        const record = requestAuth(store, { withWorkers: (body || {}).withWorkers === true, ua: uaSummary(req.headers['user-agent']) });
+        log.log(`[auth] 已请求站点页面同步${describeAuthRequest(record)}（等待推送）`);
+        send(200, { ok: true, at: record.at, withWorkers: record.withWorkers });
         return;
       }
       if (req.method === 'GET' && url.pathname === '/auth/status') {
@@ -765,17 +769,34 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
           applyPool();   // 热更新 + 选择项校验，无需重启
         }
         // 同步来源可观测：只记元数据，不记 token；mode 区分手动点按与油猴自动同步
+        const authReq = authReqNow();
+        const prevSync = store.getConfig('lastSync') || {};
+        const workersCount = Array.isArray(body.workers) ? body.workers.length : null;
         store.setConfig('lastSync', {
           at: Date.now(),
           origin: String(body.origin || ''),
           ua: uaSummary(req.headers['user-agent']),
-          workersCount: Array.isArray(body.workers) ? body.workers.length : null,
+          workersCount,
+          // 只有真的带了清单的推送才推进 lastWorkersAt：控制台「导入翻译器」按它判断「清单已到」。
+          // 只看 lastSync.at 会被随后插入的仅凭据推送覆盖成 workersCount=null（假阴性）。
+          lastWorkersAt: workersCount == null ? (Number(prevSync.lastWorkersAt) || null) : Date.now(),
+          lastWorkersCount: workersCount == null ? (prevSync.lastWorkersCount == null ? null : prevSync.lastWorkersCount) : workersCount,
           tokenSet: Boolean(body.token),
           mode: body.auto === true ? 'auto' : 'manual',
         });
-        store.setConfig('authRequest', null);   // 推送已到：清掉同步请求标志
-        log.log('[auth] 凭据/翻译器配置已更新');
-        send(200, { ok: true, workers: Array.isArray(body.workers) ? body.workers.length : undefined });
+        // 「推送已到」≠「请求已满足」：挂起的是「凭据 + 翻译器清单」而这次只带了 token 时，
+        // 保留请求等下一次（TTL 兜底），否则用户的「导入翻译器」会被一次自动同步静默吞掉。
+        if (isAuthRequestSatisfied(authReq, body.workers)) {
+          store.setConfig('authRequest', null);
+        } else {
+          log.log(`[auth] 本次推送未携带翻译器清单，保留 ${describeAuthRequest(authReq)} 请求等待下一次推送`);
+        }
+        log.log('[auth] ' + (Array.isArray(body.workers) ? `凭据 + ${body.workers.length} 个翻译器已更新` : '凭据已更新（未携带翻译器清单）'));
+        send(200, {
+          ok: true,
+          workers: Array.isArray(body.workers) ? body.workers.length : undefined,
+          requestPending: Boolean(authReqNow()),
+        });
         return;
       }
       // 翻译器测试（设置/工作区页「测试」按钮）：点名直发一次，停用/池外的也能测；

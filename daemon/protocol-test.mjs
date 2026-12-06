@@ -85,6 +85,40 @@ t('anthropic + 其它 host 保持 x-api-key', () => {
 t('无 key 时用占位符（本地无鉴权端点）', () => {
   assert.equal(P.headersFor(P.P_COMPLETIONS, '').Authorization, 'Bearer no_key_required');
 });
+t('OpenCode Go：补 x-opencode-session + UA，会话 id 稳定', () => {
+  const ep = 'https://opencode.ai/inference/go/openai/v1';
+  const h = P.headersFor(P.P_COMPLETIONS, 'oc_sk_x', ep, 'sess-1');
+  assert.equal(h['x-opencode-session'], 'sess-1');
+  assert.match(h['User-Agent'], /^ntr-toolbox-daemon\//);
+  assert.equal(h.Authorization, 'Bearer oc_sk_x');
+  // buildRequest 未显式传 session 时按 worker 派生，两次调用必须一致
+  const a = P.buildRequest({ worker: W({ endpoint: ep, model: 'beam-free', key: 'oc_sk_x' }), messages: MSGS });
+  const b = P.buildRequest({ worker: W({ endpoint: ep, model: 'beam-free', key: 'oc_sk_x' }), messages: MSGS });
+  assert.match(a.headers['x-opencode-session'], /^ntr-[0-9a-f]{8}-[0-9a-f]{8}$/);
+  assert.equal(a.headers['x-opencode-session'], b.headers['x-opencode-session']);
+  // 普通端点不受影响（仍然不发 UA / session）
+  const c = P.buildRequest({ worker: W({ endpoint: 'https://api.deepseek.com' }), messages: MSGS });
+  assert.equal(c.headers['User-Agent'], undefined);
+  assert.equal(c.headers['x-opencode-session'], undefined);
+  // 端点串带前后空格仍要命中（否则漏加 session → 400 MissingSessionID）
+  const s = P.buildRequest({ worker: W({ endpoint: '  https://opencode.ai/inference/go/openai/v1  ' }), messages: MSGS });
+  assert.match(s.headers['x-opencode-session'], /^ntr-/);
+  assert.match(s.headers['User-Agent'], /ntr-toolbox-daemon/);
+  // 会话派生只有一处：直接传 worker 与显式 opencodeSessionId(worker) 必须逐字一致
+  const wk = W({ id: 'wk1', endpoint: ep, model: 'beam-free', key: 'oc_sk_x' });
+  const viaWorker = P.headersFor(P.P_COMPLETIONS, wk.key, wk.endpoint, wk);
+  assert.equal(viaWorker['x-opencode-session'], P.opencodeSessionId(wk));
+  // 缺 session 时不许「按 key 猜一个」（会与 buildRequest 派生的 id 不同 → 会话被拆散）
+  assert.throws(() => P.headersFor(P.P_COMPLETIONS, 'oc_sk_x', ep), /必须提供 sessionId/);
+  assert.throws(() => P.headersFor(P.P_COMPLETIONS, 'oc_sk_x', ep, ''), /必须提供 sessionId/, '空串等同于缺失');
+  assert.throws(() => P.headersFor(P.P_COMPLETIONS, 'oc_sk_x', ep, '   '), /必须提供 sessionId/, '纯空白等同于缺失');
+  // 传对象时按 worker 派生；不同 worker 必须分桶，同 worker 必须稳定
+  const w2 = W({ id: 'wk2', endpoint: ep, model: 'beam-free', key: 'oc_sk_x' });
+  assert.notEqual(P.headersFor(P.P_COMPLETIONS, w2.key, w2.endpoint, w2)['x-opencode-session'],
+    P.headersFor(P.P_COMPLETIONS, wk.key, wk.endpoint, wk)['x-opencode-session'], '不同 worker 走不同 session');
+  // 非 OpenCode 端点即使没 session 也不该抛（普通端点不依赖它）
+  assert.equal(P.headersFor(P.P_COMPLETIONS, 'sk-a', 'https://api.example.test')['x-opencode-session'], undefined);
+});
 
 console.log('== 请求体：openai-completions ==');
 t('system 留在 messages[0]', () => {

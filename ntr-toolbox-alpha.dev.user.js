@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NTR Toolbox Alpha (dev)
 // @namespace    https://github.com/bennylii
-// @version      0.8.0-alpha.19-dev
+// @version      0.8.0-alpha.25-dev
 // @author       bennylii
 // @description  ToolBox for novel translation sites, with an AI glossary pipeline (alpha)
 // @match        https://books.fishhawk.top/*
@@ -2181,7 +2181,10 @@
         } catch (e) { }
         try { return readSiteToken().token || ''; } catch (e) { return ''; }
     };
-    const daemonFingerprint = (token, workers) => JSON.stringify({ token, workers, origin: window.location.origin });
+    // 自动同步指纹只看站点登录态（token + origin）。翻译器清单只在手动「Daemon 连接」或
+    // 控制台「从站点同步」时推送：否则站内 token 定期刷新会顺带推一份站点侧旧清单，
+    // 把 daemon 设置页里改过的端点/模型整表覆盖回去（2026-11 用户反馈）。
+    const daemonFingerprint = (token) => JSON.stringify({ token, origin: window.location.origin });
 
     // ---- 移植的串行 GPT 工作区：把站点 workspace-gpt 的任务/进度单向推给 daemon ----
     // 只读原始 JSON（StorageUtils._getData 会做加载期迁移并写回，不能用于旁路读取）。
@@ -2597,9 +2600,28 @@
         };
     };
 
-    // 共用推送：manual（手动点）/ auto（5s tick 自动）同一条路径；silent 时不弹成功/失败通知
-    // skipWorkspace：自动同步里凭据与工作区快照分开判脏，避免一次 tick 推两遍
-    const daemonPushCredentials = async (cfg, { silent = false, auto = false, skipWorkspace = false } = {}) => {
+    // 共用推送：四个入口各有明确意图，别再让调用点自己拼 silent/auto/skipWorkspace/withWorkers。
+    //   manual               面板「Daemon 连接」：凭据 + 翻译器清单 + 工作区快照，带成功/失败通知
+    //   auto                 指纹变化触发的自动同步：只刷 token，跳过工作区（由 tick 单独判脏）
+    //   console-credentials  控制台「从站点同步」/ 401 自愈：只刷 token（与 auto 同样的载荷，语义不同）
+    //   console-workers      控制台端点池「从站点导入翻译器」：连带清单，整表覆盖 daemon 端点池
+    // withWorkers=false 时 body **省略 workers**（别传空数组——daemon 会当整表清空）。
+    // 通知一律由调用方按意图决定（这里 silent 的入口不弹 toast）。
+    const DAEMON_PUSH_INTENTS = {
+        manual: { silent: false, auto: false, skipWorkspace: false, withWorkers: true },
+        auto: { silent: true, auto: true, skipWorkspace: true, withWorkers: false },
+        'console-credentials': { silent: true, auto: true, skipWorkspace: true, withWorkers: false },
+        'console-workers': { silent: true, auto: true, skipWorkspace: true, withWorkers: true },
+    };
+    const daemonPushCredentials = async (cfg, { intent } = {}) => {
+        // 未知/缺失 intent 绝不回落到 manual：那是「整表覆盖端点池」的最重语义，且默认静默。
+        // 宁可失败让人看见，也别让一处笔误（或按旧文档传 withWorkers 布尔）把用户的端点池覆盖回站点旧清单。
+        const mode = DAEMON_PUSH_INTENTS[intent];
+        if (!mode) {
+            console.warn('[daemon] daemonPushCredentials 收到未知 intent（只接受 manual / auto / console-credentials / console-workers）：', intent);
+            return { ok: false, error: 'bad_intent' };
+        }
+        const { silent, auto, skipWorkspace, withWorkers } = mode;
         const base = (getModuleSetting(cfg, 'Daemon 地址') || '').trim().replace(/\/$/, '');
         if (!base) {
             daemonSetStatus(cfg, '未配置');
@@ -2621,22 +2643,23 @@
             if (!silent) NotificationUtils.showError('读不到站点凭据（web-kit:session:v1 / auth-v2 / auth）：请先在站点登录');
             return { ok: false, error: 'no_token', workspace };
         }
-        const workers = readWorkspaceGptWorkers();
+        const workers = withWorkers ? readWorkspaceGptWorkers() : [];
         try {
             const res = await fetch(`${base}/auth`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ token, workers, origin: window.location.origin, auto: !!auto }),
+                body: JSON.stringify({ token, ...(withWorkers ? { workers } : {}), origin: window.location.origin, auto: !!auto }),
             });
             if (!res.ok) throw new Error(`HTTP ${res.status}`);
-            const fp = daemonFingerprint(token, workers);
+            const fp = daemonFingerprint(token);
             try { localStorage.setItem(DAEMON_FP_KEY, fp); } catch (e) { }
             // 手动推送 = 凭据 + 工作区快照一起推；自动链路由 daemonAutoSync 按各自指纹决定
             const ws = skipWorkspace ? null : await daemonPushWorkspace(base, { silent: true, auto, force: !auto });
             const wsTail = ws && ws.ok ? (ws.readable ? ` · 工作区 ${ws.jobs} 个任务` : ' · 工作区不可读') : '';
+            const credTail = withWorkers ? `凭据 + ${workers.length} 个翻译器` : '凭据（翻译器清单未推送，需手动同步）';
             daemonSetStatus(cfg, `在线 ${ping.version || ''} · 已同步 ${new Date().toLocaleString()}${wsTail}`);
-            if (!silent) NotificationUtils.showSuccess(`已同步到 Daemon（${ping.version || 'daemon'}）：凭据 + ${workers.length} 个翻译器${wsTail}`);
-            return { ok: true, version: ping.version || '', workers: workers.length, fingerprint: fp, workspace: ws };
+            if (!silent) NotificationUtils.showSuccess(`已同步到 Daemon（${ping.version || 'daemon'}）：${credTail}${wsTail}`);
+            return { ok: true, version: ping.version || '', workers: workers.length, withWorkers, fingerprint: fp, workspace: ws };
         } catch (e) {
             if (!silent) NotificationUtils.showError(`同步失败：${(e && e.message) || e}（daemon 是否在跑？node daemon/index.mjs serve${daemonLnaHint(e)}）`);
             return { ok: false, error: String((e && e.message) || e) };
@@ -2654,7 +2677,7 @@
             newStringSetting('bind', 'none'),
         ],
         run: async function (cfg) {
-            await daemonPushCredentials(cfg, { silent: false, auto: false });
+            await daemonPushCredentials(cfg, { intent: 'manual' });
         },
     };
 
@@ -9789,6 +9812,7 @@
                     if (ping.browserBridgeActive) this.daemonBridgeEnsure(base);
                     this.daemonAutoSync(mod, {
                         force: ping.pendingAuth === true,
+                        forceWorkers: ping.pendingAuthWorkers === true,
                         forceWorkspace: ping.pendingWorkspace === true,
                         pendingOps: Number(ping.pendingWorkspaceOps) || 0,
                     });
@@ -9802,8 +9826,10 @@
 
         // 同步：凭据与工作区快照各用各的指纹（token 刷新 / 站点队列或进度变化都只推对应那一份）；
         // force（pendingAuth）与 forceWorkspace（pendingWorkspace）是控制台按钮，绕过去重并给可见提示。
+        // forceWorkers（pendingAuthWorkers）才连带翻译器清单：凭据自愈（401、「重新同步凭据」）只刷 token，
+        // 否则 daemon 端点池会被站点侧旧清单整表覆盖（设置页改过的端点/模型看着像「保存不上」）。
         // 「自动同步」关闭时只响应控制台的显式请求。
-        async daemonAutoSync(mod, { force = false, forceWorkspace = false, pendingOps = 0 } = {}) {
+        async daemonAutoSync(mod, { force = false, forceWorkers = false, forceWorkspace = false, pendingOps = 0 } = {}) {
             if (!mod || this._daemonSyncBusy) return;
             const autoEnabled = getModuleSetting(mod, '自动同步') !== false;
             if (!autoEnabled && !force && !forceWorkspace && !pendingOps) return;
@@ -9820,8 +9846,7 @@
                     }
                 }
                 const token = daemonReadToken();
-                const workers = readWorkspaceGptWorkers();
-                const fp = daemonFingerprint(token, workers);
+                const fp = daemonFingerprint(token);
                 let prev = null;
                 try { prev = localStorage.getItem(DAEMON_FP_KEY); } catch (e) { }
                 const authDirty = Boolean(token) && (force || prev !== fp);
@@ -9833,14 +9858,20 @@
                 if (!authDirty && !wsDirty) return;
                 let r = null;
                 if (authDirty) {
-                    r = await daemonPushCredentials(mod, { silent: true, auto: true, skipWorkspace: true });
+                    // 意图由 daemon 的请求标志决定：pendingAuthWorkers 才是「导入翻译器」，其余一律只刷 token
+                    // （避免 token 刷新 / 401 自愈把 daemon 设置页里改过的端点池覆盖回站点版本）。
+                    const intent = force
+                        ? (forceWorkers ? 'console-workers' : 'console-credentials')
+                        : 'auto';
+                    r = await daemonPushCredentials(mod, { intent });
                 }
                 let wr = null;
                 if (wsDirty && (!authDirty || (r && r.ok))) {
                     wr = await daemonPushWorkspace(base, { silent: true, auto: true, force: wsDirty });
                 }
                 if (force && r && r.ok) {
-                    NotificationUtils.showSuccess(`已按控制台请求同步凭据（${r.version || 'daemon'} · ${r.workers} 个翻译器）`);
+                    const tail = r.withWorkers ? ` · ${r.workers} 个翻译器` : '（仅凭据）';
+                    NotificationUtils.showSuccess(`已按控制台请求同步凭据（${r.version || 'daemon'}${tail}）`);
                 } else if (force && authDirty && (!r || !r.ok)) {
                     NotificationUtils.showError(`同步失败：${(r && r.error) || '未知错误'}`);
                 }

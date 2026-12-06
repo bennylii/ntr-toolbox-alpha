@@ -9,6 +9,7 @@ import http from 'node:http';
 let last = {};
 let authCount = 0;
 let pendingAuth = false;          // /request-auth 置位、/auth 清位
+let pendingAuthWorkers = false;   // /request-auth 的 withWorkers（是否连带翻译器清单）
 let lastWorkspace = {};           // 最近一次 /workspace/snapshot 请求体
 let workspaceCount = 0;
 let pendingWorkspace = false;     // /request-workspace 置位、快照到达清位
@@ -54,6 +55,7 @@ http.createServer(async (req, res) => {
     json(res, 200, {
       ok: true, name: 'ntr-daemon', port: 7343, version: 'v0.0.0-stub',
       pendingAuth, pendingWorkspace,
+      pendingAuthWorkers,
       pendingWorkspaceOps: pendingOps().length,
       browserBridgeActive: bridgeQueue.length > 0,
       crawler: { loaded: false, providers: [], transport: 'auto' },
@@ -61,8 +63,11 @@ http.createServer(async (req, res) => {
     return;
   }
   if (req.method === 'POST' && url.pathname === '/request-auth') {
+    const body = await readJson(req).catch(() => ({}));
     pendingAuth = true;
-    json(res, 200, { ok: true }, headers);
+    // 与真实 daemon 的 requestAuth 同语义：TTL 窗口内 withWorkers 取或，仅凭据请求不得降级挂起的导入
+    pendingAuthWorkers = (body && body.withWorkers === true) || pendingAuthWorkers;
+    json(res, 200, { ok: true, withWorkers: pendingAuthWorkers }, headers);
     return;
   }
   if (req.method === 'POST' && url.pathname === '/request-workspace') {
@@ -73,7 +78,11 @@ http.createServer(async (req, res) => {
   if (req.method === 'POST' && url.pathname === '/auth') {
     last = await readJson(req);
     authCount += 1;
-    pendingAuth = false;
+    // 与真实 /auth 同语义：带清单的推送才满足挂起请求；只带 token 的推送留着 flag（TTL 兜底）
+    if (Array.isArray(last && last.workers) || !pendingAuthWorkers) {
+      pendingAuth = false;
+      pendingAuthWorkers = false;
+    }
     json(res, 200, { ok: true }, headers);
     return;
   }
@@ -254,7 +263,7 @@ http.createServer(async (req, res) => {
   }
   if (req.method === 'POST' && url.pathname === '/reset') {
     const body = await readJson(req);
-    last = {}; authCount = 0; pendingAuth = false;
+    last = {}; authCount = 0; pendingAuth = false; pendingAuthWorkers = false;
     lastWorkspace = {}; workspaceCount = 0; pendingWorkspace = false;
     ops = []; nextOpId = 1; ackCount = 0; ackResults = [];
     lastAdd = {}; addCount = 0; addAttempts = 0; addBodies = []; nativeTasks = [];

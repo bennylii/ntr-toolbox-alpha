@@ -653,8 +653,8 @@ export const UI_HTML = `<!doctype html>
       </div>
       <div id="pool-list"></div>
       <div class="muted" id="pool-empty">还没有端点。用上面的「生成端点」批量添加，或点「＋ 空端点」手工填一个。</div>
-      <div><button class="btn ghost" id="pool-add">＋ 空端点</button> <button class="btn" id="pool-save">保存端点池</button></div>
-      <div class="muted">key 留空 = 保持原值（只回显掩码，明文不出本机）。端点池只负责保存配置；在下面的「翻译设置」「Agent 设置」里各选一个端点使用。停用 = 不进入下拉与调度池。站点页面「同步 Daemon」的推送会整表覆盖端点/模型/key/接口格式，停用状态按名字沿用。</div>
+      <div><button class="btn ghost" id="pool-add">＋ 空端点</button> <button class="btn" id="pool-save">保存端点池</button> <button class="btn ghost" id="pool-import-workers">从站点导入翻译器</button> <span class="muted" id="pool-import-hint"></span></div>
+      <div class="muted">key 留空 = 保持原值（只回显掩码，明文不出本机）。端点池只负责保存配置；在下面的「翻译设置」「Agent 设置」里各选一个端点使用。停用 = 不进入下拉与调度池。站点页面的自动同步只刷新凭据，<b>不会再把站点侧翻译器清单推回来</b>（否则这里改过的端点/模型会被整表覆盖）；需要从站点导入翻译器时，点站点面板的「Daemon 连接」，或这里的「从站点导入翻译器」——两者都会整表覆盖端点/模型/key/接口格式（停用状态与三处选择按 id 沿用）。</div>
     </fieldset>
     <fieldset><legend>翻译设置（端点 / 调度与限流）</legend>
       <label>翻译端点 <select id="llm-worker" aria-label="翻译端点"></select></label>
@@ -711,7 +711,7 @@ export const UI_HTML = `<!doctype html>
       <button class="btn ghost" id="origin-save">保存 origin</button>
       <div style="margin-top:6px">
         <button class="btn" id="token-sync">从站点同步</button>
-        <span class="muted" id="token-sync-hint">从站点页面（油猴）取当前 token；需站点页面开着且已登录</span>
+        <span class="muted" id="token-sync-hint">从站点页面（油猴）取当前 token（只刷新凭据，不改端点池）；需站点页面开着且已登录</span>
       </div>
       <div style="margin-top:6px">
         <label>token <input type="password" id="set-token" size="40" placeholder="或手工粘贴站点 token（只写不回显）"></label>
@@ -1579,40 +1579,70 @@ async function renderBooks() {
 // 项目页：LG 译文导入面板（本会话记住最近一次导出的清单路径）
 const LG_LAST = {};
 // 「从站点同步」：置同步请求 → 站点页面（油猴）≤5s 探测到 pendingAuth 就推一次凭据 → 等 lastSync 变化。
+// withWorkers=true 才连带翻译器清单（端点池「从站点导入翻译器」用）；默认 false = 只刷 token，
+// 不碰端点池（401 自愈 / 「重新同步凭据」都走这条，避免把设置页里改过的端点覆盖回站点旧清单）。
 // 设置页按钮与项目卡/导入面板的「重新同步凭据」（need-auth 时出现）共用。
-async function requestTokenSync({ btn = null, hint = null, label = '从站点同步' } = {}) {
+async function requestTokenSync({ btn = null, hint = null, label = '从站点同步', withWorkers = false } = {}) {
   if (btn && btn.disabled) return;
   const beforeAt = LAST_SYNC_AT;
   if (btn) { btn.disabled = true; btn.textContent = '等待站点推送…'; }
-  if (hint) hint.textContent = '已请求，站点页面会在几秒内推送（需页面开着且已登录）';
+  if (hint) hint.textContent = withWorkers
+    ? '已请求，站点页面会在几秒内推送（需页面开着且已登录）；翻译器清单会整表覆盖端点/模型/key/接口格式'
+    : '已请求，站点页面会在几秒内推送（需页面开着且已登录）；只刷新 token，不改端点池';
   try {
-    await post('/auth/request', {});
+    await post('/auth/request', { withWorkers });
   } catch (e) {
     if (btn) { btn.disabled = false; btn.textContent = label; }
     if (hint) hint.textContent = '';
     toast(e.message, true);
     return;
   }
-  const done = (okMsg, badMsg) => {
+  const done = (okMsg, badMsg, syncAt = 0) => {
     if (btn) { btn.disabled = false; btn.textContent = label; }
-    if (hint) hint.textContent = badMsg || '从站点页面（油猴）取当前 token；需站点页面开着且已登录';
+    if (hint) hint.textContent = badMsg || (withWorkers
+      ? '导入站点翻译器会整表覆盖端点/模型/key/接口格式（停用状态与三处选择按 id 沿用）'
+      : '从站点页面（油猴）取当前 token；需站点页面开着且已登录');
     if (okMsg) toast(okMsg); else toast(badMsg, true);
-    loadSettings();
+    // 端点池有未保存的编辑时不要重载：只有「导入翻译器且成功」才真的会改到池（服务端已覆盖，重载是应该的）；
+    // 其余情形（超时失败、仅凭据同步成功）服务端没动池，重载只会把用户正在编辑的卡片静默清掉（同改名按钮的守卫）。
+    if (!POOL_DIRTY || (withWorkers && Boolean(okMsg))) loadSettings();
+    // 跳过 loadSettings 时必须自己把基准推进：否则下一次点击拿旧 beforeAt，会把上一轮带清单的推送误算成「这次已到达」。
+    else if (syncAt) LAST_SYNC_AT = Math.max(LAST_SYNC_AT, syncAt);
     refresh();
+  };
+  // 判据不能只看 lastSync.at 推进：自动同步可能在等待期插进来（同样推进 at 但不带清单），
+  // 带清单的请求在服务端会保留到真正收到 workers 为止（见 auth-request.mjs）。所以：
+  //   - 仅凭据：at 推进即完成；
+  //   - 导入翻译器：必须有一次**带清单的推送**发生在按钮点击之后（lastSync.lastWorkersAt 只在带清单时推进），
+  //     且没有**仍在等清单**的挂起请求（401 自愈可能在此期间新写一条仅凭据请求——那不算「导入没完成」）。
+  //     不能用 workersCount：它是「最近一次推送」的字段，紧随其后的仅凭据推送会把它覆盖成 null。
+  const arrived = (s) => {
+    const st = (s && s.settings) || {};
+    const ls = st.lastSync || null;
+    if (!ls || (ls.at || 0) <= beforeAt) return false;
+    if (!withWorkers) return true;
+    const lastWorkersAt = Number(ls.lastWorkersAt) || 0;
+    const pendingWorkers = !!(st.authRequest && st.authRequest.withWorkers === true);
+    return lastWorkersAt > beforeAt && !pendingWorkers;
   };
   const deadline = Date.now() + 35000;
   const timer = setInterval(async () => {
     let s = null;
     try { s = await api('/settings'); } catch (e) { /* 瞬时错误继续等 */ }
-    const ls = s && s.settings && s.settings.lastSync;
-    if (ls && (ls.at || 0) > beforeAt) {
+    if (arrived(s)) {
       clearInterval(timer);
-      done('已同步（' + (ls.ua || '?') + ' · ' + (ls.workersCount == null ? '?' : ls.workersCount) + ' 个端点）');
+      const ls = s.settings.lastSync;
+      const n = ls.lastWorkersCount == null ? (ls.workersCount == null ? null : ls.workersCount) : ls.lastWorkersCount;
+      done('已同步（' + (ls.ua || '?') + ' · ' + (n == null ? '仅凭据（翻译器清单未推送）' : n + ' 个端点') + '）', null, ls.at || 0);
       return;
     }
     if (Date.now() > deadline) {
       clearInterval(timer);
-      done(null, '未收到推送：确认站点页面已打开并且已登录');
+      const st = (s && s.settings) || {};
+      const pendingWorkers = !!(st.authRequest && st.authRequest.withWorkers === true);
+      done(null, withWorkers && pendingWorkers
+        ? '站点只刷新了 token，翻译器清单仍未推送（页面需开着且已登录）；端点池保持不变，可稍后重试「从站点导入翻译器」'
+        : '未收到推送：确认站点页面已打开并且已登录', (st.lastSync && st.lastSync.at) || 0);
     }
   }, 1500);
 }
@@ -2250,8 +2280,11 @@ async function loadSettings() {
     const ls = (s.settings && s.settings.lastSync) || null;
     $('conn-info').textContent = '当前监听 127.0.0.1:' + (serve.port || 7331) + ' · ' +
       (ls ? '上次同步 ' + new Date(ls.at).toLocaleString() + ' · ' + (ls.origin || '?') + ' · ' + (ls.ua || '?') +
-        ' · ' + (ls.workersCount == null ? '?' : ls.workersCount) + ' 个端点' + (ls.mode ? ' · ' + (ls.mode === 'auto' ? '自动' : '手动') : '')
-        : '从未同步（站点页面点「Daemon 连接」，或开着页面等自动同步）');
+        ' · ' + (ls.workersCount != null
+          ? ls.workersCount + ' 个端点'
+          : (ls.lastWorkersCount != null ? '仅凭据（上次清单 ' + ls.lastWorkersCount + ' 个）' : '仅凭据（翻译器清单未推送）')) +
+        (ls.mode ? ' · ' + (ls.mode === 'auto' ? '自动' : '手动') : '')
+        : '从未同步（站点页面点「Daemon 连接」，或开着页面等自动同步；自动同步只刷新凭据，翻译器清单要手动同步）');
     const px = (s.settings && s.settings.proxy) || {};
     $('proxy-enable').checked = px.enabled === true;
     $('proxy-url').value = px.url || '';
@@ -2515,6 +2548,12 @@ $('tx-ctx-save').addEventListener('click', async () => {
   } catch (e) { toast(e.message, true); }
 });
 $('token-sync').addEventListener('click', () => requestTokenSync({ btn: $('token-sync'), hint: $('token-sync-hint') }));
+$('pool-import-workers').addEventListener('click', () => requestTokenSync({
+  btn: $('pool-import-workers'),
+  hint: $('pool-import-hint'),
+  label: '从站点导入翻译器',
+  withWorkers: true,
+}));
 $('proxy-save').addEventListener('click', async () => {
   try {
     await post('/settings', { proxy: {

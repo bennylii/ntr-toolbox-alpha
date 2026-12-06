@@ -799,6 +799,7 @@ const fakeStore = () => {
     finishRun: (id, state, stats) => { runs[id - 1].state = state; runs[id - 1].stats = stats; },
     getBook: (k) => ({ ...LG_BOOK, state: books[k] || '' }),
     setBookState: (k, s) => { books[k] = s; },
+    getConfig: (k) => cfg[k],
     setConfig: (k, v) => { cfg[k] = v; },
   };
 };
@@ -919,6 +920,43 @@ await t('createLgReadbackRunner：全一致 → runs done；401 → need-auth + 
   assert.equal(store2.books['web:mock/x'], 'need-auth');
   assert.ok(store2.cfg.authRequest && store2.cfg.authRequest.at);
   assert.equal(store2.runs[0].state, 'failed');
+});
+// 跨模块契约：401 自愈写入的必须是「仅凭据」请求，且不能把已挂起的「导入翻译器」请求降级。
+// 这是 auth-request.mjs「withWorkers 取或」的唯一外部依赖方，改回 store.setConfig 会在这里失败。
+await t('lg-import / lg-readback 的 401 自愈不降级已挂起的「凭据 + 翻译器清单」请求', async () => {
+  // 状况 A：lg-import 上传 401，此时用户刚点了「从站点导入翻译器」
+  const store = fakeStore();
+  store.cfg.authRequest = { at: Date.now(), ua: 'ui', withWorkers: true };
+  const runner = createLgImportRunner({ store, makeClient: () => lgClient({ failUpload: 't2' }), log: { log: () => { }, error: () => { } } });
+  await assert.rejects(
+    () => runner.runBook('web:mock/x', { options: { txtPath: lgTxt, manifestPath: lgManifestFile, authRetryAttempts: 0 } }),
+    /401/,
+  );
+  assert.equal(store.cfg.authRequest.withWorkers, true, '401 自愈不得把导入请求降级为仅凭据：' + JSON.stringify(store.cfg.authRequest));
+  assert.equal(store.cfg.authRequest.ua, 'daemon/lg-import', '写入方 UA 更新为实际发起者');
+
+  // 状况 B：lg-readback 401，同样不得降级
+  const store2 = fakeStore();
+  store2.cfg.authRequest = { at: Date.now(), ua: 'ui', withWorkers: true };
+  const badRunner = createLgReadbackRunner({
+    store: store2, log: { log: () => { }, error: () => { } },
+    makeClient: () => ({
+      getTranslateTasks: async () => [{ volumeId: '', toc: CHAPTERS.map((c) => ({ chapterId: c.chapterId, titleJp: c.title })) }],
+      getBookZhText: async () => { const e = new Error('401 未授权：token 失效'); e.code = 'unauthorized'; throw e; },
+    }),
+  });
+  await assert.rejects(() => badRunner.runBook('web:mock/x', { options: { txtPath: lgTxt } }), /401/);
+  assert.equal(store2.cfg.authRequest.withWorkers, true, 'lg-readback 401 自愈同样不得降级：' + JSON.stringify(store2.cfg.authRequest));
+});
+await t('lg-import / lg-readback 的 401 自愈在无挂起请求时只写「仅凭据」（不连带清单）', async () => {
+  const store = fakeStore();
+  const runner = createLgImportRunner({ store, makeClient: () => lgClient({ failUpload: 't2' }), log: { log: () => { }, error: () => { } } });
+  await assert.rejects(
+    () => runner.runBook('web:mock/x', { options: { txtPath: lgTxt, manifestPath: lgManifestFile, authRetryAttempts: 0 } }),
+    /401/,
+  );
+  assert.equal(store.cfg.authRequest.withWorkers, false, '默认不得带清单（否则会整表覆盖 daemon 端点池）：' + JSON.stringify(store.cfg.authRequest));
+  assert.ok(store.cfg.authRequest.at > 0);
 });
 
 console.log(`\n通过 ${pass}，失败 ${fail}`);

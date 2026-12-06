@@ -1653,6 +1653,36 @@ await t('/auth 覆盖端点清单，但按 id 沿用停用与选择；选中的 
   assert.equal(s.settings.selection.agent, 'zz');
   await sPost('/settings', { workerOff: { tl0: false } });
 });
+await t('/auth 不带 workers 只刷新凭据，端点池原样保留（自动同步不覆盖设置页）', async () => {
+  const before = await sGet('/settings');
+  const ids = before.settings.workers.map((w) => w.id);
+  assert.ok(ids.length >= 2, JSON.stringify(ids));
+  const orig = before.settings.workers.map((w) => ({
+    id: w.id, model: w.model, endpoint: w.endpoint, concurrency: w.concurrency, profile: w.profile || { id: '', values: {} },
+  }));
+  // 模拟设置页把模型改掉（key 留空 = 保持原值）
+  await sPost('/settings', {
+    workers: before.settings.workers.map((w) => ({
+      id: w.id, model: 'mock-glossary-2', endpoint: `${MOCK}/v1`, key: '',
+      concurrency: 1, profile: w.profile || { id: '', values: {} },
+    })),
+  });
+  // 油猴自动同步只推 token / origin（不带 workers）
+  const prevSync = (await sGet('/settings')).settings.lastSync || {};
+  await sPost('/auth', { token: 'tok-auto-only', origin: 'https://n.novelia.cc', auto: true });
+  const s = await sGet('/settings');
+  assert.equal(s.settings.workers.length, ids.length, '端点数量不变：' + JSON.stringify(s.settings.workers));
+  assert.ok(s.settings.workers.every((w) => w.model === 'mock-glossary-2'), '不带 workers 的 /auth 不得改动端点池：' + JSON.stringify(s.settings.workers));
+  assert.equal(s.settings.lastSync.workersCount, null, 'lastSync.workersCount=null 表示仅凭据');
+  assert.equal(s.settings.lastSync.lastWorkersAt == null ? null : s.settings.lastSync.lastWorkersAt,
+    prevSync.lastWorkersAt == null ? null : prevSync.lastWorkersAt, '仅凭据推送不推进 lastWorkersAt（控制台导入判据）');
+  assert.equal(s.settings.lastSync.mode, 'auto');
+  assert.equal(store.getConfig('token'), 'tok-auto-only', '凭据仍要更新');
+  // 还原端点池（不依赖下一条用例的 /auth 全量覆盖）：后续用例单独跑也要看到干净池
+  await sPost('/settings', { workers: orig.map((w) => ({ ...w, key: '' })) });
+  const back = await sGet('/settings');
+  assert.deepEqual(back.settings.workers.map((w) => w.model), orig.map((w) => w.model), '端点池已还原');
+});
 await t('停用的端点不进调度池；单 id 开关与整池保存都能重新启用', async () => {
   await sPost('/auth', { workers: [TLW('tl0', 'key-AAAA1111'), TLW('ag0', 'key-BBBB2222'), TLW('zz', 'key-9999aaaa')] });
   await sPost('/settings', { workerOff: { zz: true } });
@@ -2037,20 +2067,62 @@ await t('同步请求标志：/auth/request 置位 → /ping.pendingAuth → /au
   const req = await fetch(`${C}/auth/request`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).then((r) => r.json());
   assert.equal(req.ok, true, JSON.stringify(req));
   assert.ok(req.at > 0, JSON.stringify(req));
+  assert.equal(req.withWorkers, false, '缺省只刷凭据（不带翻译器清单）');
   let st = await fetch(`${C}/settings`).then((r) => r.json());
   assert.ok(st.settings.authRequest && st.settings.authRequest.at > 0, 'settings 暴露 authRequest：' + JSON.stringify(st.settings.authRequest));
+  assert.equal(st.settings.authRequest.withWorkers, false, 'authRequest 记录 withWorkers=false');
   let ping = await fetch(`${C}/ping`).then((r) => r.json());
   assert.equal(ping.pendingAuth, true, 'ping 报 pendingAuth');
+  assert.equal(ping.pendingAuthWorkers, false, '缺省不带清单：pendingAuthWorkers=false（401 自愈不会覆盖端点池）');
   await fetch(`${C}/auth`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: 'tok-sync-req' }) });
   ping = await fetch(`${C}/ping`).then((r) => r.json());
   assert.equal(ping.pendingAuth, false, '收到推送后清位');
   st = await fetch(`${C}/settings`).then((r) => r.json());
   assert.equal(st.settings.authRequest, null);
-  // 过期语义：5 分钟前的请求不再算数（防陈旧请求把 token 又推一遍）
-  await fetch(`${C}/auth/request`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-  store.setConfig('authRequest', { at: Date.now() - 6 * 60 * 1000 });
+  // 显式「导入翻译器」：withWorkers=true 时两个字段都为 true
+  await fetch(`${C}/auth/request`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ withWorkers: true }) });
   ping = await fetch(`${C}/ping`).then((r) => r.json());
-  assert.equal(ping.pendingAuth, false, '过期请求不算数');
+  assert.equal(ping.pendingAuth, true);
+  assert.equal(ping.pendingAuthWorkers, true, '显式请求才连带翻译器清单');
+  // 同窗口内的仅凭据写入（401 自愈 / lg-import / lg-readback）不得降级已挂起的导入请求
+  await fetch(`${C}/auth/request`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+  ping = await fetch(`${C}/ping`).then((r) => r.json());
+  assert.equal(ping.pendingAuthWorkers, true, '仅凭据请求不降级挂起的翻译器导入：' + JSON.stringify(ping));
+  // 只带 token 的推送不满足「要清单」的请求 → 保留标志，等下一次带 workers 的推送
+  await fetch(`${C}/auth`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: 'tok-sync-req-2' }) });
+  ping = await fetch(`${C}/ping`).then((r) => r.json());
+  assert.equal(ping.pendingAuth, true, '仅凭据推送不满足导入请求，标志保留');
+  assert.equal(ping.pendingAuthWorkers, true);
+  // 带 workers 的推送才清位
+  await fetch(`${C}/auth`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: 'tok-sync-req-3', workers: [TLW('w0', 'k0')] }) });
+  ping = await fetch(`${C}/ping`).then((r) => r.json());
+  assert.equal(ping.pendingAuth, false, '清单送达后清位');
+  // 紧随其后的仅凭据推送不得抹掉「清单已到达」的证据（控制台导入按钮按它判成功）
+  st = await fetch(`${C}/settings`).then((r) => r.json());
+  assert.ok(st.settings.lastSync.lastWorkersAt > 0, '带清单推送应记 lastWorkersAt：' + JSON.stringify(st.settings.lastSync));
+  const workersAt = st.settings.lastSync.lastWorkersAt;
+  await fetch(`${C}/auth`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: 'tok-sync-req-4' }) });
+  st = await fetch(`${C}/settings`).then((r) => r.json());
+  assert.equal(st.settings.lastSync.workersCount, null, '这次是仅凭据推送');
+  assert.equal(st.settings.lastSync.lastWorkersAt, workersAt, 'lastWorkersAt 不被仅凭据推送覆盖');
+  assert.equal(st.settings.lastSync.lastWorkersCount, 1, 'lastWorkersCount 保留上次清单数量');
+  // 过期语义：5 分钟前的请求不再算数（防陈旧请求把 token 又推一遍）
+  await fetch(`${C}/auth/request`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ withWorkers: true }) });
+  store.setConfig('authRequest', { at: Date.now() - 6 * 60 * 1000, withWorkers: true });
+  ping = await fetch(`${C}/ping`).then((r) => r.json());
+  assert.equal(ping.pendingAuth, false, '过期请求不算数（带清单与不带清单都失效才能走到这里）');
+  assert.equal(ping.pendingAuthWorkers, false, '过期请求也不带清单信号');
+  store.setConfig('authRequest', null);
+});
+await t('/auth/request 空 body / 坏 JSON 按仅凭据处理，不 500', async () => {
+  const r1 = await fetch(`${C}/auth/request`, { method: 'POST', headers: { 'Content-Type': 'application/json' } });
+  assert.equal(r1.status, 200, '无 body 不报错');
+  const bad = await fetch(`${C}/auth/request`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{oops' });
+  assert.equal(bad.status, 200, '坏 JSON 不 500');
+  const j = await bad.json();
+  assert.equal(j.withWorkers, false);
+  const ping = await fetch(`${C}/ping`).then((r) => r.json());
+  assert.equal(ping.pendingAuthWorkers, false);
   store.setConfig('authRequest', null);
 });
 

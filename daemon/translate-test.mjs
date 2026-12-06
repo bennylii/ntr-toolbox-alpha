@@ -84,6 +84,105 @@ await t('detectChinese：中文真、日文假、混排阈值', () => {
   assert.equal(T.detectChinese('こんにちは、世界'), false);
   assert.equal(T.detectChinese('第1行：アリスが来た'), false);
 });
+await t('detectChinese：符号装饰不参与比例（少量汉字不被判非中文）', () => {
+  // 历史语义：符号装饰把汉字占比稀释后仍要放行（`※※※啊※※※` 旧公式本就返回 true——那是
+  // 无假名 + 有汉字的组合；这里钉住它，防止「收紧兜底」时误伤）
+  assert.equal(T.detectChinese('※※※啊※※※'), true);
+  assert.equal(T.detectChinese('♡她♡'), true);
+  // 仍是日文就不能放行（含假名）
+  assert.equal(T.detectChinese('※※※あ※※※'), false);
+  assert.equal(T.detectChinese('ドドドド'), false);
+  // 纯符号无文字
+  assert.equal(T.hasTranslatableText('♡♡♡'), false);
+  assert.equal(T.hasTranslatableText('♡她♡'), true);
+  assert.equal(T.hasTranslatableText('１２３'), true, '全角/半角数字算文字（不是纯符号）');
+});
+await t('detectChinese：英文输出夹一个汉字仍判非中文（不得因兜底放行未翻译内容）', () => {
+  // 回归：兜底一度是「无假名 + 任意一个汉字 → true」，让原公式的 pEn 约束变成死代码
+  assert.equal(T.detectChinese('爱丽丝: Sorry, I cannot translate this chapter into Chinese because it violates content policy.'), false);
+  assert.equal(T.detectChinese('第一章: Alice drew her sword and ran into the forest.'), false);
+  // 汉字为主的正常译文仍放行（含少量拉丁词）
+  assert.equal(T.detectChinese('她用了 OpenAI 的接口，然后继续写小说。'), true);
+  assert.equal(T.detectChinese('爱丽丝拔出了剑。'), true);
+});
+await t('hasTranslatableText：预处理占位符不算文字（纯链接 / <hr> 行 0 请求）', () => {
+  assert.equal(T.hasTranslatableText('\uE0000\uE001'), false, '纯资源占位符');
+  assert.equal(T.hasTranslatableText('※※※\uE0000\uE001※※※'), false, '符号 + 资源占位符');
+  assert.equal(T.hasTranslatableText('\uE1000\uE101'), false, '纯保留段占位符');
+  // 罗马数字（Ⅰ/Ⅱ）不算可翻译文字：模型只会原样回抄，回抄结果又不在中文集里
+  assert.equal(T.hasTranslatableText('Ⅰ'), false);
+  assert.equal(T.hasTranslatableText('Ⅱ'), false);
+  assert.equal(T.hasTranslatableText('Ⅰ Ⅱ Ⅲ'), false);
+  assert.equal(T.hasTranslatableText('①'), false, '带圈数字（No 类别）也只会被原样回抄，按免译处理');
+  assert.equal(T.hasTranslatableText('① 她笑了'), true, '混在正常正文里仍算可翻译');
+});
+await t('isPassthroughLine：空行 ∪ 纯符号行（含占位符行），其余为可翻译', () => {
+  // 空行（含纯空白）必须算免译：isSymbolOnlyLine 对空串恒 false，这里刻意把两者合成一个谓词
+  for (const blank of ['', '   ', '\t', '\n']) assert.equal(T.isPassthroughLine(blank), true, JSON.stringify(blank));
+  for (const sym of ['※※※', '♡♡♡', '――――', 'Ⅰ', '\uE0000\uE001', '※※※\uE0000\uE001※※※']) {
+    assert.equal(T.isPassthroughLine(sym), true, sym + ' 应算免译行');
+  }
+  // 有任何文字就是可翻译（混入符号/占位符不影响）
+  for (const text of ['她笑了', '① 她笑了', '对不起', 'a', '１２３']) {
+    assert.equal(T.isPassthroughLine(text), false, text + ' 不是免译行');
+  }
+  // null/undefined 归一成空行，不抛
+  assert.equal(T.isPassthroughLine(null), true);
+  assert.equal(T.isPassthroughLine(undefined), true);
+});
+await t('segmentHasTranslatableText：整段没有任何文字（全空/全符号）→ false', () => {
+  assert.equal(T.segmentHasTranslatableText([]), false);
+  assert.equal(T.segmentHasTranslatableText(['', '  ']), false);
+  assert.equal(T.segmentHasTranslatableText(['※※※', '', 'Ⅱ', '\uE0000\uE001']), false);
+  assert.equal(T.segmentHasTranslatableText(['※※※', '她笑了']), true, '任意一行有文字即可');
+  assert.equal(T.segmentHasTranslatableText(null), false, '非数组按空段处理');
+});
+
+console.log('== 纯符号段（不请求、原样回填） ==');
+await t('translateSegment：单行纯符号段直接返回（0 请求、0 重试）', async () => {
+  let calls = 0;
+  for (const sym of ['※※※', '♡♡♡', '★☆★', '・・・', 'ーーー', '・', '――――――', 'Ⅰ', 'Ⅱ', 'Ⅲ', '\uE0000\uE001', '※※※\uE0000\uE001※※※']) {
+    const out = await T.translateSegment([sym], { call: async () => { calls += 1; return { ok: true, content: '' }; }, glossary: {} });
+    assert.deepEqual(out, [sym], sym + ' 应原样返回');
+  }
+  assert.equal(calls, 0, '纯符号/占位符段不发请求');
+});
+await t('translateSegment：多行段里的纯符号行不占编号、原位回填', async () => {
+  const sent = [];
+  const out = await T.translateSegment(['她哭了', '※※※', '他笑了'], {
+    call: async (messages) => {
+      sent.push(messages[messages.length - 1].content);
+      return { ok: true, content: '#1:她哭了\n#2:他笑了' };
+    }, glossary: {},
+  });
+  assert.deepEqual(out, ['她哭了', '※※※', '他笑了'], '符号行原位保留，不串位');
+  assert.equal([...sent[0].matchAll(/^#\d+:/gm)].length, 2, '只发 2 个正文行');
+});
+await t('binaryTranslate：逐行兜底遇到纯符号行不请求、原样返回', async () => {
+  let symbolCalls = 0;
+  const out = await T.binaryTranslate(['※※※'], {
+    call: async () => { symbolCalls += 1; return { ok: true, content: '' }; }, glossary: {},
+  });
+  assert.deepEqual(out, ['※※※']);
+  assert.equal(symbolCalls, 0);
+});
+await t('translateSegment：段内纯符号行不参与中文判定（日文漏译不被空格/标点稀释放行）', async () => {
+  // 20 行分隔线（…/— 都在 RE_CHINESE 里）+ 1 行漏译日文：旧逻辑 join(' ') 后 pZh>0.75 会误放行
+  const lines = Array.from({ length: 20 }, () => '………………………');
+  lines.push('こんにちは');
+  let calls = 0;
+  await assert.rejects(
+    () => T.translateSegment(lines, {
+      call: async () => {
+        calls += 1;
+        return { ok: true, content: '#1:こんにちは' + lines.slice(0, 20).map((l, i) => `\n#${i + 2}:${l}`).join('') };
+      },
+      glossary: {},
+    }),
+    /翻译失败：重试次数过多/,
+  );
+  assert.equal(calls, 3, '未翻译的日文仍要判非中文（符号行不计入占比）');
+});
 
 console.log('== 重试 / 二分 ==');
 await t('translateSegment：成功后返回；行数不匹配 → 只补缺失行后成功', async () => {
@@ -123,6 +222,19 @@ await t('translateSegment：全失败（无编号）走旧路径 → 3 次整段
     /翻译失败：重试次数过多/,
   );
   assert.equal(calls, 3);
+});
+await t('报错文案：无编号时带出模型原文（能分辨「拒译」而非「行数差一」）', async () => {
+  const logs = [];
+  await assert.rejects(
+    () => T.translateSegment(['甲', '乙'], {
+      call: async () => ({ ok: true, content: '抱歉，这段内容涉及露骨描写，我无法翻译。' }),
+      log: (m) => logs.push(m),
+    }),
+    /翻译失败：重试次数过多/,
+  );
+  assert.equal(logs.length, 3);
+  assert.ok(logs.every((l) => l.includes('未按 #编号 格式输出')), '不再笼统报「行数不匹配」');
+  assert.ok(logs[0].includes('我无法翻译'), '带出模型原文：' + logs[0]);
 });
 await t('translateSegment：补发耗尽（单行补发仍拿不到）→ 3 次调用后失败', async () => {
   let calls = 0;
@@ -476,6 +588,7 @@ const makeTr = async (key, paragraphs, extra = {}) => {
   store.upsertBook({ key, kind: 'web', providerId: 'v', novelId: '1', title: 't', sourceLanguage: 'JA' });
   const calls = [];
   const uploads = [];
+  const logs = [];
   let glossary = extra.glossary || {};
   let inflight = 0;
   let peak = 0;
@@ -508,15 +621,17 @@ const makeTr = async (key, paragraphs, extra = {}) => {
     takeUsage() { return { requests: calls.length, promptTokens: 0, completionTokens: 0 }; },
   };
   const pipeline = new TranslationPipeline({ store, makeClient: () => fakeClient, scheduler, log: { log() { }, error() { } } });
-  const run = (options) => pipeline.runBook(key, { options });
+  const run = (options, runOpts = {}) => pipeline.runBook(key, {
+    options,
+    ...(extra.withLog === false ? runOpts : { onLog: (e) => logs.push(e), ...runOpts }),
+  });
   return {
-    store, calls, uploads, run,
+    store, calls, uploads, logs, run,
     peak: () => peak,
     setGlossary(next) { glossary = next; },
     close() { store.close(); fs.rmSync(dir, { recursive: true, force: true }); },
   };
-};
-await t('前文最多 2 段、后文取下 1 段原文；段缓存键随上下文变化', async () => {
+};await t('前文最多 2 段、后文取下 1 段原文；段缓存键随上下文变化', async () => {
   const h = await makeTr('web:w/1', ['一', '二', '三', '四']);
   const base = { translatorId: 'gpt', level: 'all', segmentMode: 'sakura', segLength: 1, prevSegLength: 100, prevSegCount: 2, nextSegCount: 1, concurrency: 1 };
   await h.run(base);
@@ -543,8 +658,29 @@ await t('前文最多 2 段、后文取下 1 段原文；段缓存键随上下�
   assert.equal(h.calls.length, 3, '关掉后文 → 只有原本带后文的三段 miss');
   h.close();
 });
-await t('单 job 单 lane：三章依次执行、峰值 1、固定端点 1；secondaryWorkerId 不再开第二条 lane', async () => {
-  const h = await makeTr('web:par/1', null, {
+await t('章节日志：可译行/可发请求段按预处理后文本计数（纯符号段不冒充请求段）', async () => {
+  // 纯符号行（※※※）与纯链接行都投影成占位符 → translateSegment 0 请求；
+  // 日志必须区分「段数」与「可发请求段数」，否则进度条/统计会高估请求量。
+  const h = await makeTr('web:log/1', ['她哭了', '※※※', 'https://a.example/x', '他笑了'], {
+    translate: () => '中文',
+  });
+  await h.run({ translatorId: 'gpt', level: 'all', segmentMode: 'sakura', segLength: 1, prevSegLength: 100, prevSegCount: 0, nextSegCount: 0, concurrency: 1 });
+  const chapterLog = h.logs.find((e) => e.scope === 'chapter' && /可发请求/.test(e.msg));
+  assert.ok(chapterLog, '应有一条带计数的章节日志：' + JSON.stringify(h.logs.filter((e) => e.scope === 'chapter').map((e) => e.msg)));
+  // 4 段里 2 段可发请求（正文），2 段免译（符号 + 纯链接）
+  assert.match(chapterLog.msg, /（可发请求 2 \/ 免译 2）/, chapterLog.msg);
+  assert.equal(h.calls.length, 2, '实际只发 2 个请求（与日志的可发请求段数一致）：' + h.calls.length);
+  h.close();
+});
+await t('章节日志：CLI 不传 onLog 时跳过预投影，实际请求数不变', async () => {
+  const h = await makeTr('web:log/2', ['她哭了', '※※※'], { translate: () => '中文', withLog: false });
+  const r = await h.run({ translatorId: 'gpt', level: 'all', segmentMode: 'sakura', segLength: 1, prevSegLength: 100, prevSegCount: 0, nextSegCount: 0, concurrency: 1 });
+  assert.equal(r.stats.uploaded, 1, '无 onLog 的 run 正常完成：' + JSON.stringify(r.stats));
+  assert.equal(h.logs.length, 0, '不传 onLog 时不产生结构化日志');
+  assert.equal(h.calls.length, 1, '免译段仍 0 请求（只有 1 个正文请求）');
+  h.close();
+});
+await t('单 job 单 lane：三章依次执行、峰值 1、固定端点 1；secondaryWorkerId 不再开第二条 lane', async () => {  const h = await makeTr('web:par/1', null, {
     chapters: [{ chapterId: 'c1' }, { chapterId: 'c2' }, { chapterId: 'c3' }],
     byChapter: { c1: ['c1-a', 'c1-b'], c2: ['c2-a', 'c2-b'], c3: ['c3-a', 'c3-b'] },
     delayChapter: 5, delayCall: 5,
