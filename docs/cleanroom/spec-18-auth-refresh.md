@@ -1,6 +1,6 @@
 # spec-18 站点账号自动续期（用户名密码 + refresh-token）
 
-状态：**已实施**（v0.8.0-alpha.3 未发布批次）。上游事实来自 `C:\Users\bennyli\auth`（auth.novelia.cc）与站点会话键（spec-11）。
+状态：**已实施**（v0.8.0-alpha.3 未发布批次）。上游事实来自 `%USERPROFILE%\auth`（auth.novelia.cc）与站点会话键（spec-11）。
 
 实现文件：`daemon/auth-crypto.mjs`（纯函数/加密）、`daemon/auth-session.mjs`（登录/刷新/调度）、`daemon/site-client.mjs`（401 单飞重试）、`daemon/server.mjs`（`/auth/status|login|refresh|clear`）、`daemon/index.mjs`（装配与启动）、`daemon/ui.mjs`（设置页区块）。
 

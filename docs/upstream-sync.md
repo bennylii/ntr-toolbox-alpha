@@ -8,7 +8,7 @@
 
 | 项 | 值 |
 |---|---|
-| 上游仓库 | `https://github.com/auto-novel/auto-novel`（本地 clone `C:\Users\bennyli\auto-novel`，`upstream` 远端） |
+| 上游仓库 | `https://github.com/auto-novel/auto-novel`（本地 clone `%USERPROFILE%\auto-novel`，`upstream` 远端） |
 | 本次核对 commit | **`ef1deeeb`**（`fix(web): 修复登录恢复后分级筛选未更新`；**站点已部署**——`https://n.novelia.cc/assets/chunk-BQ4pSZTu.js` 里 `gitCommit:ef1deeeb2c62bd2bf63d37772f4e87368a9eaa70`） |
 | 抓取日期 | 2026-10-30（`git fetch upstream --prune`，走 6789 代理） |
 | 上一次核对 | `1975630d`（2026-10-25） |
@@ -342,7 +342,7 @@
 
 ## 下次同步怎么做
 
-1. `https_proxy=http://127.0.0.1:6789 git -C C:\Users\bennyli\auto-novel fetch upstream --prune`
+1. `https_proxy=http://127.0.0.1:6789 git -C %USERPROFILE%\auto-novel fetch upstream --prune`
 2. `git log <本文件记录的基线>..upstream/main` + `git diff --stat <旧>..<新> -- web/src server/src packages/translator`
 3. 只深挖改动落在「权威文件清单」里的部分；用 `git show upstream/main:<path>` 读，**不 merge**
 4. 逐条更新本文件的结论表 → 需要改代码的写进 `docs/cleanroom/spec-*.md` → 改 → 测试 → 把新 commit 写回本文件「基线」表

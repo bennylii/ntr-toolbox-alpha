@@ -1,6 +1,6 @@
 // daemon/auth-session.mjs —— 站点账号自动续期（用户名密码 → auth 服务 refresh-token cookie）
 //
-// 上游事实（C:\Users\bennyli\auth）：
+// 上游事实（%USERPROFILE%\auth）：
 // - POST /api/v1/auth/login {app:'n',username,password} → text/plain access JWT + HttpOnly refresh-token cookie（100 天）
 // - POST /api/v1/auth/refresh?app=n + Cookie: refresh-token=... → 新 access JWT（refresh 不轮换、不续期）
 // - access 2 小时；站点只校验签名/sub/role/crat，不校验 aud
