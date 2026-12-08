@@ -9962,7 +9962,10 @@
                                 return;
                             }
                             this._runningClickModules.add(mod.name);
-                            const release = () => this._runningClickModules.delete(mod.name);
+                            // 看门狗：run 的 promise 因网络挂起迟迟不 settle 时，5 分钟后自动放锁，免得只能刷新页面
+                            let watchdog = null;
+                            const release = () => { clearTimeout(watchdog); this._runningClickModules.delete(mod.name); };
+                            watchdog = setTimeout(release, 5 * 60 * 1000);
                             let running;
                             try { running = Promise.resolve(mod.run(mod)); } catch (err) { release(); throw err; }
                             running.catch(console.error).finally(release);

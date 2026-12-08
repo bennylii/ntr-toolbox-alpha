@@ -38,7 +38,7 @@ const { checkAligned } = await imp('quality.mjs');
 const { createWorkspaceTools } = await imp('agent-workspace.mjs');
 const { LlmScheduler } = await imp('scheduler.mjs');
 const { createProxyFetch, DEFAULT_NO_PROXY } = await imp('proxy.mjs');
-const { startServer } = await imp('server.mjs');
+const { startServer, isAuthError } = await imp('server.mjs');
 
 let pass = 0;
 let fail = 0;
@@ -4233,6 +4233,48 @@ console.log('== Phase 1 P0 回归：JWT 防回退、401 自愈与端点重复 ID
         p5Srv.close();
         p1Store.deleteWorkspaceJob(p5Task);
         if (sid) p1Store.deleteAgentSession(sid);
+      }
+    });
+
+    await t('评审回归：isAuthError 不把「第 401 行」当鉴权失败 / propose 失败不留孤儿书 / ping.workspaceRunning', async () => {
+      assert.equal(isAuthError(new Error('第 401 行 newText 超过上限')), false);
+      assert.equal(isAuthError(new Error('行号 n 必须是 1..401')), false);
+      assert.equal(isAuthError(new Error('full 行数 401 与站点不一致')), false);
+      assert.equal(isAuthError(new Error('HTTP 401')), true);
+      assert.equal(isAuthError(new Error('请求失败：状态码 401')), true);
+      assert.equal(isAuthError(new Error('Token不合法或者过期，请重新同步凭据')), true);
+      assert.equal(isAuthError(Object.assign(new Error('x'), { code: 'unauthorized' })), true);
+      assert.equal(isAuthError(Object.assign(new Error('x'), { code: 'forbidden' })), true);
+
+      p1Store.setConfig('origin', MOCK);
+      const orphanNovel = `p6-orphan-${Date.now()}`;
+      const orphanKey = `web:mock/${orphanNovel}`;
+      const { createReviewService: mkReviewSvc } = await imp('review-service.mjs');
+      const rsvc = mkReviewSvc({ store: p1Store, makeClient, log: quiet });
+      const rRunner = new WorkspaceRunner({ store: p1Store, pipeline: { async runBook() { return { stats: {} }; } }, log: quiet });
+      const rSrv = await startServer({
+        store: p1Store, pipeline: null, glossaryPipeline: null, scheduler: null,
+        queue: createJobQueue({ resolveRunner: () => null, log: quiet }),
+        makeClient, engine, workspaceRunner: rRunner, reviewService: rsvc, port: 7382, log: quiet,
+      });
+      const R = 'http://127.0.0.1:7382';
+      try {
+        const ping = await fetch(R + '/ping').then((r) => r.json());
+        assert.equal(ping.workspaceRunning, false, '空闲时 workspaceRunning=false');
+        assert.equal(p1Store.getBook(orphanKey), null);
+        const res = await fetch(R + '/reviews/propose', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            task: `web/mock/${orphanNovel}?level=all&startIndex=0&endIndex=1`,
+            chapterId: 'no-such-chapter', translator: 'gpt', edits: [{ n: 9999, text: 'x' }],
+          }),
+        });
+        assert.notEqual(res.status, 200, '越界/读不到的提案必须失败');
+        assert.equal(p1Store.getBook(orphanKey), null, '失败的提案不得在书库留下孤儿书');
+        assert.equal(p1Store.listChapterEdits({ bookKey: orphanKey }).rows.length, 0);
+      } finally {
+        rSrv.close();
+        p1Store.forgetBook(orphanKey);
       }
     });
   } finally {

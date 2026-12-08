@@ -48,6 +48,7 @@ const WS_PREVIEW = {
   dryError: '',
   editingLine: 0,
   submittingEdit: false,
+  editDraft: null,
   draftSig: '',
   draftFetching: false,
   lastDraftFetchAt: 0,
@@ -467,19 +468,34 @@ function renderWsJobLog(s, opts) {
   const rowLogs = row.logs || [];
   const totalLogsCount = row.logCount != null ? Number(row.logCount) : rowLogs.length;
   const cachedFull = WS_MODAL_FULL_LOGS.get(row.task);
-  if (totalLogsCount > rowLogs.length && (!cachedFull || cachedFull.logCount !== totalLogsCount) && !WS_MODAL_FULL_PENDING.has(row.task)) {
+  // 用「末条日志签名」判断缓存是否过期（日志满 1000 条后 logCount 不再变化，不能按条数比）；
+  // 过期期间用 row.logs（最近 120 条）拼在缓存尾部，全量重拉最多每 3 秒一次
+  const logSigOf = function (x) { return x ? ((x.at || '') + ':' + (x.msg || '')) : ''; };
+  const tailSig = logSigOf(rowLogs[rowLogs.length - 1]);
+  const cachedSig = cachedFull && cachedFull.logs ? logSigOf(cachedFull.logs[cachedFull.logs.length - 1]) : '';
+  const cacheStale = !cachedFull || cachedSig !== tailSig;
+  if (totalLogsCount > rowLogs.length && cacheStale && !WS_MODAL_FULL_PENDING.has(row.task)
+    && (!cachedFull || Date.now() - (cachedFull.fetchedAt || 0) > 3000)) {
     WS_MODAL_FULL_PENDING.add(row.task);
     api('/workspace/logs?task=' + encodeURIComponent(row.task)).then(function (r) {
       WS_MODAL_FULL_PENDING.delete(row.task);
       if (r && Array.isArray(r.logs)) {
-        WS_MODAL_FULL_LOGS.set(row.task, { logCount: Number(r.logCount) || r.logs.length, logs: r.logs });
+        WS_MODAL_FULL_LOGS.set(row.task, { logCount: Number(r.logCount) || r.logs.length, logs: r.logs, fetchedAt: Date.now() });
+        // 只留最近看过的 3 个任务，避免长期开着控制台时缓存无限增长
+        while (WS_MODAL_FULL_LOGS.size > 3) WS_MODAL_FULL_LOGS.delete(WS_MODAL_FULL_LOGS.keys().next().value);
         if (WS_LOG_TASK === row.task && WS) renderWsJobLog(WS, { force: true });
       }
     }).catch(function () { WS_MODAL_FULL_PENDING.delete(row.task); });
   }
-  const rawLogs = (cachedFull && Array.isArray(cachedFull.logs) && cachedFull.logs.length >= rowLogs.length)
-    ? cachedFull.logs
-    : rowLogs;
+  let rawLogs = rowLogs;
+  if (cachedFull && Array.isArray(cachedFull.logs) && cachedFull.logs.length >= rowLogs.length) {
+    rawLogs = cachedFull.logs;
+    if (cacheStale) {
+      let at = -1;
+      for (let i = rowLogs.length - 1; i >= 0; i -= 1) { if (logSigOf(rowLogs[i]) === cachedSig) { at = i; break; } }
+      rawLogs = cachedFull.logs.concat(at >= 0 ? rowLogs.slice(at + 1) : rowLogs).slice(-1000);
+    }
+  }
   const lastLog = rawLogs.length ? rawLogs[rawLogs.length - 1] : null;
   const lastSig = lastLog ? ((lastLog.at || '') + ':' + (lastLog.msg || '')) : '';
   const containerKey = 'modal:' + row.task;
@@ -1170,7 +1186,7 @@ function wsRenderPreviewBody() {
       return;
     }
     const r = WS_PREVIEW.dryRun;
-    if (!r || r.chapterId !== WS_PREVIEW.chapterId || (r.volumeId || '') !== (WS_PREVIEW.volumeId || '')) {
+    if (!r || (r.bookKey && WS_PREVIEW.bookKey && r.bookKey !== WS_PREVIEW.bookKey) || r.chapterId !== WS_PREVIEW.chapterId || (r.volumeId || '') !== (WS_PREVIEW.volumeId || '')) {
       body.innerHTML = tip + '<div class="muted">选择上方章节和段数后，点「开始试译（不上传）」即可对比站点旧译与新译效果。</div>';
       if (cnt) cnt.textContent = '就绪（不写入站点）';
       return;
@@ -1243,12 +1259,15 @@ function wsRenderPreviewBody() {
       (aligned ? '' : ' disabled title="站点尚无对齐旧译"') + '>' + (WS_PREVIEW.editingLine === lineNo ? '收起' : '送审') + '</button>';
     let rowHtml = '<tr><td class="ws-preview-ln">' + lineNo + '</td><td>' + esc(src) + '</td><td>' + esc(dst) + badge + '</td><td class="ws-preview-act">' + btn + '</td></tr>';
     if (WS_PREVIEW.editingLine === lineNo && aligned) {
-      const initText = pe ? pe.newText : dst;
+      // 提交失败后重绘时保留用户刚改的译文/说明；切行或收起后草稿自动作废
+      const draft = WS_PREVIEW.editDraft && WS_PREVIEW.editDraft.line === lineNo ? WS_PREVIEW.editDraft : null;
+      const initText = draft ? draft.text : (pe ? pe.newText : dst);
+      const initNote = draft ? draft.note : ((pe && pe.note) || '');
       rowHtml += '<tr class="ws-preview-edit-row"><td class="ws-preview-ln">改 #' + lineNo + '</td><td colspan="3">' +
         '<div class="ws-preview-edit-box">' +
           '<textarea id="ws-preview-edit-text" placeholder="输入修改后的译文…">' + esc(initText) + '</textarea>' +
           '<div class="ws-preview-edit-bar">' +
-            '<input type="text" id="ws-preview-edit-note" placeholder="审校说明（可选）" value="' + esc((pe && pe.note) || '') + '">' +
+            '<input type="text" id="ws-preview-edit-note" placeholder="审校说明（可选）" value="' + esc(initNote) + '">' +
             '<button type="button" class="btn primary" data-ws-preview-act="submit-propose" data-line="' + lineNo + '"' + (WS_PREVIEW.submittingEdit ? ' disabled' : '') + '>提交审校提案</button>' +
             '<button type="button" class="btn ghost" data-ws-preview-act="cancel-edit">取消</button>' +
           '</div>' +
@@ -1419,6 +1438,12 @@ async function wsRunPreviewDryRun() {
   if (nEl) nEl.value = maxSegments;
   WS_PREVIEW.dryRunning = true;
   WS_PREVIEW.dryError = '';
+  const dryTask = WS_PREVIEW.task;
+  const dryChapter = WS_PREVIEW.chapterId;
+  const dryVolume = WS_PREVIEW.volumeId || '';
+  // await 期间用户可能关掉预览、换书或换章：结果只属于发起时的 task+章，对不上就丢弃
+  const sameCtx = () => WS_PREVIEW.open && WS_PREVIEW.task === dryTask
+    && WS_PREVIEW.chapterId === dryChapter && (WS_PREVIEW.volumeId || '') === dryVolume;
   const goBtn = $('ws-preview-dryrun-go');
   if (goBtn) goBtn.disabled = true;
   wsRenderPreviewBody();
@@ -1430,15 +1455,19 @@ async function wsRunPreviewDryRun() {
       volumeId: WS_PREVIEW.volumeId || '',
       maxSegments: maxSegments,
     });
-    WS_PREVIEW.dryRun = r;
-    toast('试译完成（共 ' + (r.testedSegments || 0) + ' 段，未写入站点）');
+    if (sameCtx()) {
+      WS_PREVIEW.dryRun = r;
+      toast('试译完成（共 ' + (r.testedSegments || 0) + ' 段，未写入站点）');
+    }
   } catch (e) {
-    WS_PREVIEW.dryError = '试译失败：' + e.message;
-    toast(e.message, true);
+    if (sameCtx()) {
+      WS_PREVIEW.dryError = '试译失败：' + e.message;
+      toast(e.message, true);
+    }
   } finally {
     WS_PREVIEW.dryRunning = false;
     if (goBtn) goBtn.disabled = false;
-    wsRenderPreviewBody();
+    if (WS_PREVIEW.open) wsRenderPreviewBody();
   }
 }
 
@@ -1449,6 +1478,7 @@ async function wsSubmitPreviewPropose(lineNo) {
   if (!ta) return;
   const text = ta.value;
   const note = noteEl ? noteEl.value.trim() : '';
+  WS_PREVIEW.editDraft = { line: lineNo, text: text, note: noteEl ? noteEl.value : '' };
   WS_PREVIEW.submittingEdit = true;
   wsRenderPreviewBody();
   try {
@@ -1468,6 +1498,7 @@ async function wsSubmitPreviewPropose(lineNo) {
       toast('第 ' + lineNo + ' 行译文与站点一致，未入队');
     }
     WS_PREVIEW.editingLine = 0;
+    WS_PREVIEW.editDraft = null;
     if (typeof rvBadgeTick === 'function') rvBadgeTick();
     await wsLoadPreviewChapter('site');
   } catch (e) {

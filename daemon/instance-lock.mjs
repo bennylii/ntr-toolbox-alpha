@@ -41,8 +41,10 @@ export function acquireInstanceLock(dbPath, { label = 'daemon', bootTime = null 
       const pid = Number(current && current.pid) || 0;
       const lockBoot = Number(current && current.bootTime) || 0;
       const crossedReboot = lockBoot > 0 && Math.abs(lockBoot - myBoot) > 60;
-      // 跨系统重启（bootTime 不一致）、PID 已退出（false）或 EPERM 无归属权（null）均可安全接管
-      if (!crossedReboot && pid && pid !== process.pid && pidAlive(pid) === true) {
+      const alive = pid ? pidAlive(pid) : false;
+      // 跨系统重启（bootTime 不一致）或 PID 明确已退出（false）才接管；
+      // 同一开机周期内 EPERM（null，如管理员权限启动的 daemon）保守拒绝，避免双 serve 抢同一 SQLite
+      if (!crossedReboot && pid && pid !== process.pid && alive !== false) {
         throw new Error(`另一个 daemon 正在使用同一数据库（PID ${pid}，锁文件 ${lockPath}）；请先停止它，或使用 --db 指定另一个数据库`);
       }
       try { fs.unlinkSync(lockPath); } catch { /* 另一个进程可能刚删掉 */ }

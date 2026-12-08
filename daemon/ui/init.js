@@ -368,12 +368,14 @@ function initWorkspaceEvents() {
       if (act === 'edit-line') {
         const line = Number(btn.dataset.line) || 0;
         WS_PREVIEW.editingLine = (WS_PREVIEW.editingLine === line) ? 0 : line;
+        WS_PREVIEW.editDraft = null;
         wsRenderPreviewBody();
         if (WS_PREVIEW.editingLine) $('ws-preview-edit-text')?.focus();
         return;
       }
       if (act === 'cancel-edit') {
         WS_PREVIEW.editingLine = 0;
+        WS_PREVIEW.editDraft = null;
         wsRenderPreviewBody();
         return;
       }

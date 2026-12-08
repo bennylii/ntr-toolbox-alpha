@@ -30,6 +30,14 @@ const UPLOAD_MAX_BYTES = 20 * 1024 * 1024;
 // LG 工程库是 SQLite 主库全文（几十 MB 起，`items` 表把整本书逐段落库），与 txt/EPUB 的 20MB 不是一个量级
 const UPLOAD_MAX_LG_BYTES = 512 * 1024 * 1024;
 
+// 鉴权类错误判定：优先看错误码；消息兜底只认带上下文的写法（HTTP 401 / 状态码 401 / unauthorized / 凭据失效），
+// 不能裸匹配 "401"——「第 401 行」「共 401 段」这类业务错误会被误判成登录失效并无谓触发凭据重推。
+const AUTH_MSG_RE = /\bHTTP\s*401\b|状态码\s*401|\b401\s+Unauthorized\b|\bunauthorized\b|重新同步凭据|凭据失效/i;
+export const isAuthError = (e, msg) => {
+  if (e && (e.code === 'unauthorized' || e.code === 'forbidden')) return true;
+  return AUTH_MSG_RE.test(String(msg !== undefined ? msg : ((e && e.message) || '')));
+};
+
 const CORS_BASE = {
   'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
   'Access-Control-Allow-Headers': 'authorization, content-type',
@@ -679,18 +687,26 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
           if (req.method === 'POST' && url.pathname === '/reviews/propose') {
             const body = await readBody();
             const { book } = resolvePreviewBookRef({ store, task: body.task, bookKey: body.book });
-            if (!store.getBook(book.key)) store.upsertBook(book);
+            // 本次请求才登记的书：提案失败（站点读不到/行号越界等）要撤回，别在书库里留空标题孤儿
+            const registeredNow = !store.getBook(book.key);
+            if (registeredNow) store.upsertBook(book);
             const source = ['manual', 'check'].includes(body.source) ? body.source : 'manual';
-            const result = await reviewService.propose({
-              book: book.key,
-              chapterId: body.chapterId,
-              volumeId: body.volumeId || '',
-              translator: body.translator || 'gpt',
-              edits: body.edits,
-              full: body.full,
-              source,
-              note: String(body.note || '工作区预览手工提案'),
-            });
+            let result;
+            try {
+              result = await reviewService.propose({
+                book: book.key,
+                chapterId: body.chapterId,
+                volumeId: body.volumeId || '',
+                translator: body.translator || 'gpt',
+                edits: body.edits,
+                full: body.full,
+                source,
+                note: String(body.note || '工作区预览手工提案'),
+              });
+            } catch (e) {
+              if (registeredNow) { try { store.forgetBook(book.key); } catch { /* 撤回失败不掩盖原错误 */ } }
+              throw e;
+            }
             send(200, { ok: true, ...result });
             return;
           }
@@ -711,7 +727,7 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
         } catch (e) {
           const code = (e && e.code) || 'review_error';
           const msg = String((e && e.message) || e);
-          const isAuth = code === 'unauthorized' || /401|unauthorized|凭据/i.test(msg);
+          const isAuth = isAuthError(e, msg) && code !== 'forbidden';
           if (isAuth) { try { requestAuth(store, { withWorkers: false, ua: 'daemon/review' }); } catch { } }
           const badCodes = new Set(['bad_arguments', 'not_found', 'book_not_found', 'too_many', 'chapter_empty', 'bad_site_contract', 'line_out_of_range', 'line_count_mismatch', 'text_too_long', 'site_read_failed']);
           send(isAuth ? 401 : (badCodes.has(code) ? 400 : 500), { ok: false, error: msg, code, ...(isAuth ? { needAuth: true } : {}) });
@@ -1218,7 +1234,7 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
         try {
           catalog = await makeClient(book).getChapterCatalog(book, translator);
         } catch (e) {
-          const isAuth = (e && (e.code === 'unauthorized' || e.code === 'forbidden')) || /401/.test(String((e && e.message) || ''));
+          const isAuth = isAuthError(e);
           if (isAuth) { try { requestAuth(store, { withWorkers: false, ua: 'daemon/preview' }); } catch { } }
           send(isAuth ? 401 : 400, { ok: false, error: (e && e.message) || String(e), needAuth: isAuth });
           return;
@@ -1307,7 +1323,7 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
               };
             } catch (e) {
               siteError = (e && e.message) || String(e);
-              needAuth = (e && (e.code === 'unauthorized' || e.code === 'forbidden')) || /401/.test(siteError);
+              needAuth = isAuthError(e, siteError);
               if (needAuth) { try { requestAuth(store, { withWorkers: false, ua: 'daemon/preview' }); } catch { } }
               if (mode === 'site' || !draft) {
                 send(needAuth ? 401 : 400, { ok: false, error: siteError, needAuth, bookKey: book.key, chapterId, volumeId, chapterKey });
@@ -1369,7 +1385,7 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
           send(200, { ok: true, ...result });
         } catch (e) {
           const msg = (e && e.message) || String(e);
-          const isAuth = (e && (e.code === 'unauthorized' || e.code === 'forbidden')) || /401/.test(msg);
+          const isAuth = isAuthError(e, msg);
           send(isAuth ? 401 : 400, { ok: false, error: msg, needAuth: isAuth });
         }
         return;
