@@ -1,0 +1,671 @@
+<div class="app">
+  <aside class="side">
+    <div class="brand"><span class="logo">N</span> NTR Daemon</div>
+    <div class="side-project-box">
+      <select id="project-select" aria-label="当前项目" title="当前项目：任务/规则/助手/状态默认作用于它；通用 = 全局视角"></select>
+    </div>
+    <div class="divider" role="separator"></div>
+    <nav id="side-nav" aria-label="主导航">
+      <div class="nav-group-label">工作台</div>
+      <button data-tab="agent" data-title="助手" title="助手：与 AI 对话、运行工具与管理会话" class="active" aria-current="page"><span class="ico" data-icon="0xE8BD"></span>助手</button>
+      <button data-tab="workspace" data-title="GPT 工作区" title="GPT 工作区：双端点并行翻译队列与站点同步"><span class="ico" data-icon="0xE8F4"></span>GPT 工作区</button>
+      <button data-tab="books" data-title="项目" title="项目：书籍登记、LG 导入导出、术语提案与快照"><span class="ico" data-icon="0xE8F1"></span>项目</button>
+      <button data-tab="review" data-title="审校" title="审校：人工审核并应用修句提案"><span class="ico" data-icon="0xE70F"></span>审校<span id="review-badge" class="ws-badge" style="display:none"></span></button>
+      <div class="nav-sep" role="separator"></div>
+      <div class="nav-group-label">配置</div>
+      <button data-tab="rules" data-title="规则" title="规则：文本保护预设与前后替换规则"><span class="ico" data-icon="0xE71C"></span>规则</button>
+      <button data-tab="prompts" data-title="提示词" title="提示词：全局 Skill、记忆与提示词覆盖"><span class="ico" data-icon="0xE8A5"></span>提示词</button>
+      <button data-tab="settings" data-title="设置" title="设置：站点凭据、端点池、代理与参数"><span class="ico" data-icon="0xE713"></span>设置</button>
+      <div class="nav-sep" role="separator"></div>
+      <div class="nav-group-label">监控</div>
+      <button data-tab="jobs" data-title="任务" title="任务：派发翻译/术语/质检任务与队列进度"><span class="ico" data-icon="0xE823"></span>任务</button>
+      <button data-tab="status" data-title="状态" title="状态：工作区、审校汇总、代理与端点观测"><span class="ico" data-icon="0xE9D9"></span>状态</button>
+    </nav>
+    <div class="divider" role="separator"></div>
+    <div class="side-sessions-wrap" id="side-sessions-wrap">
+      <button type="button" class="side-sessions-head" id="side-sessions-toggle" aria-expanded="true">
+        <span class="side-sessions-caret" id="side-sessions-caret">▾</span>
+        <span>项目 / 会话</span>
+        <span class="muted side-sessions-count" id="side-sessions-count"></span>
+      </button>
+      <div id="side-sessions" class="side-sessions-box"></div>
+    </div>
+    <div class="side-foot" id="side-status"></div>
+  </aside>
+  <div class="main">
+    <header class="topbar">
+      <h1 id="page-title">助手</h1>
+      <select id="topbar-book" class="topbar-book" aria-label="当前项目" title="切换当前项目"></select>
+      <div class="hdr" id="hdr"></div>
+    </header>
+    <div class="content agent-active">
+
+  <div class="page agent-page active" id="tab-agent" data-title="助手">
+    <div class="agent-top">
+      <button class="btn ghost" id="agent-new">＋ 新会话</button>
+      <select id="agent-sess-mobile" class="agent-sess-mobile" aria-label="切换会话"></select>
+      <label><input type="checkbox" id="agent-auto"> 自动批准写入</label>
+      <span class="agent-title" id="agent-title"></span>
+      <span class="ws-badge" id="agent-book-badge" style="display:none"></span>
+      <button class="icon-btn sess-op" id="agent-rename" title="重命名当前会话">重命名</button>
+      <button class="icon-btn sess-op" id="agent-delete" title="删除当前会话">删除</button>
+      <span class="spacer"></span>
+      <span class="muted" id="agent-status"></span>
+      <button class="btn ghost" id="agent-skills-btn" title="技能目录（内置只读；用户技能可编辑，agent 沙箱可生成）">技能</button>
+      <button class="btn ghost" id="agent-sys">系统指令</button>
+      <button class="btn danger" id="agent-stop" disabled>停止</button>
+    </div>
+    <div class="chat-wrap">
+      <div id="agent-log" class="chat"></div>
+      <button class="scroll-bottom" id="agent-bottom" style="display: none">↓ 回到底部</button>
+    </div>
+    <div id="agent-decision" class="decision" style="display: none"></div>
+    <div id="agent-doing" class="doing"></div>
+    <div class="composer-wrap">
+      <div id="agent-mention" class="mention" style="display: none"></div>
+      <div class="composer">
+        <textarea id="agent-input" rows="1" placeholder="给助手发消息（Enter 发送，Shift+Enter 换行；/help 看命令）"></textarea>
+        <button class="send" id="agent-send" data-icon="0xE724" title="发送（Enter）" aria-label="发送"></button>
+      </div>
+    </div>
+    <div id="agent-syseditor" class="syseditor" style="display: none">
+      <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 6px">
+        <b>会话系统指令</b>
+        <span class="muted">每轮以「用户系统指令」注入（在技能目录之后）</span>
+      </div>
+      <textarea id="agent-sys-text" placeholder="例如：回答要短；这本书的人名统一用旧版译名；先给结论再给证据……"></textarea>
+      <div style="display: flex; gap: 8px; margin-top: 6px">
+        <button class="btn" id="agent-sys-save">保存</button>
+        <button class="btn ghost" id="agent-sys-close">取消</button>
+      </div>
+    </div>
+    <div id="agent-skillspanel" class="syseditor skillspanel" style="display: none">
+      <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 4px; flex-wrap: wrap">
+        <b>技能</b>
+        <span class="muted">内置只读；用户技能（daemon/skills-user）可编辑，agent 沙箱也可在此生成；「隐藏」不进 agent 目录但仍可读取</span>
+        <span class="spacer" style="flex:1"></span>
+        <button class="btn ghost" id="agent-skill-new">＋ 新建</button>
+        <button class="btn ghost" id="agent-skills-close">关闭</button>
+      </div>
+      <div id="agent-skill-create" style="display: none; border: 1px solid var(--line); background: var(--window); padding: 5px 7px; margin: 4px 0">
+        <div style="display: flex; gap: 6px; align-items: center; flex-wrap: wrap">
+          <input type="text" id="agent-skill-new-name" placeholder="技能名（小写字母/数字/中划线，如 my-skill）" style="flex: 1; min-width: 200px">
+          <input type="text" id="agent-skill-new-desc" placeholder="一句话描述（什么时候用）" style="flex: 2; min-width: 240px">
+          <button class="btn" id="agent-skill-create-save">创建</button>
+          <button class="btn ghost" id="agent-skill-create-cancel">取消</button>
+        </div>
+      </div>
+      <div id="agent-skills-list"></div>
+      <div id="agent-skill-viewbox" style="display: none">
+        <div id="agent-skill-view-head" style="display: flex; align-items: center; gap: 6px; margin-top: 6px; flex-wrap: wrap"></div>
+        <pre id="agent-skill-view"></pre>
+        <div id="agent-skill-editor" style="display: none">
+          <textarea id="agent-skill-edit-text" style="width: 100%; min-height: 180px"></textarea>
+          <div style="display: flex; gap: 8px; margin-top: 4px">
+            <button class="btn" id="agent-skill-edit-save">保存</button>
+            <button class="btn ghost" id="agent-skill-edit-cancel">取消</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="page" id="tab-workspace" data-title="GPT 工作区">
+    <div class="muted" style="margin:0 0 8px">任务来自站点 <code>workspace-gpt</code> 快照，也可从 n.novelia.cc 的 NTR ToolBox「排队GPT v2 / 加入 Daemon 队列」直投，或展开下方手工新建 daemon 原生任务（不写站点）。</div>
+    <div id="ws-status-bar" class="ws-status-bar">
+      <div class="ws-status-head">
+        <span id="ws-run-state">—</span>
+        <span class="ws-status-links">
+          <button class="btn ghost" id="ws-pool-manage">端点池（设置）→</button>
+          <a href="#settings" id="ws-auth-link">账号续期：—</a>
+        </span>
+      </div>
+      <div class="ws-status-sub muted">
+        <span id="ws-ops-info"></span>
+        <span class="ws-sep">·</span>
+        <span id="ws-crawler-info"></span>
+      </div>
+    </div>
+    <div id="ws-lanes-bar" class="ws-lanes-bar">
+      <button type="button" class="btn primary" id="ws-start-all">全部开始</button>
+      <button type="button" class="btn" id="ws-pause-all">全部暂停</button>
+      <button type="button" class="btn ghost" id="ws-add-lane">＋ 添加通道</button>
+      <span class="muted" id="ws-lanes-summary"></span>
+    </div>
+    <div id="ws-lanes-row" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+      <fieldset id="ws-lane-a" style="flex:1;min-width:340px;margin-bottom:0">
+        <legend>端点 1 · 主端点</legend>
+        <label>端点 <select id="ws-worker" aria-label="端点 1 端点"></select></label>
+        <div id="ws-subpool-0" class="ws-subpool" data-ws-subpool-lane="0" style="display:none"></div>
+        <div class="muted" id="ws-worker-info" style="margin:4px 0 6px"></div>
+        <div class="ws-actions">
+          <button class="btn primary" id="ws-start-a">开始端点 1</button>
+          <button class="btn" id="ws-pause-a">暂停端点 1</button>
+          <button class="btn" id="ws-stop-after-a" title="当前任务跑完后不再领取下一个，自动停下（不中断当前任务）">跑完即停</button>
+          <span class="muted" id="ws-lane-a-state">空闲</span>
+        </div>
+        <div id="ws-current-a" data-ws-lane-idx="0"></div>
+      </fieldset>
+      <fieldset id="ws-lane-b" style="flex:1;min-width:340px;margin-bottom:0">
+        <legend>端点 2 · 并行任务</legend>
+        <label>端点 <select id="ws-worker2" aria-label="端点 2 端点"></select></label>
+        <div id="ws-subpool-1" class="ws-subpool" data-ws-subpool-lane="1" style="display:none"></div>
+        <div class="muted" id="ws-worker2-info" style="margin:4px 0 6px"></div>
+        <div class="ws-actions">
+          <button class="btn primary" id="ws-start-b">开始端点 2</button>
+          <button class="btn" id="ws-pause-b">暂停端点 2</button>
+          <button class="btn" id="ws-stop-after-b" title="当前任务跑完后不再领取下一个，自动停下（不中断当前任务）">跑完即停</button>
+          <span class="muted" id="ws-lane-b-state">未配置端点</span>
+        </div>
+        <div id="ws-current-b" data-ws-lane-idx="1"></div>
+      </fieldset>
+    </div>
+    <fieldset id="ws-queue-block"><legend id="ws-queue-legend">daemon 工作区队列（共享 FIFO · 最多 2 个运行）</legend>
+      <div class="ws-queue-toolbar">
+        <label>筛选 <select id="ws-queue-filter" aria-label="队列筛选">
+          <option value="active">待处理 + 运行 + 失败</option>
+          <option value="all">全部</option>
+          <option value="pending">待处理 + 运行</option>
+          <option value="failed">失败</option>
+          <option value="done">已完成</option>
+          <option value="ignored">不可执行</option>
+          <option value="daemon">仅 Daemon 原生</option>
+        </select></label>
+        <label>搜索 <input type="text" id="ws-search" size="22" placeholder="筛选任务/说明/bookKey" aria-label="搜索队列"></label>
+        <button class="btn" id="ws-retry-all" title="Ctrl/Cmd + 点击 = 置顶重试">重试未完成</button>
+        <span class="muted" id="ws-queue-info"></span>
+        <span class="ws-clear-group">
+          <button class="btn ghost" id="ws-clear-done" title="删除队列内状态为已完成（done）的任务">清空已完成</button>
+          <button class="btn ghost" id="ws-clear-queue" title="删除待处理/失败/不可执行的任务（运行中不动）">清空待办/失败</button>
+          <button class="btn ghost" id="ws-clear-records" title="删除已完成的站点历史记录">清空站点记录</button>
+        </span>
+      </div>
+      <div class="ws-table-wrap"><div id="ws-queue"></div></div>
+    </fieldset>
+    <fieldset id="ws-sync-fold" class="ws-fold">
+      <legend>与站点同步与恢复</legend>
+      <details id="ws-sync-details">
+        <summary>展开同步与恢复操作 <span id="ws-sync-summary" class="muted"></span></summary>
+        <div class="ws-fold-body">
+          <div class="ws-actions">
+            <button class="btn" id="ws-fetch-new" title="请求站点页面推送一次；到达后只补抓队列里没有的任务/记录，已有行与顺序一概不动（测试车道页面应答无效，重试即可）">从站点抓取新任务</button>
+            <button class="btn" id="ws-sync-done" title="请求站点页面推送一次；到达后双向对齐完成状态：拉回站点已完成（pending/失败→已完成）+ 重发已完成行的完成写回；不打墓碑、不重排">同步已完成·双向</button>
+            <button class="btn ghost" id="ws-sync" title="请求站点页面推一次全量快照并按当前队列规则对齐">手动同步工作区</button>
+          </div>
+          <div class="ws-actions" style="margin-top:6px">
+            <button class="btn ghost" id="ws-reimport">按最近快照重新导入</button>
+            <button class="btn ghost" id="ws-revive-tombstones" title="把「站点任务已删除（同步墓碑）」的行恢复为待处理；保留章节进度，不自动开跑">恢复墓碑任务</button>
+          </div>
+          <div class="muted" style="margin-top:4px">补抓新任务只增不改；双向对齐只同步已完成状态；手动全量同步会把站点已删任务标为墓碑（可用「恢复墓碑任务」还原）。</div>
+        </div>
+      </details>
+    </fieldset>
+    <fieldset id="ws-add-fold" class="ws-fold">
+      <legend>手工新建 daemon 原生任务（不写站点）</legend>
+      <details id="ws-add-details">
+        <summary>展开手工粘贴任务串加入队列</summary>
+        <div class="ws-fold-body">
+          <label>任务串（每行一个；可写 <code>task | 说明</code>）<textarea id="ws-add-tasks" rows="3" placeholder="web/syosetu/n123?level=all&amp;startIndex=0&amp;endIndex=65536&#10;wenku/123/v1 | 第一卷"></textarea></label>
+          <label>通用说明（可选） <input type="text" id="ws-add-desc" size="30"></label>
+          <label><input type="checkbox" id="ws-add-top"> 置顶</label>
+          <button class="btn" id="ws-add-submit">加入队列</button>
+          <span class="muted" id="ws-add-info"></span>
+          <div class="muted" style="margin-top:4px">原生任务只进 daemon 队列，不写 <code>workspace-gpt</code>；不会自动开跑。local/personal 任务不可执行。</div>
+        </div>
+      </details>
+    </fieldset>
+    <fieldset id="ws-cfg-fold" class="ws-fold">
+      <legend>分段与关联上下文（仅 GPT 工作区）</legend>
+      <details id="ws-cfg-details">
+        <summary>展开调整分段与前后文参数 <span id="ws-cfg-summary" class="muted"></span></summary>
+        <div class="ws-fold-body">
+          <div class="form-row">
+            <label>分段字符数 segLength <input type="number" id="ws-seglen" min="100" max="50000"></label>
+            <label>每段最多行数 <input type="number" id="ws-seglines" min="1" max="200"></label>
+            <label>前文对照最多段数 <input type="number" id="ws-prevcount" min="0" max="20"></label>
+            <label>后文参考段数 <input type="number" id="ws-nextcount" min="0" max="20"></label>
+            <label>前文预算 prevSegLength <input type="number" id="ws-prevlen" min="0" max="100000"></label>
+          </div>
+          <div class="form-row">
+            <label><input type="checkbox" id="ws-autoimport"> 自动导入站点未完成任务（不会自动开跑）</label>
+            <button class="btn" id="ws-config-save">保存</button>
+          </div>
+          <div class="muted" style="margin-top:4px">默认 1500 字 / 20 行（普通「任务」页是 1500 字 / 30 行且受设置页「翻译上下文」控制，两者互不影响）。前文以「原文 + 译文」成对提交（0 = 不限段数），后文参考下 N 段原文（0 = 关闭），每章重置。</div>
+        </div>
+      </details>
+    </fieldset>
+    <fieldset id="ws-locks-fold" class="ws-fold">
+      <legend>运行锁（同书互斥）</legend>
+      <details id="ws-locks-details">
+        <summary>展开查看运行锁 <span class="muted" id="ws-locks-info"></span></summary>
+        <div class="ws-fold-body">
+          <div id="ws-locks" style="margin-top:4px"></div>
+          <div style="margin-top:6px"><button class="btn ghost" id="ws-clear-dead-locks" title="只清理 PID 已退出的锁与无 PID 且超过 TTL 的锁">清理死锁/过期锁</button></div>
+          <div class="muted" style="margin-top:4px">锁由 translate/glossary/check 共用；活进程的锁需要「强制清理」才会删除。</div>
+        </div>
+      </details>
+    </fieldset>
+    <fieldset id="ws-mirror-fold" class="ws-fold">
+      <legend>站点快照（workspace-gpt）</legend>
+      <details id="ws-mirror-details">
+        <summary class="muted" style="cursor:pointer">展开查看最近一次站点推送的原始快照（只读；可能与上方执行队列暂时不一致）<span id="ws-mirror-age"></span></summary>
+        <div class="ws-fold-body">
+          <div class="muted" id="ws-mirror-info" style="margin-top:6px"></div>
+          <div id="ws-mirror"></div>
+        </div>
+      </details>
+    </fieldset>
+    <div id="ws-log-modal" class="ws-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="ws-log-modal-title">
+      <div class="ws-modal-win">
+        <div class="ws-modal-head">
+          <span id="ws-log-modal-title">任务日志</span>
+          <button type="button" class="btn" id="ws-log-close" data-ws-act="close-log">关闭</button>
+        </div>
+        <div id="ws-log-modal-meta" class="ws-modal-meta"></div>
+        <div class="ws-log-toolbar">
+          <label>筛选 <select id="ws-log-filter" aria-label="日志筛选">
+            <option value="all">全部事件</option>
+            <option value="chapter">仅章节与运行</option>
+            <option value="warn">仅警告与错误</option>
+          </select></label>
+          <label>视图 <select id="ws-log-view" aria-label="日志视图">
+            <option value="stream">实时流</option>
+            <option value="chapter">按章折叠</option>
+          </select></label>
+          <button type="button" class="btn ghost" data-ws-log-act="expand-all">展开全部详情</button>
+          <button type="button" class="btn ghost" data-ws-log-act="collapse-all">收起全部详情</button>
+          <button type="button" class="btn ghost" data-ws-log-act="copy">复制日志</button>
+          <span class="muted" id="ws-log-count"></span>
+        </div>
+        <div id="ws-job-log" class="ws-job-log-body"></div>
+      </div>
+    </div>
+    <div id="ws-preview-modal" class="ws-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="ws-preview-title">
+      <div class="ws-modal-win ws-preview-win">
+        <div class="ws-modal-head">
+          <span id="ws-preview-title">译文预览</span>
+          <button type="button" class="btn" id="ws-preview-close" data-ws-preview-act="close">关闭</button>
+        </div>
+        <div id="ws-preview-meta" class="ws-modal-meta"></div>
+        <div class="ws-preview-tabs" role="tablist">
+          <button type="button" class="ws-preview-tab active" data-ws-preview-tab="site" role="tab">站点双语对照</button>
+          <button type="button" class="ws-preview-tab" data-ws-preview-tab="draft" role="tab">实时分段草稿 <span id="ws-preview-draft-badge"></span></button>
+          <button type="button" class="ws-preview-tab" data-ws-preview-tab="dryrun" role="tab">试译前 N 段</button>
+        </div>
+        <div class="ws-log-toolbar">
+          <label>状态 <select id="ws-preview-filter" aria-label="章节状态筛选">
+            <option value="all">全部章节</option>
+            <option value="translated">已有译文</option>
+            <option value="untranslated">未翻译</option>
+            <option value="retries">有重试记录</option>
+            <option value="draft">有本地草稿</option>
+          </select></label>
+          <label>章节 <select id="ws-preview-chapter" aria-label="选择章节"></select></label>
+          <button type="button" class="btn ghost" id="ws-preview-refresh" data-ws-preview-act="refresh">刷新</button>
+          <span id="ws-preview-dryrun-bar" style="display:none;align-items:center;gap:6px">
+            <label>前 <input type="number" id="ws-preview-dryrun-n" min="1" max="5" value="2" style="width:52px"> 段</label>
+            <button type="button" class="btn primary" id="ws-preview-dryrun-go" data-ws-preview-act="dryrun">开始试译（不上传）</button>
+          </span>
+          <span class="muted" id="ws-preview-count"></span>
+        </div>
+        <div id="ws-preview-body" class="ws-job-log-body"></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="page" id="tab-books" data-title="项目">
+    <fieldset><legend>登记新项目（书 URL）</legend>
+      <label>URL <input type="text" id="book-url" size="52" placeholder="https://n.novelia.cc/novel/syosetu/nXXXXxx"></label>
+      <button class="btn" id="book-add">登记</button>
+    </fieldset>
+    <fieldset><legend>项目列表（点卡片展开详情：进度 / 警告 / 术语提案 / 术语快照）</legend><div id="books-table"></div></fieldset>
+  </div>
+
+  <div class="page" id="tab-review" data-title="审校">
+    <div class="muted" style="margin-bottom:8px">审校提案（修句队列，本地存储，不写站点）：核对上下文与行内差异、可改新译、驳回或恢复；站点译文只在点「应用」后才写入。原文变化或旧译被改过的提案会标为失效，需重新提案。</div>
+    <fieldset><legend>筛选与操作</legend>
+      <div class="rv-toolbar">
+        <label>书 <select id="rv-book"><option value="">全部</option></select></label>
+        <label>状态 <select id="rv-state">
+          <option value="pending">待审</option><option value="applied">已应用</option>
+          <option value="rejected">已驳回</option><option value="stale">失效</option>
+          <option value="failed">失败</option><option value="superseded">被取代</option>
+          <option value="all">全部</option></select></label>
+        <label>来源 <select id="rv-source"><option value="">全部</option><option value="agent">助手</option><option value="check">质检</option><option value="manual">手工</option></select></label>
+        <label>关键词 <input type="text" id="rv-q" size="18" placeholder="旧译/新译/章节 id"></label>
+        <span class="spacer"></span>
+        <label><input type="checkbox" id="rv-select-all"> 全选</label>
+        <button class="btn" id="rv-reject">驳回选中</button>
+        <button class="btn" id="rv-reopen">重新待审</button>
+        <button class="btn primary" id="rv-apply">应用选中（0）</button>
+        <button class="btn" id="rv-refresh">刷新</button>
+      </div>
+      <div class="muted" id="rv-info">—</div>
+    </fieldset>
+    <fieldset><legend>审校提案列表</legend>
+      <div class="rv-table-wrap" id="rv-table-wrap"><table id="rv-table"><thead><tr>
+        <th></th><th>书</th><th>章节</th><th>行</th><th>旧译</th><th>新译</th><th>来源</th><th>状态</th><th>时间</th>
+      </tr></thead><tbody id="rv-tbody"></tbody></table></div>
+      <div class="muted" id="rv-more" style="display:none;margin-top:4px"></div>
+    </fieldset>
+    <div id="rv-detail"></div>
+  </div>
+
+  <div class="page" id="tab-rules" data-title="规则">
+    <fieldset><legend>内置保护预设（text_preserve · 对齐 LG 预设库；base 恒用，其余按需叠加）</legend>
+      <label>预设层 <select id="preset-select"><option value="base">base</option></select></label>
+      <button class="btn ghost" id="preset-save">保存预设</button>
+      <span class="ws-badge warn" id="preset-dirty-badge" style="display:none">* 未保存</span>
+      <div class="muted" id="preset-hint" style="margin-top:4px"></div>
+    </fieldset>
+    <fieldset><legend>预处理/后处理规则（priority 升序执行）</legend>
+      <div>
+        <label>类型 <select id="rule-kind"><option value="post_replacement">后替换 (post_replacement)</option><option value="pre_replacement">前替换 (pre_replacement)</option><option value="text_preserve">保护 (text_preserve)</option></select></label>
+        <label>匹配 <input type="text" id="rule-pattern" size="28"></label>
+        <label>替换 <input type="text" id="rule-replacement" size="20"></label>
+        <label><input type="checkbox" id="rule-regex"> 正则</label>
+        <label><input type="checkbox" id="rule-cs"> 大小写敏感</label>
+        <label>优先级 <input type="number" id="rule-priority" value="100" min="0"></label>
+        <label>作用域 <select id="rule-scope"><option value="project">当前项目</option><option value="global">全局（所有项目）</option></select></label>
+        <button class="btn" id="rule-add">添加</button>
+      </div>
+      <div id="rules-table" style="margin-top:10px"></div>
+    </fieldset>
+  </div>
+
+  <div class="page" id="tab-prompts" data-title="提示词">
+    <div class="muted" style="margin:0 0 8px">按作用域分三层管理：全局 Skill（助手技能包）、全局/单书记忆（自动注入助手系统提示）、全局/单书提示词覆盖（翻译系统与思考模板）。</div>
+    <fieldset id="prompts-skills-scope"><legend>1. 全局 Skill（所有项目与会话共用）</legend>
+      <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:6px">
+        <span class="muted">内置技能只读；用户技能可查看、编辑多文件、新建与删除。</span>
+        <span style="flex:1"></span>
+        <button class="btn ghost" id="pm-skill-new">＋ 新建用户技能</button>
+        <button class="btn ghost" id="pm-skills-refresh">刷新技能</button>
+      </div>
+      <div id="pm-skill-create" style="display:none;border:1px solid var(--line);background:var(--window);padding:6px;margin-bottom:6px">
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+          <input type="text" id="pm-skill-new-name" placeholder="技能名（小写字母/数字/中划线）" style="flex:1;min-width:180px">
+          <input type="text" id="pm-skill-new-desc" placeholder="一句话描述" style="flex:2;min-width:220px">
+          <button class="btn" id="pm-skill-create-save">创建</button>
+          <button class="btn ghost" id="pm-skill-create-cancel">取消</button>
+        </div>
+      </div>
+      <div id="pm-skills-list" class="skillspanel"></div>
+      <div id="pm-skill-viewbox" style="display:none;margin-top:6px;border:1px solid var(--line);background:var(--window);padding:6px">
+        <div id="pm-skill-view-head" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:4px"></div>
+        <pre id="pm-skill-view" style="max-height:220px;overflow:auto;margin:0"></pre>
+        <div id="pm-skill-editor" style="display:none">
+          <textarea id="pm-skill-edit-text" style="min-height:160px"></textarea>
+          <div style="display:flex;gap:6px;margin-top:4px">
+            <button class="btn primary" id="pm-skill-edit-save">保存文件</button>
+            <button class="btn ghost" id="pm-skill-edit-cancel">取消</button>
+          </div>
+        </div>
+      </div>
+    </fieldset>
+
+    <fieldset id="prompts-memory-scope"><legend>2. 全局 / 单书记忆（最多保存 32768 字，单块注入上限 8000 字）</legend>
+      <div class="mem-grid">
+        <div class="mem-box">
+          <div style="display:flex;align-items:center;gap:6px;margin-bottom:4px"><b>全局记忆</b><span class="muted" id="mem-global-meta"></span><span class="muted" id="mem-global-count" style="margin-left:auto">0 / 8000 字</span></div>
+          <textarea id="mem-global-text" rows="4" placeholder="记录跨项目通用偏好、术语规范、审校习惯…"></textarea>
+          <div style="display:flex;gap:6px;margin-top:4px">
+            <button class="btn primary" id="mem-global-save">保存全局记忆</button>
+            <button class="btn ghost" id="mem-global-clear">清空全局记忆</button>
+          </div>
+        </div>
+        <div class="mem-box">
+          <div style="display:flex;align-items:center;gap:6px;margin-bottom:4px"><b>单书记忆</b><span class="muted" id="mem-book-label"></span><span class="muted" id="mem-book-count" style="margin-left:auto">0 / 8000 字</span></div>
+          <textarea id="mem-book-text" rows="4" placeholder="记录当前项目的人名译法、文风、剧情注意事项…"></textarea>
+          <div style="display:flex;gap:6px;margin-top:4px">
+            <button class="btn primary" id="mem-book-save">保存本书记忆</button>
+            <button class="btn ghost" id="mem-book-clear">清空本书记忆</button>
+          </div>
+        </div>
+      </div>
+    </fieldset>
+
+    <fieldset id="prompts-override-scope"><legend>3. 全局 / 单书提示词覆盖（base 必须含 {format_rules}；空槽=回退）</legend>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:6px">
+        <label>作用域 <select id="prompt-scope">
+          <option value="global">全局默认覆盖（所有项目共用）</option>
+          <option value="project">当前项目覆盖</option>
+        </select></label>
+        <span class="muted" id="prompt-scope-info"></span>
+      </div>
+      <div id="prompt-fields"></div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px">
+        <button class="btn primary" id="prompt-save">保存模板覆盖</button>
+        <button class="btn ghost" id="prompt-clear">清除全部覆盖（回退默认）</button>
+      </div>
+      <div class="muted" id="prompt-hint" style="margin-top:6px"></div>
+    </fieldset>
+  </div>
+
+  <div class="page" id="tab-settings" data-title="设置">
+    <div id="settings-subtabs" class="settings-subtabs" role="tablist" aria-label="设置分组">
+      <button type="button" class="settings-tab active" role="tab" aria-selected="true" data-stab="site">站点与网络<span class="stab-dirty" data-stab-dirty="site"></span></button>
+      <button type="button" class="settings-tab" role="tab" aria-selected="false" data-stab="pool">端点与模型<span class="stab-dirty" data-stab-dirty="pool"></span></button>
+      <button type="button" class="settings-tab" role="tab" aria-selected="false" data-stab="behavior">翻译与助手行为<span class="stab-dirty" data-stab-dirty="behavior"></span></button>
+      <button type="button" class="settings-tab" role="tab" aria-selected="false" data-stab="service">本地服务<span class="stab-dirty" data-stab-dirty="service"></span></button>
+    </div>
+
+    <div class="settings-panel active" data-spanel="site">
+      <fieldset id="proxy-block"><legend>网络代理（出网 · 站点与模型接口统一走代理；保存后立即生效）</legend>
+        <div class="form-row">
+          <label><input type="checkbox" id="proxy-enable"> 启用代理</label>
+          <label>代理地址 <input type="text" id="proxy-url" size="36" placeholder="http://127.0.0.1:6789"></label>
+          <label>直连列表 <input type="text" id="proxy-noproxy" size="34" placeholder="127.0.0.1,localhost,::1"></label>
+        </div>
+        <div class="form-row">
+          <label><input type="checkbox" id="proxy-curlfallback" checked> undici 传输失败时回落 curl 子进程重发（默认开）</label>
+          <button class="btn" id="proxy-save">保存代理设置</button>
+          <button class="btn ghost" id="proxy-test">测试（对比直连 / 代理）</button>
+        </div>
+        <div class="muted" style="margin-top:4px">仅支持 http/https 代理，不支持 SOCKS5；直连列表内主机（含本机回环）不经代理。工作区脚本出网同样走此代理。</div>
+        <div class="muted" id="proxy-info" style="margin-top:4px"></div>
+        <div class="muted" id="proxy-test-result" style="margin-top:2px"></div>
+      </fieldset>
+
+      <fieldset id="site-auth-block"><legend>站点账号与凭据</legend>
+        <div class="settings-status-line" id="cred">token：未同步</div>
+        <div id="auth-block" style="border:1px solid var(--line);background:var(--window);padding:8px;margin-bottom:8px">
+          <div><b>推荐：自动续期（用户名密码 → auth.novelia.cc）</b> <span class="muted" id="auth-state-badge"></span></div>
+          <div class="form-row" style="margin-top:4px">
+            <label>用户名 <input type="text" id="auth-username" size="24" autocomplete="username"></label>
+            <label>密码 <input type="password" id="auth-password" size="24" autocomplete="current-password" placeholder="留空 = 不修改"></label>
+            <label><input type="checkbox" id="auth-auto"> 自动续期（每 15 分钟检查，到期前 20 分钟刷新）</label>
+          </div>
+          <div class="form-row">
+            <button class="btn primary" id="auth-login">保存并登录</button>
+            <button class="btn ghost" id="auth-refresh">立即刷新</button>
+            <button class="btn ghost" id="auth-clear">清除凭据</button>
+          </div>
+          <div class="muted" id="auth-info" style="margin-top:4px"></div>
+          <div class="muted">密码与 refresh cookie 用本机 AES-256-GCM 加密保存（daemon/.auth-key）；页面不回显密钥。</div>
+        </div>
+        <div class="settings-subbox">
+          <div class="form-row">
+            <button class="btn" id="token-sync">从站点同步</button>
+            <span class="muted" id="token-sync-hint">从站点页面（油猴）取当前 token（只刷新凭据，不改端点池）；需站点页面开着且已登录</span>
+          </div>
+          <div class="form-row">
+            <label>手工 token <input type="password" id="set-token" size="40" placeholder="或手工粘贴站点 token（只写不回显）"></label>
+            <button class="btn ghost" id="token-save">保存 token</button>
+          </div>
+        </div>
+      </fieldset>
+
+      <fieldset id="site-conn-block"><legend>站点连接与爬虫</legend>
+        <div class="form-row">
+          <label>origin <input type="text" id="set-origin" size="36"></label>
+          <label>站点请求重试 <input type="number" id="site-retries" min="0" max="8" size="3" style="width:56px"></label>
+          <button class="btn" id="site-conn-save">保存站点连接</button>
+        </div>
+        <div class="muted" id="site-retries-info" style="margin-top:4px"></div>
+        <details id="crawler-details" class="settings-fold" style="margin-top:8px">
+          <summary>浏览器爬虫（工作区 useBrowserCrawler） <span id="crawler-summary" class="muted"></span></summary>
+          <div class="ws-fold-body">
+            <div class="form-row">
+              <label>crawler 模块 <input type="text" id="crawler-path" size="50" placeholder="留空 = 自动探测 auto-novel/packages/crawler/dist/index.js"></label>
+              <label>传输 <select id="crawler-transport">
+                <option value="auto">auto（有 Addon 走浏览器）</option>
+                <option value="direct">direct（Node 直连/代理）</option>
+                <option value="browser">browser（必须 Addon）</option>
+              </select></label>
+            </div>
+            <div class="form-row">
+              <button class="btn" id="crawler-save">保存并加载</button>
+              <button class="btn ghost" id="crawler-reload">重新加载</button>
+            </div>
+            <div class="muted" id="crawler-info" style="margin-top:4px"></div>
+            <div class="muted">解析器来自本机 auto-novel 的 crawler 包（GPL，不入本库），只做动态 import；加载不到时回退站点服务端同步（chapter-task?sync=true）。</div>
+          </div>
+        </details>
+      </fieldset>
+    </div>
+
+    <div class="settings-panel" data-spanel="pool">
+      <fieldset id="pool-block"><legend>端点池（每行一个端点 / 模型 / Key；保存后立即生效）</legend>
+        <div id="pool-list"></div>
+        <div class="muted" id="pool-empty">还没有端点。可点「＋ 空端点」手工添加，或展开下方「批量添加端点」。</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:6px">
+          <button class="btn ghost" id="pool-add">＋ 空端点</button>
+          <button class="btn primary" id="pool-save">保存端点池</button>
+          <button class="btn ghost" id="pool-discard" style="display:none">放弃修改</button>
+          <span id="pool-dirty-badge" class="pool-dirty-badge" style="display:none">有未保存修改</span>
+          <button class="btn ghost" id="pool-import-workers">从站点导入翻译器</button>
+          <span class="muted" id="pool-import-hint"></span>
+        </div>
+        <details id="pool-bulk-details" class="settings-fold" style="margin-top:8px">
+          <summary>＋ 批量添加端点（模型 × Key 组合）</summary>
+          <div id="pool-bulk" style="margin-top:6px">
+            <div class="muted" style="margin-bottom:6px">批量添加：模型 × Key 笛卡尔积，每个组合生成一个端点（接口格式可在卡片内逐个微调）。</div>
+            <div class="form-row">
+              <label>接口格式 <select id="bulk-profile" aria-label="批量添加接口格式"></select></label>
+              <label>API端点 <input type="text" id="bulk-endpoint" size="34" placeholder="按接口格式自动填默认端点"></label>
+            </div>
+            <div style="display:flex;gap:8px;margin-top:6px;flex-wrap:wrap">
+              <label style="flex:1 1 200px">模型（每行一个）<textarea id="bulk-models" rows="2" placeholder="deepseek-chat&#10;gpt-5"></textarea></label>
+              <label style="flex:1 1 200px">Key（每行一个）<textarea id="bulk-keys" rows="2" placeholder="sk-xxxx&#10;sk-yyyy"></textarea></label>
+            </div>
+            <div class="form-row" style="margin-top:6px">
+              <button class="btn" id="pool-bulk-add">生成端点</button>
+              <label><input type="checkbox" id="bulk-autotest"> 生成后逐个自动测试连通性</label>
+              <span class="muted" id="bulk-hint"></span>
+            </div>
+          </div>
+        </details>
+        <div class="muted" style="margin-top:6px">key 留空 = 保持原值（明文不出本机）。停用 = 不进入下拉与调度池；站点自动同步只刷新凭据，不再覆盖端点池。</div>
+      </fieldset>
+
+      <div class="settings-two-col">
+        <fieldset id="translate-cfg-block"><legend>翻译设置（端点 / 调度与限流）</legend>
+          <div class="form-row"><label>翻译端点 <select id="llm-worker" aria-label="翻译端点"></select></label></div>
+          <div class="form-row">
+            <label>并发上限 maxInFlight <input type="number" id="llm-max" min="0"></label>
+            <label>RPM <input type="number" id="llm-rpm" min="0"></label>
+          </div>
+          <div class="form-row">
+            <label>传输重试 <input type="number" id="llm-retries" min="0"></label>
+            <label>提示词上限(字符) <input type="number" id="llm-prompt" min="1000"></label>
+          </div>
+          <div class="form-row">
+            <label><input type="checkbox" id="llm-strict"> 超限直接失败（strictPrompt）</label>
+            <button class="btn" id="settings-save">保存翻译设置</button>
+          </div>
+          <div class="muted">也作为 GPT 工作区端点 1 默认值。并发填 0 = 自动伸缩（起步 4，连续成功 +1，429/503 减半，上限 16）；单线程建议填 1。</div>
+        </fieldset>
+
+        <fieldset id="agent-cfg-block"><legend>Agent 设置（端点 / 调度与限流）</legend>
+          <div class="form-row"><label>Agent 端点 <select id="ag-worker" aria-label="Agent 端点"></select></label></div>
+          <div class="form-row">
+            <label>并发上限 maxInFlight <input type="number" id="ag-max" min="0"></label>
+            <label>RPM <input type="number" id="ag-rpm" min="0"></label>
+          </div>
+          <div class="form-row">
+            <label>传输重试 <input type="number" id="ag-retries" min="0"></label>
+            <label>提示词上限(字符) <input type="number" id="ag-prompt" min="1000"></label>
+          </div>
+          <div class="form-row">
+            <label><input type="checkbox" id="ag-strict"> 超限直接失败（strictPrompt）</label>
+            <button class="btn" id="ag-llm-save">保存 Agent 设置</button>
+          </div>
+          <div class="muted">同时用于助手会话与术语管线，调度额度与翻译设置独立。并发填 0 = 自动伸缩（起步 4，429/503 减半，上限 16）。</div>
+        </fieldset>
+      </div>
+    </div>
+
+    <div class="settings-panel" data-spanel="behavior">
+      <fieldset id="tx-ctx-block"><legend>普通「任务」页翻译上下文（仅作用于「任务」页，不影响 GPT 工作区）</legend>
+        <div class="form-row">
+          <label>参考上文行数 <input type="number" id="tx-ctx-before" min="0" max="20"></label>
+          <label>参考下文行数 <input type="number" id="tx-ctx-after" min="0" max="20"></label>
+          <button class="btn" id="tx-ctx-save">保存翻译上下文</button>
+          <button class="btn ghost" type="button" id="tx-ctx-goto-ws">去 GPT 工作区调分段与前后文 →</button>
+        </div>
+        <div class="muted" id="tx-ctx-info">填 0 = 关闭（与旧行为逐字一致）。</div>
+      </fieldset>
+
+      <fieldset id="agent-budget-block"><legend>助手参数（审批 / 步数 / 上下文预算）</legend>
+        <div class="form-row">
+          <label><input type="checkbox" id="ag-auto-mode"> 自动批准写入（auto；默认 manual 逐次审批）</label>
+          <label><input type="checkbox" id="ag-ask-default"> 追问超时默认选第一项（关闭 = 超时取消该次追问）</label>
+        </div>
+        <div class="form-row">
+          <label>单轮步数上限 maxSteps <input type="number" id="ag-steps" min="1"></label>
+          <label>工具结果截断(字符) <input type="number" id="ag-toolmax" min="500"></label>
+        </div>
+        <div class="form-row">
+          <label>上下文上限 <input type="number" id="ag-ctx" min="1024"></label>
+          <label>压缩阈值 <input type="number" id="ag-compact" min="1024"></label>
+          <label>保留最近消息 <input type="number" id="ag-keep" min="2"></label>
+          <button class="btn" id="agent-budget-save">保存助手参数</button>
+        </div>
+        <div class="muted">超压缩阈值时旧对话摘要化；审批模式也可在「助手」页顶部切换。追问超时（默认 300 秒）到点后按默认项继续，无人值守也能自推进。</div>
+      </fieldset>
+    </div>
+
+    <div class="settings-panel" data-spanel="service">
+      <div class="muted" style="margin:0 0 8px">以下为本机监听与全局基础项；普通翻译/助手/工作区配置已在前三个分组。规则与提示词支持按项目覆盖，见「规则」「提示词」页。</div>
+      <fieldset id="conn-block"><legend>连接（端口 / 跨域白名单 / 上次同步）</legend>
+        <div class="form-row">
+          <label>默认端口（重启生效） <input type="number" id="conn-port" min="1" max="65535"></label>
+          <button class="btn" id="conn-save">保存连接设置</button>
+        </div>
+        <div style="margin-top:6px"><label>跨域白名单附加条目（每行一个 hostname 或 origin；内置默认 n.novelia.cc / 127.0.0.1 / localhost 不可移除）</label></div>
+        <textarea id="conn-origins" style="min-height:64px" placeholder="例：novelia.cc 或 https://mirror.example.com"></textarea>
+        <div class="muted" id="conn-info" style="margin-top:6px"></div>
+      </fieldset>
+    </div>
+  </div>
+
+  <div class="page" id="tab-jobs" data-title="任务">
+    <fieldset><legend>派发任务</legend>
+      <label>书 <select id="job-book"></select></label>
+      <label>任务 <select id="job-kind"><option value="translate">翻译 (translate)</option><option value="glossary">术语管线 (glossary)</option><option value="check">质检 (check)</option></select></label>
+      <label id="job-level-wrap">档位 <select id="job-level"><option value="expire">过期重翻 (expire)</option><option value="normal">常规补翻 (normal)</option><option value="all">全部重翻 (all)</option></select></label>
+      <label id="job-max-wrap">限章数 <input type="number" id="job-max" value="0" min="0"></label>
+      <label id="job-propose-wrap" style="display:none"><input type="checkbox" id="job-propose"> 质检出术语提案</label>
+      <button class="btn" id="job-run">加入队列</button>
+      <div class="muted">队列串行执行；激活「任务」页时若队列有运行中/排队项每 3 秒自动刷新，完整进度也在「状态」页可见。</div>
+    </fieldset>
+    <fieldset><legend>运行队列（最近 20）</legend><div id="queue"></div></fieldset>
+    <fieldset><legend>最近 run（SQLite）</legend><div id="runs"></div></fieldset>
+  </div>
+
+  <div class="page" id="tab-status" data-title="状态">
+    <fieldset><legend>运行概览</legend>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:6px">
+        <button type="button" class="btn" id="status-refresh">刷新状态</button>
+        <label><input type="checkbox" id="status-autorefresh"> 5s 自动刷新</label>
+        <span class="muted" id="status-updated-at"></span>
+      </div>
+      <div id="status-box"></div>
+    </fieldset>
+  </div>
+
+    </div>
+  </div>
+</div>
+<div id="toast"></div>

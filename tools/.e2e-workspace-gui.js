@@ -20,17 +20,33 @@ try {
   check('侧栏有「GPT 工作区」入口', !!nav, nav && nav.textContent);
   nav.click();
   check('工作区页激活', await waitFor(() => $('tab-workspace').classList.contains('active'), 1000));
-  check('页面包含两张端点卡/队列/快照/分段设置（含端点 2 与前后文段数）', !!( $('ws-lane-a') && $('ws-lane-b') && $('ws-start-a') && $('ws-start-b') && $('ws-pause-a') && $('ws-pause-b') && $('ws-current-a') && $('ws-current-b') && $('ws-queue') && $('ws-mirror') && $('ws-seglen') && $('ws-seglines') && $('ws-prevlen') && $('ws-autoimport') && $('ws-worker2') && $('ws-prevcount') && $('ws-nextcount')), null);
+  check('端点控制卡位于工作区队列上方（先控后队）',
+    !!$('ws-lane-a') && !!$('ws-queue') && (($('ws-lane-a').compareDocumentPosition($('ws-queue')) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0), null);
+  check('页面包含两张端点卡/队列/快照/分段设置（无常驻任务日志空框）', !!( $('ws-lane-a') && $('ws-lane-b') && $('ws-start-a') && $('ws-start-b') && $('ws-pause-a') && $('ws-pause-b') && $('ws-current-a') && $('ws-current-b') && $('ws-queue') && $('ws-mirror') && $('ws-seglen') && $('ws-seglines') && $('ws-prevlen') && $('ws-autoimport') && $('ws-worker2') && $('ws-prevcount') && $('ws-nextcount') && $('ws-log-modal') && !document.querySelector('.ws-job-log-box') && !$('ws-log-modal').classList.contains('open')), null);
   check('不再有「已停止站点 worker」勾选', !$('ws-confirm'), null);
   check('端点 2 未配置时自己的开始按钮禁用', await waitFor(() => $('ws-start-b').disabled === true && $('ws-lane-b-state').textContent.includes('未配置'), 4000), [$('ws-start-b').disabled, $('ws-lane-b-state').textContent]);
   const mirrorDetails = $('ws-mirror-details');
-  check('站点快照默认折叠', !!mirrorDetails && mirrorDetails.open === false, mirrorDetails && mirrorDetails.open);
+  check('底部 5 个低频折叠区（同步/原生新建/分段参数/运行锁/站点快照）默认全部收起',
+    ['ws-sync-details', 'ws-add-details', 'ws-cfg-details', 'ws-locks-details', 'ws-mirror-details']
+      .every((id) => !!$(id) && $(id).open === false), null);
   check('站点快照标题/只读说明', !!$('ws-mirror-fold') && $('ws-mirror-fold').textContent.includes('站点快照') && $('ws-mirror-fold').textContent.includes('只读'), $('ws-mirror-fold') && $('ws-mirror-fold').textContent.slice(0, 120));
-  check('默认分段 1500 字 / 20 行 / 前文预算 3000 / 前 2 后 1', await waitFor(() => String($('ws-seglen').value) === '1500' && String($('ws-seglines').value) === '20' && String($('ws-prevlen').value) === '3000' && String($('ws-prevcount').value) === '2' && String($('ws-nextcount').value) === '1', 4000), [$('ws-seglen').value, $('ws-seglines').value, $('ws-prevlen').value, $('ws-prevcount').value, $('ws-nextcount').value]);
+  check('默认分段 1500 字 / 20 行 / 前文预算 3000 / 前 2 后 1（摘要可见）',
+    await waitFor(() => String($('ws-seglen').value) === '1500' && String($('ws-seglines').value) === '20' && String($('ws-prevlen').value) === '3000' && String($('ws-prevcount').value) === '2' && String($('ws-nextcount').value) === '1' && $('ws-cfg-summary').textContent.includes('1500 字 / 20 行'), 4000),
+    [$('ws-seglen').value, $('ws-seglines').value, $('ws-cfg-summary').textContent]);
 
-  // 1b) 端点池已并入设置页：工作区页只留跳转按钮
+  // 1b) 端点池已并入设置页：工作区页跳设置页对应子标签
   check('工作区页不再有只读端点折叠块', !$('ws-pool-fold') && !$('ws-pool'), null);
   check('工作区页有「端点池（设置）→」入口与账号续期入口', !!$('ws-pool-manage') && !!$('ws-auth-link'), null);
+  $('ws-pool-manage').click();
+  check('点「端点池（设置）→」直达设置页「端点与模型」子标签',
+    await waitFor(() => $('tab-settings').classList.contains('active') && document.querySelector('#settings-subtabs .settings-tab[data-stab="pool"]').classList.contains('active'), 1500));
+  nav.click();
+  await waitFor(() => $('tab-workspace').classList.contains('active'), 1000);
+  $('ws-auth-link').click();
+  check('点「账号续期」直达设置页「站点与网络」子标签',
+    await waitFor(() => $('tab-settings').classList.contains('active') && document.querySelector('#settings-subtabs .settings-tab[data-stab="site"]').classList.contains('active'), 1500));
+  nav.click();
+  await waitFor(() => $('tab-workspace').classList.contains('active'), 1000);
   check('队列工具条有筛选/清空/条数信息（无分页）', !!$('ws-queue-filter') && !!$('ws-clear-queue') && !!$('ws-clear-records') && !!$('ws-queue-info'), null);
   check('有 daemon 原生任务表单与运行锁面板', !!$('ws-add-tasks') && !!$('ws-add-submit') && !!$('ws-add-desc') && !!$('ws-add-top') && !!$('ws-locks') && !!$('ws-clear-dead-locks'), null);
   check('队列筛选含「仅 Daemon 原生」', Array.from($('ws-queue-filter').options).some((o) => o.value === 'daemon'), Array.from($('ws-queue-filter').options).map((o) => o.value));
@@ -79,7 +95,11 @@ try {
   check('设置页有账号自动续期与爬虫配置', !!$('auth-username') && !!$('auth-password') && !!$('auth-login') && !!$('crawler-path') && !!$('crawler-transport'), null);
   check('账号续期块在「站点与凭据」最上面', !!$('auth-block') && $('auth-block').compareDocumentPosition($('set-origin')) === Node.DOCUMENT_POSITION_FOLLOWING, null);
 
-  // 2c) 控制台新建 daemon 原生任务（origin=daemon / 不写站点 / 筛选）
+  // 2c) 控制台新建 daemon 原生任务（展开折叠区 → 提交 / 不写站点 / 筛选）
+  if ($('ws-add-details') && !$('ws-add-details').open) $('ws-add-details').querySelector('summary').click();
+  if ($('ws-locks-details') && !$('ws-locks-details').open) $('ws-locks-details').querySelector('summary').click();
+  if ($('ws-cfg-details') && !$('ws-cfg-details').open) $('ws-cfg-details').querySelector('summary').click();
+  if ($('ws-sync-details') && !$('ws-sync-details').open) $('ws-sync-details').querySelector('summary').click();
   const NATIVE = 'web/mock/gui-native?level=all&startIndex=0&endIndex=2';
   $('ws-add-tasks').value = NATIVE + ' | 控制台原生\nlocal/not-runnable';
   $('ws-add-desc').value = '';
@@ -182,7 +202,7 @@ try {
     window.fetch = realFetch;
   }
   renderWsLocks(realRenderState);
-  check('锁面板恢复真实空态', $('ws-locks').textContent.includes('没有运行中的书锁') || $('ws-locks').textContent.includes('当前没有书锁') || $('ws-locks-info').textContent.includes('没有书锁'), $('ws-locks').textContent.slice(0, 80));
+  check('锁面板恢复真实空态', $('ws-locks').textContent.includes('没有运行中的书锁') || $('ws-locks').textContent.includes('当前没有书锁') || $('ws-locks-info').textContent.includes('没有书锁'), [$('ws-locks').textContent.slice(0, 80), $('ws-locks-info').textContent]);
 
   // 3) 两端点各自启停：队列先留到后面的删除用例，这里只验证按钮契约
   check('两张卡各自有开始/暂停按钮与状态行', !!$('ws-lane-a-state') && !!$('ws-lane-b-state') && !$('ws-start-a').disabled, [$('ws-lane-a-state').textContent, $('ws-lane-b-state').textContent]);
@@ -236,12 +256,14 @@ try {
   check('队列行有拖拽手柄', !!document.querySelector('#ws-queue .ws-drag[data-ws-drag]'), null);
   const logsBtn = document.querySelector('#ws-queue tr[data-ws-task="' + TASK + '"] button[data-ws-act="logs"]');
   if (logsBtn) logsBtn.click();
-  check('点「日志」打开任务日志面板', await waitFor(() => $('ws-job-log').textContent.includes(TASK), 1500), $('ws-job-log').textContent.slice(0, 160));
-  const closeLog = document.querySelector('#ws-job-log button[data-ws-act="close-log"]');
-  check('日志面板有关闭按钮', !!closeLog, null);
+  check('点「日志」弹出日志浮层并填充任务内容',
+    await waitFor(() => $('ws-log-modal').classList.contains('open') && $('ws-log-modal-title').textContent.includes('GUI 烟测') && $('ws-log-modal-meta').textContent.includes(TASK) && $('ws-job-log').textContent.includes('暂无日志'), 1500),
+    [$('ws-log-modal').className, $('ws-log-modal-meta').textContent.slice(0, 80), $('ws-job-log').textContent.slice(0, 80)]);
+  const closeLog = document.querySelector('#ws-log-modal button[data-ws-act="close-log"]');
+  check('日志浮层有关闭按钮', !!closeLog, null);
   if (closeLog) closeLog.click();
-  await sleep(300);
-  check('关闭后回到空态提示', $('ws-job-log').textContent.includes('点队列行的「日志」'), $('ws-job-log').textContent.slice(0, 80));
+  await sleep(250);
+  check('关闭浮层后隐藏且清空正文', !$('ws-log-modal').classList.contains('open') && $('ws-job-log').innerHTML === '', [$('ws-log-modal').className, $('ws-job-log').innerHTML.length]);
   // 轮询会重绘队列：每次操作前重新取按钮，避免点到已脱离 DOM 的旧节点
   const freshMove = document.querySelector('#ws-queue tr[data-ws-task="' + TASK + '"] button[data-ws-act="move-bottom"]');
   check('重绘后仍能取到置底按钮', !!freshMove, null);
@@ -327,7 +349,10 @@ try {
     agent: { llm: { workerId: 'gui-w0' } },
   });
   document.querySelector('#side-nav button[data-tab="settings"]').click();
-  await sleep(1200);
+  await sleep(800);
+  const poolTabBtn2 = document.querySelector('#settings-subtabs .settings-tab[data-stab="pool"]');
+  if (poolTabBtn2) poolTabBtn2.click();
+  await sleep(600);
   const poolBox = $('pool-list');
   const poolModel = () => { const el = poolBox.querySelector('[data-f="model"]'); return el ? el.value : ''; };
   check('设置页端点卡片渲染出 id/协议/统计/角色', await waitFor(() => poolBox.textContent.includes('gui-w0') && poolBox.textContent.includes('anthropic-messages') && poolBox.textContent.includes('翻译 + Agent') && poolBox.textContent.includes('请求 0'), 4000), poolBox.textContent.slice(0, 220));
@@ -370,6 +395,183 @@ try {
   check('启用端点 2 后并发上限从 1 提到 2', stPar.settings.llm.maxInFlight === 2, stPar.settings.llm && stPar.settings.llm.maxInFlight);
   await postJson('/workspace/config', { secondaryWorkerId: '' });
   await postJson('/settings', { workerOff: { 'gui-w0': false } });
+
+  // 7c) 拖拽防重绘 / 批量清空 confirm vs 单行无 confirm / 「跑完即停」双向切换
+  {
+    const D1 = 'web/mock/gui-drag-1?level=all&startIndex=0&endIndex=1';
+    const D2 = 'web/mock/gui-drag-2?level=all&startIndex=0&endIndex=1';
+    await postJson('/workspace/control', { action: 'add', tasks: [{ task: D1, description: '拖拽一' }, { task: D2, description: '拖拽二' }], source: 'console' });
+    await wsRefresh();
+    check('拖拽测试用临时任务渲染就绪', await waitFor(() => document.querySelectorAll('#ws-queue tr[data-ws-task]').length >= 2, 4000));
+    const firstHandle = document.querySelector('#ws-queue [data-ws-drag]');
+    const rowRef = document.querySelector('#ws-queue tr[data-ws-task]');
+    if (firstHandle) firstHandle.dispatchEvent(new Event('dragstart', { bubbles: true }));
+    renderWorkspace({
+      ...WS,
+      queue: (WS.queue || []).map((r, i) => i === 0 ? { ...r, progress: { finished: 99, total: 100, error: 0 } } : r),
+    });
+    check('拖拽中途触发 renderWorkspace 不重建表格销毁行节点', !!rowRef && rowRef.isConnected === true, rowRef && rowRef.isConnected);
+    $('ws-queue').dispatchEvent(new Event('dragend', { bubbles: true }));
+    await wsRefresh();
+
+    const origConfirm = window.confirm;
+    const confirmMsgs = [];
+    window.confirm = (msg) => { confirmMsgs.push(String(msg || '')); return false; };
+    try {
+      $('ws-clear-queue').click();
+      $('ws-clear-done').click();
+      $('ws-clear-records').click();
+      await sleep(200);
+      check('三个批量清空按钮均触发 confirm 且取消后任务保留', confirmMsgs.length === 3 &&
+        document.querySelectorAll('#ws-queue tr[data-ws-task]').length === 2,
+        { confirmCount: confirmMsgs.length, rows: document.querySelectorAll('#ws-queue tr[data-ws-task]').length });
+      const oneDel = document.querySelector('#ws-queue button[data-ws-act="delete"]');
+      if (oneDel) oneDel.click();
+      await sleep(500);
+      check('单行删除不触发 confirm 且直接删掉该行', confirmMsgs.length === 3 &&
+        await waitFor(() => document.querySelectorAll('#ws-queue tr[data-ws-task]').length === 1, 3000),
+        { confirmCount: confirmMsgs.length, rows: document.querySelectorAll('#ws-queue tr[data-ws-task]').length });
+    } finally {
+      window.confirm = origConfirm;
+    }
+    const remDel = document.querySelector('#ws-queue button[data-ws-act="delete"]');
+    if (remDel) remDel.click();
+    await waitFor(() => document.querySelectorAll('#ws-queue tr[data-ws-task]').length === 0, 3000);
+
+    // 「跑完即停」双向切换：开启传 stop:true 并高亮，再点传 stop:false 取消并去高亮
+    const origFetch = window.fetch.bind(window);
+    const baseWs = await origFetch('/workspace').then((r) => r.json());
+    let stopAfterFlag = false;
+    const stopPayloads = [];
+    const buildRunningWs = () => ({
+      ...baseWs,
+      running: true,
+      lanes: (baseWs.lanes || []).map((l, idx) => idx === 0
+        ? { ...l, configured: true, running: true, stopping: false, stopAfterBook: stopAfterFlag, currentTask: 'web/mock/stop-test' }
+        : l),
+    });
+    window.fetch = async (input, init = {}) => {
+      const rawUrl = typeof input === 'string' ? input : (input && input.url) || '';
+      const u = new URL(rawUrl, location.origin);
+      const method = String((init && init.method) || 'GET').toUpperCase();
+      if (method === 'GET' && u.pathname === '/workspace') {
+        return new Response(JSON.stringify(buildRunningWs()), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (method === 'POST' && u.pathname === '/workspace/control') {
+        const body = JSON.parse(init.body || '{}');
+        if (body.action === 'stop-after-book') {
+          stopPayloads.push(body);
+          stopAfterFlag = body.stop !== false;
+          return new Response(JSON.stringify({ ok: true, state: buildRunningWs() }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+      }
+      return origFetch(input, init);
+    };
+    try {
+      const s0 = buildRunningWs();
+      WS = s0;
+      renderWorkspace(s0);
+      $('ws-stop-after-a').click();
+      const step1Ok = await waitFor(() => stopPayloads.length === 1 &&
+        $('ws-stop-after-a').classList.contains('primary') === true &&
+        $('ws-stop-after-a').textContent.includes('取消') &&
+        $('ws-lane-a-state').textContent.includes('跑完即停'), 2000);
+      check('「跑完即停」首次点击发 stop:true、高亮并改文为可取消', step1Ok && stopPayloads[0] && stopPayloads[0].stop === true,
+        { payload: stopPayloads[0], primary: $('ws-stop-after-a').classList.contains('primary'), text: $('ws-stop-after-a').textContent, state: $('ws-lane-a-state').textContent });
+      $('ws-stop-after-a').click();
+      const step2Ok = await waitFor(() => stopPayloads.length === 2 &&
+        $('ws-stop-after-a').classList.contains('primary') === false &&
+        $('ws-stop-after-a').textContent === '跑完即停' &&
+        $('toast').textContent.includes('已取消跑完即停'), 2000);
+      check('「跑完即停」再次点击发 stop:false 取消、去高亮并恢复按钮文案', step2Ok && stopPayloads[1] && stopPayloads[1].stop === false,
+        { payload: stopPayloads[1], primary: $('ws-stop-after-a').classList.contains('primary'), text: $('ws-stop-after-a').textContent, toast: $('toast').textContent });
+    } finally {
+      window.fetch = origFetch;
+      await wsRefresh();
+    }
+
+    // 7d) 日志浮层详情展开/按章折叠/筛选/Esc关闭 & 端点卡实时日志放大与浮层联动
+    {
+      const LOG_TASK = 'web/mock/log-rich?level=all&startIndex=0&endIndex=2';
+      const now = Date.now();
+      const sRich = {
+        ...baseWs,
+        running: true,
+        lanes: (baseWs.lanes || []).map((l, idx) => idx === 0
+          ? { ...l, configured: true, running: true, stopping: false, stopAfterBook: false, currentTask: LOG_TASK, requests: 3 }
+          : l),
+        queue: [{
+          task: LOG_TASK,
+          description: '详细日志示例',
+          url: 'https://n.novelia.cc/novel/mock/log-rich',
+          state: 'running',
+          origin: 'site',
+          kind: 'web',
+          level: 'all',
+          startIndex: 0,
+          endIndex: 2,
+          progress: { phase: 'segment', finished: 1, total: 2, error: 0, chapterIndex: 2, chaptersTotal: 2, requests: 3 },
+          logs: [
+            { at: now - 5000, level: 'info', scope: 'plan', msg: '计划 2 章（level=all，sakura 分段 1500 字/20 行）' },
+            { at: now - 4000, level: 'info', scope: 'chapter', msg: '开始第 1/2 章：第一章', chapter: '第一章', chapterIndex: 1, chapterTotal: 2 },
+            { at: now - 3000, level: 'info', scope: 'segment', msg: '第一章 段 1/1：5 行 / 120 字（术语 1）', detail: '端点：gui-w0\n命中术语 (1)：アルテ => 阿尔特', chapter: '第一章', chapterIndex: 1, chapterTotal: 2, segmentIndex: 1, segmentsTotal: 1 },
+            { at: now - 2000, level: 'warn', scope: 'retry', msg: '第一章 段 1/1 第 1 次重试（未按 #编号 输出）', detail: '[模型返回片段]\nSorry, refused.', chapter: '第一章', chapterIndex: 1, chapterTotal: 2, segmentIndex: 1, segmentsTotal: 1 },
+            { at: now - 1000, level: 'info', scope: 'chapter', msg: '完成第 1/2 章：第一章', chapter: '第一章', chapterIndex: 1, chapterTotal: 2, ms: 3000 },
+            { at: now - 500, level: 'error', scope: 'chapter', msg: '失败第 2/2 章：第二章 —— HTTP 500', detail: 'HTTP 500 upstream error', chapter: '第二章', chapterIndex: 2, chapterTotal: 2, ms: 500 },
+          ],
+        }],
+      };
+      WS = sRich;
+      renderWorkspace(sRich);
+      const laneBar = $('ws-current-a').querySelector('.ws-lane-log-bar');
+      const laneLogs = $('ws-current-logs-a');
+      check('端点卡运行中渲染日志工具条且默认非放大态', !!laneBar && !!laneLogs && !laneLogs.classList.contains('expanded'));
+      const expandBtn = $('ws-current-a').querySelector('button[data-ws-lane-act="toggle-expand"]');
+      if (expandBtn) expandBtn.click();
+      await sleep(100);
+      check('点端点卡「展开」放大实时日志区', $('ws-current-logs-a').classList.contains('expanded'));
+      const modalFromLaneBtn = $('ws-current-a').querySelector('button[data-ws-act="logs"]');
+      if (modalFromLaneBtn) modalFromLaneBtn.click();
+      await sleep(150);
+      check('点端点卡「浮层查看 ↗」弹出日志浮层', $('ws-log-modal').classList.contains('open') && $('ws-job-log').textContent.includes('计划 2 章'));
+      const toggleDet = $('ws-job-log').querySelector('button[data-log-detail-key]');
+      if (toggleDet) toggleDet.click();
+      await sleep(100);
+      const detBeforePoll = $('ws-job-log').querySelector('.ws-log-detail');
+      check('点击带详情日志行原地展开详情块', !!detBeforePoll && detBeforePoll.textContent.includes('アルテ => 阿尔特'), detBeforePoll && detBeforePoll.textContent);
+      renderWorkspace(sRich);
+      const detAfterPoll = $('ws-job-log').querySelector('.ws-log-detail');
+      check('轮询重绘后已展开的详情块不折叠', !!detAfterPoll && detAfterPoll.textContent.includes('アルテ => 阿尔特'));
+      $('ws-log-view').value = 'chapter';
+      $('ws-log-view').dispatchEvent(new Event('change'));
+      await sleep(100);
+      check('切换「按章折叠」视图渲染章节分组与告警/错误标签',
+        document.querySelectorAll('#ws-job-log details.ws-log-group').length >= 2 &&
+        !!document.querySelector('#ws-job-log .ws-log-group.has-warn') &&
+        !!document.querySelector('#ws-job-log .ws-log-group.has-err'));
+      const expAllBtn = document.querySelector('#ws-log-modal button[data-ws-log-act="expand-all"]');
+      if (expAllBtn) expAllBtn.click();
+      await sleep(100);
+      check('点「展开全部详情」同时展开章组与明细',
+        Array.from(document.querySelectorAll('#ws-job-log details.ws-log-group')).every((d) => d.open) &&
+        document.querySelectorAll('#ws-job-log .ws-log-detail').length >= 3);
+      $('ws-log-filter').value = 'warn';
+      $('ws-log-filter').dispatchEvent(new Event('change'));
+      await sleep(100);
+      check('筛选「仅警告与错误」只保留告警/错误事件',
+        $('ws-log-count').textContent.includes('显示 2 / 共 6 条') &&
+        !$('ws-job-log').textContent.includes('计划 2 章'));
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+      await sleep(100);
+      check('按 Escape 键关闭日志浮层', !$('ws-log-modal').classList.contains('open'));
+      WS_MODAL_UI.filter = 'all';
+      WS_MODAL_UI.view = 'stream';
+      WS_LANE_LOG_UI[0].expanded = false;
+      WS_LOG_OPEN_DETAILS.clear();
+      WS_LOG_OPEN_CHAPTERS.clear();
+      await wsRefresh();
+    }
+  }
 
   // 8) 清理镜像、写回操作与配置（端点选择随空池一起清空）
   const claimed = await postJson('/workspace/ops/claim', { claimId: 'gui-e2e-cleanup', limit: 200 });

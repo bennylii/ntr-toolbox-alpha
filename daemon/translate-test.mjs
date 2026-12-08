@@ -853,5 +853,187 @@ await t('TranslationPipeline：锁冲突时不开跑；runBook 异常也会释�
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+await t('结构化详细日志：重试原因+detail / 章节跳过原因 / 术语命中与单段耗时', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const { Store } = await import(pathToFileURL(path.join(here, 'store.mjs')).href);
+  const { TranslationPipeline } = await import(pathToFileURL(path.join(here, 'translate-pipeline.mjs')).href);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ntr-log-detail-'));
+  const store = new Store(path.join(dir, 'd.db'));
+  const key = 'web:log/detail';
+  store.upsertBook({ key, kind: 'web', providerId: 'v', novelId: '1', title: 'detail-test', sourceLanguage: 'JA' });
+  store.setConfig('workers', [{ id: 'w-test' }]);
+  store.setProgress(key, 'c_ckpt', { glossaryUuid: 'g', state: 'done' });
+  const logs = [];
+  let segCalls = 0;
+  const fakeClient = {
+    async getNovel() { return { title: 'detail-test' }; },
+    async getTranslateTasks() {
+      return [{
+        glossaryUuid: 'g',
+        toc: [
+          { chapterId: 'c_ckpt', titleJp: '断点章' },
+          { chapterId: 'c_done', titleJp: '站点已译章' },
+          { chapterId: 'c_empty', titleJp: '空章' },
+          { chapterId: 'c_run', titleJp: '正文含术语章' },
+          { chapterId: 'c_nc', titleJp: '非中文重试章' },
+        ],
+      }];
+    },
+    async getChapterTask(book, cid) {
+      if (cid === 'c_done') return { chapterId: cid, glossary: {}, glossaryId: 'g', oldGlossaryId: 'g', oldParagraphZh: ['旧译'], paragraphJp: ['原文'] };
+      if (cid === 'c_empty') return { chapterId: cid, glossary: {}, glossaryId: 'g', paragraphJp: [] };
+      if (cid === 'c_nc') return { chapterId: cid, glossary: {}, glossaryId: 'g', paragraphJp: ['テスト'] };
+      return { chapterId: cid, glossary: { 'アルテ': '阿尔特' }, glossaryId: 'g', paragraphJp: ['アルテが笑った', '彼女も笑った'] };
+    },
+    async uploadChapter() {},
+  };
+  const scheduler = {
+    workers: [{ id: 'w-test' }],
+    async call(messages) {
+      segCalls += 1;
+      const body = messages[messages.length - 1].content;
+      if (body.includes('テスト')) {
+        if (segCalls === 4) return { ok: true, content: '#1:English only output' };
+        return { ok: true, content: '#1:测试译文' };
+      }
+      if (segCalls === 1) return { ok: true, content: 'Sorry, I cannot translate this novel content.' };
+      if (segCalls === 2) return { ok: true, content: '#1:阿尔特笑了' };
+      return { ok: true, content: '#1:她也笑了' };
+    },
+    takeUsage() { return { requests: segCalls, promptTokens: 0, completionTokens: 0 }; },
+  };
+  const pipeline = new TranslationPipeline({ store, makeClient: () => fakeClient, scheduler, log: { log() { }, error() { } } });
+  const r = await pipeline.runBook(key, {
+    options: { translatorId: 'gpt', level: 'all', segmentMode: 'sakura', segLength: 1000, workerId: 'w-test' },
+    onLog: (e) => logs.push(e),
+  });
+  assert.equal(r.stats.uploaded, 2, JSON.stringify(r.stats));
+  const retryLogs = logs.filter((e) => e.scope === 'retry');
+  assert.equal(retryLogs.length, 3, JSON.stringify(retryLogs));
+  assert.ok(retryLogs[0].msg.includes('未按 #编号 输出') && (retryLogs[0].detail || '').includes('Sorry, I cannot translate'), JSON.stringify(retryLogs[0]));
+  assert.ok(retryLogs[1].msg.includes('缺少 1/2 行'), JSON.stringify(retryLogs[1]));
+  assert.ok(retryLogs[2].msg.includes('输出非中文') && (retryLogs[2].detail || '').includes('English only output'), JSON.stringify(retryLogs[2]));
+  const chapMsgs = logs.filter((e) => e.scope === 'chapter').map((e) => e.msg);
+  assert.ok(chapMsgs.some((m) => m.includes('跳过') && m.includes('断点已完成')), JSON.stringify(chapMsgs));
+  assert.ok(chapMsgs.some((m) => m.includes('跳过') && m.includes('站点已有当前术语表译文')), JSON.stringify(chapMsgs));
+  assert.ok(chapMsgs.some((m) => m.includes('跳过') && m.includes('空章')), JSON.stringify(chapMsgs));
+  const segStart = logs.find((e) => e.scope === 'segment' && (e.detail || '').includes('アルテ => 阿尔特'));
+  assert.ok(segStart && segStart.segmentIndex === 1 && segStart.detail.includes('端点：w-test'), JSON.stringify(segStart));
+  const segDone = logs.find((e) => e.scope === 'segment' && e.msg.includes('完成') && e.chapter === '正文含术语章');
+  assert.ok(segDone && typeof segDone.ms === 'number' && segDone.msg.includes('重试 2 次'), JSON.stringify(segDone));
+  store.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+await t('chapter_preview 实时草稿：逐段写入并于 uploaded/paused 保留终态', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const { Store } = await import(pathToFileURL(path.join(here, 'store.mjs')).href);
+  const { TranslationPipeline } = await import(pathToFileURL(path.join(here, 'translate-pipeline.mjs')).href);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ntr-preview-draft-'));
+  const store = new Store(path.join(dir, 'p.db'));
+  const key = 'web:prev/1';
+  store.upsertBook({ key, kind: 'web', providerId: 'v', novelId: '1', title: 'preview-draft', sourceLanguage: 'JA' });
+  store.setConfig('workers', [{ id: 'w-test' }]);
+  const ac = new AbortController();
+  let callN = 0;
+  let uploads = 0;
+  const fakeClient = {
+    async getNovel() { return { title: 'preview-draft' }; },
+    async getTranslateTasks() {
+      return [{
+        glossaryUuid: 'g',
+        toc: [{ chapterId: 'c1', titleJp: '第一章' }, { chapterId: 'c2', titleJp: '第二章' }],
+      }];
+    },
+    async getChapterTask(book, cid) {
+      return { chapterId: cid, glossary: {}, glossaryId: 'g', paragraphJp: [`${cid}第一行`, `${cid}第二行`, `${cid}第三行`] };
+    },
+    async uploadChapter() { uploads += 1; },
+  };
+  const scheduler = {
+    workers: [{ id: 'w-test' }],
+    async call() {
+      callN += 1;
+      if (callN === 5) ac.abort();
+      return { ok: true, content: `#1:译文${callN}` };
+    },
+    takeUsage() { return { requests: callN, promptTokens: 1, completionTokens: 1 }; },
+  };
+  const pipeline = new TranslationPipeline({ store, makeClient: () => fakeClient, scheduler, log: { log() { }, error() { } } });
+  const r = await pipeline.runBook(key, {
+    signal: ac.signal,
+    options: { translatorId: 'gpt', level: 'all', segmentMode: 'sakura', segLength: 1, workerId: 'w-test' },
+  });
+  assert.equal(uploads, 1, '仅上传完 c1，c2 在第 2 段完成后暂停未上传');
+  assert.ok(r.stats);
+  const p1 = store.getChapterPreview(key, 'c1');
+  assert.equal(p1.state, 'uploaded');
+  assert.equal(p1.segmentsDone, 3);
+  assert.equal(p1.segments.length, 3);
+  assert.equal(p1.segments[0].zh[0], '译文1');
+  const p2 = store.getChapterPreview(key, 'c2');
+  assert.equal(p2.state, 'paused');
+  assert.equal(p2.segmentsTotal, 3);
+  assert.equal(p2.segmentsDone, 2);
+  assert.equal(p2.segments.length, 2);
+  assert.equal(p2.segments[1].zh[0], '译文5');
+  store.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+await t('dryRunChapter：只翻前 N 段且零上传/零落盘/零书锁', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const { Store } = await import(pathToFileURL(path.join(here, 'store.mjs')).href);
+  const { TranslationPipeline } = await import(pathToFileURL(path.join(here, 'translate-pipeline.mjs')).href);
+  const L = await import(pathToFileURL(path.join(here, 'book-lock.mjs')).href);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ntr-dryrun-'));
+  const store = new Store(path.join(dir, 'dry.db'));
+  const key = 'web:dry/1';
+  store.upsertBook({ key, kind: 'web', providerId: 'v', novelId: '1', title: 'dry-test', sourceLanguage: 'JA' });
+  store.setConfig('workers', [{ id: 'w-test' }]);
+  // 故意让外部持有该书锁，验证 dryRunChapter 不拿书锁也能运行
+  const held = L.acquireBookLock({ store, bookKey: key, role: 'translate' });
+  let uploadCalls = 0;
+  let llmCalls = 0;
+  const fakeClient = {
+    async getChapterTask() {
+      return {
+        chapterId: 'c1', glossary: { 'アリス': '爱丽丝' }, glossaryId: 'g',
+        paragraphJp: ['アリス1', '', 'アリス2', 'アリス3', 'アリス4'],
+        oldParagraphZh: ['旧1', '', '旧2', '旧3', '旧4'],
+      };
+    },
+    async uploadChapter() { uploadCalls += 1; },
+  };
+  const scheduler = {
+    workers: [{ id: 'w-test' }],
+    async call() {
+      llmCalls += 1;
+      return { ok: true, content: `#1:试译${llmCalls}`, usage: { promptTokens: 5, completionTokens: 3 } };
+    },
+    takeUsage() { return { requests: llmCalls, promptTokens: llmCalls * 5, completionTokens: llmCalls * 3 }; },
+  };
+  const pipeline = new TranslationPipeline({ store, makeClient: () => fakeClient, scheduler, log: { log() { }, error() { } } });
+  const res = await pipeline.dryRunChapter(key, {
+    chapterId: 'c1', segmentMode: 'sakura', segLength: 1, maxSegments: 2, workerId: 'w-test',
+  });
+  assert.equal(uploadCalls, 0, '严禁调用 uploadChapter');
+  assert.equal(llmCalls, 2, '4 个可译段只翻前 2 段');
+  assert.equal(res.totalSegments, 4);
+  assert.equal(res.testedSegments, 2);
+  assert.equal(res.segments[1].lines[0].lineNo, 3, '跳过空行精确映射 1-based 原文行号');
+  assert.equal(res.segments[1].lines[0].oldZh, '旧2');
+  assert.equal(res.segments[1].lines[0].dryZh, '试译2');
+  assert.equal(store.listProgress(key).length, 0, '不写 progress');
+  assert.equal(store.segCount(key), 0, '不写 segcache');
+  assert.equal(store.listChapterPreviews(key).length, 0, '不写 chapter_preview');
+  held.release();
+  store.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 console.log(`\n通过 ${pass}，失败 ${fail}`);
 if (fail > 0) process.exit(1);

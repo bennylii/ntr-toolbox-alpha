@@ -289,8 +289,9 @@ const agentLoop = createAgentLoop({
   },
 });
 
-// 自愈：未捕获异常干净退出（外部看门狗拉起；状态都在 SQLite）process.on('unhandledRejection', (e) => { log.error('unhandledRejection:', e); process.exit(0); });
-process.on('uncaughtException', (e) => { log.error('uncaughtException:', e); process.exit(0); });
+// 自愈：未捕获异常/未处理拒绝非零退出，让托盘区分异常崩溃并便于排查
+process.on('unhandledRejection', (e) => { log.error('unhandledRejection:', e); process.exit(1); });
+process.on('uncaughtException', (e) => { log.error('uncaughtException:', e); process.exit(1); });
 setInterval(() => {
   const m = process.memoryUsage();
   store.addMetrics({ rss: m.rss / 1e6, heap: m.heapUsed / 1e6 });
@@ -630,10 +631,12 @@ switch (command) {
     }
   }
   case 'serve': {
-    // 端口：--port 旗标 > config.serve.port > 7331；实际端口写 .serve-port 供托盘/脚本探测
+    // 端口：--port 旗标 > config.serve.port > 7331；listen 成功后再写 .serve-port 供托盘/脚本探测
     const cfgServe = store.getConfig('serve') || {};
     const port = Math.max(1, Number(flags.port) || Number(cfgServe.port) || 7331);
-    try { fs.writeFileSync(path.join(here, '.serve-port'), String(port), 'utf8'); } catch { }
+    const portFile = path.join(here, '.serve-port');
+    const abortedRuns = store.abortStaleRuns('上次进程异常退出中断');
+    if (abortedRuns > 0) log.log(`[serve] 清理 ${abortedRuns} 条遗留未结束运行记录（标为 aborted）`);
     workspaceRunner.recover();   // 崩溃/重启遗留的 running → pending（仍需手动点开始）
     // 审校队列：启动时清理 90 天前的终态行（pending 永不清理）
     try { const n = store.pruneChapterEdits(90); if (n > 0) log.log(`[review] 清理 ${n} 条过期审校记录`); }
@@ -651,11 +654,72 @@ switch (command) {
     authSession.start();         // 自动续期（配置了用户名密码/refresh 才动作）
     // 审校提案回执里的控制台深链：deps 是共享引用，工具在调用时读；port 只在 serve 分支可用
     agentLoop.options.deps.uiBase = 'http://127.0.0.1:' + port;
-    await startServer({
-      store, pipeline, glossaryPipeline, checkPipeline, scheduler, agentScheduler, queue: jobQueue,
-      makeClient, engine, agentLoop, agentEvents, port, log, lgImportRunner, lgReadbackRunner,
-      workspaceRunner, authSession, crawlerService, browserBridge, reviewService,
-    });
+
+    let httpServer = null;
+    let shuttingDown = false;
+    const gracefulShutdown = async (reason = 'signal') => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      log.log(`[serve] 正在优雅退出（${reason}）…`);
+      const forceTimer = setTimeout(() => {
+        log.error('[serve] 优雅退出超时（5s），强制退出');
+        try { if (serveLock) serveLock.release(); } catch { }
+        try { store.close(); } catch { }
+        process.exit(0);
+      }, 5000);
+      if (forceTimer.unref) forceTimer.unref();
+      try { clearInterval(lockJanitor); } catch { }
+      try { authSession.stop(); } catch { }
+      try { browserBridge.close('服务正在停止'); } catch { }
+      const waitList = [];
+      try {
+        for (const lane of workspaceRunner.lanes || []) {
+          if (lane.loopPromise) waitList.push(lane.loopPromise);
+        }
+        workspaceRunner.pause();
+      } catch { }
+      try {
+        const qa = await jobQueue.abortAll(`服务正在停止（${reason}）`);
+        if (qa && qa.currentDone) waitList.push(qa.currentDone);
+      } catch { }
+      if (waitList.length > 0) {
+        await Promise.race([Promise.allSettled(waitList), new Promise((r) => setTimeout(r, 4000))]);
+      }
+      if (httpServer) {
+        await new Promise((r) => {
+          try { httpServer.close(() => r()); } catch { r(); }
+          setTimeout(r, 800).unref?.();
+        });
+      }
+      try { store.abortStaleRuns(`服务已停止（${reason}）`); } catch { }
+      try { if (serveLock) serveLock.release(); } catch { }
+      try { store.close(); } catch { }
+      clearTimeout(forceTimer);
+      process.exit(0);
+    };
+
+    try {
+      httpServer = await startServer({
+        store, pipeline, glossaryPipeline, checkPipeline, scheduler, agentScheduler, queue: jobQueue,
+        makeClient, engine, agentLoop, agentEvents, port, log, lgImportRunner, lgReadbackRunner,
+        workspaceRunner, authSession, crawlerService, browserBridge, reviewService,
+        onShutdown: (why) => { gracefulShutdown(why); },
+      });
+    } catch (e) {
+      clearInterval(lockJanitor);
+      try { authSession.stop(); } catch { }
+      try { browserBridge.close('启动监听失败'); } catch { }
+      try { if (serveLock) serveLock.release(); } catch { }
+      try { store.close(); } catch { }
+      const msg = e && e.code === 'EADDRINUSE'
+        ? `[serve] 端口 ${port} 已被占用（EADDRINUSE），请检查是否已有另一个 daemon 实例`
+        : `[serve] 监听失败（端口 ${port}）：${(e && e.message) || e}`;
+      log.error(msg);
+      process.exit(1);
+    }
+    try { fs.writeFileSync(portFile, String(port), 'utf8'); } catch { }
+    process.on('SIGINT', () => { gracefulShutdown('SIGINT'); });
+    process.on('SIGTERM', () => { gracefulShutdown('SIGTERM'); });
     log.log('serve 模式：Ctrl-C 退出');
     await new Promise(() => { });
   }

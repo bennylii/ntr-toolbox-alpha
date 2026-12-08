@@ -9,16 +9,33 @@ import {
   normalizeWorkspaceSnapshot, parseWorkspaceTask, isWorkspaceJobFinished,
 } from './workspace-task.mjs';
 import { LOCK_TTL_MS, lockPid, pidAlive } from './book-lock.mjs';
+import { requestAuth } from './auth-request.mjs';
 
 const SYNC_TTL_MS = 5 * 60 * 1000;
 // 模式化导入（补抓/完成同步）的一次性标记有效期：点击后站点页面迟迟不推送就自动作废
 const MODE_TTL_MS = 15 * 60 * 1000;
 const IMPORT_MODES = ['additive', 'doneSync'];
 // 工作区 Sakura：1500 字 / 20 行；前段对照最多 2 段（单段预算 3000）、后文参考 1 段
+export const POOL_WORKER_ID = '__pool__';
+export const MIN_LANES = 2;
+export const MAX_LANES = 8;
+const laneKeyAt = (index) => String.fromCharCode(97 + index);
+const normalizeLaneCfg = (raw) => {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const workerId = String(src.workerId || '').trim().slice(0, 200);
+  const workerIds = Array.isArray(src.workerIds)
+    ? Array.from(new Set(src.workerIds.map((x) => String(x || '').trim().slice(0, 200)).filter(Boolean))).slice(0, 50)
+    : [];
+  return {
+    workerId,
+    ...(workerIds.length > 0 ? { workerIds } : {}),
+  };
+};
 const DEFAULT_CONFIG = {
   autoImport: true, segLength: 1500, segMaxLines: 20,
   prevSegLength: 3000, prevSegCount: 2, nextSegCount: 1,
   workerId: '', secondaryWorkerId: '',
+  lanes: [{ workerId: '' }, { workerId: '' }],
 };
 const TERMINAL = new Set(['done', 'ignored']);
 const nowLog = (scope, msg, level = 'info', extra = null) => ({
@@ -80,24 +97,42 @@ export class WorkspaceRunner {
     this.pipeline = pipeline;
     this.crawler = crawler;
     this.log = log;
-    this.lanes = [0, 1].map((index) => ({
+    this.lanes = [0, 1].map((index) => this.#makeLane(index));
+    this.crawlerChain = Promise.resolve();
+    this.laneWaiters = new Set();
+    this.#migrateConfig();
+    this.#syncLanes(this.getConfig().lanes.length);
+    try { this.store.purgeWorkspaceOps(); } catch { /* 旧库/测试桩可能没有表 */ }
+  }
+
+  #makeLane(index) {
+    return {
       index,
-      key: index === 0 ? 'a' : 'b',
+      key: laneKeyAt(index),
       running: false,
       stopping: false,
       stopAfterBook: false,
       currentTask: '',
       currentBookKey: '',
       activeWorkerId: '',
+      activeWorkerIds: null,
       startedAt: 0,
       waitingLock: false,
       abortController: null,
       loopPromise: null,
-    }));
-    this.crawlerChain = Promise.resolve();
-    this.laneWaiters = new Set();
-    this.#migrateConfig();
-    try { this.store.purgeWorkspaceOps(); } catch { /* 旧库/测试桩可能没有表 */ }
+    };
+  }
+
+  #syncLanes(targetCount) {
+    const desired = Math.max(MIN_LANES, Math.min(MAX_LANES, Math.floor(Number(targetCount) || MIN_LANES)));
+    while (this.lanes.length < desired) {
+      this.lanes.push(this.#makeLane(this.lanes.length));
+    }
+    while (this.lanes.length > desired) {
+      const tail = this.lanes[this.lanes.length - 1];
+      if (tail.running || tail.stopping || tail.loopPromise) break;
+      this.lanes.pop();
+    }
   }
 
   get running() { return this.lanes.some((lane) => lane.running); }
@@ -121,23 +156,90 @@ export class WorkspaceRunner {
   // ---- 配置 ----
   getConfig() {
     const saved = this.store.getConfig('workspace');
-    return { ...DEFAULT_CONFIG, ...(saved && typeof saved === 'object' ? saved : {}) };
+    const src = saved && typeof saved === 'object' ? saved : {};
+    let lanes;
+    if (Array.isArray(src.lanes) && src.lanes.length > 0) {
+      lanes = src.lanes.slice(0, MAX_LANES).map(normalizeLaneCfg);
+      while (lanes.length < MIN_LANES) lanes.push({ workerId: '' });
+    } else {
+      lanes = [
+        normalizeLaneCfg({ workerId: src.workerId || '' }),
+        normalizeLaneCfg({ workerId: src.secondaryWorkerId || '' }),
+      ];
+    }
+    return {
+      ...DEFAULT_CONFIG,
+      ...src,
+      lanes,
+      workerId: lanes[0].workerId,
+      secondaryWorkerId: lanes[1].workerId,
+    };
   }
   setConfig(patch = {}) {
     const current = this.getConfig();
-    const next = { ...current };
+    const next = { ...current, lanes: current.lanes.map((l) => normalizeLaneCfg(l)) };
     if (patch.autoImport !== undefined) next.autoImport = patch.autoImport === true;
     if (patch.segLength !== undefined) next.segLength = clampInt(patch.segLength, current.segLength, 100, 50000);
     if (patch.segMaxLines !== undefined) next.segMaxLines = clampInt(patch.segMaxLines, current.segMaxLines, 1, 200);
     if (patch.prevSegLength !== undefined) next.prevSegLength = clampInt(patch.prevSegLength, current.prevSegLength, 0, 100000);
     if (patch.prevSegCount !== undefined) next.prevSegCount = clampInt(patch.prevSegCount, current.prevSegCount, 0, 20);
     if (patch.nextSegCount !== undefined) next.nextSegCount = clampInt(patch.nextSegCount, current.nextSegCount, 0, 20);
-    // 工作区端点覆盖：空 = 跟随翻译设置；服务端在写入前校验 id 必须存在且未停用
-    if (patch.workerId !== undefined) next.workerId = String(patch.workerId || '').trim().slice(0, 200);
-    // 端点 2：空 = 只跑端点 1；服务端校验必须存在、未停用且不同于端点 1
-    if (patch.secondaryWorkerId !== undefined) next.secondaryWorkerId = String(patch.secondaryWorkerId || '').trim().slice(0, 200);
+    if (Array.isArray(patch.lanes)) {
+      const norm = patch.lanes.slice(0, MAX_LANES).map(normalizeLaneCfg);
+      while (norm.length < MIN_LANES) norm.push({ workerId: '' });
+      next.lanes = norm;
+    }
+    if (patch.laneUpdate && typeof patch.laneUpdate === 'object') {
+      const idx = Number(patch.laneUpdate.index);
+      if (Number.isInteger(idx) && idx >= 0 && idx < next.lanes.length) {
+        next.lanes[idx] = normalizeLaneCfg({
+          ...next.lanes[idx],
+          ...(patch.laneUpdate.workerId !== undefined ? { workerId: patch.laneUpdate.workerId } : {}),
+          ...(patch.laneUpdate.workerIds !== undefined ? { workerIds: patch.laneUpdate.workerIds } : {}),
+        });
+      }
+    }
+    // 双向兼容旧 字段 workerId / secondaryWorkerId
+    if (patch.workerId !== undefined) {
+      next.lanes[0] = normalizeLaneCfg({ ...next.lanes[0], workerId: patch.workerId });
+    }
+    if (patch.secondaryWorkerId !== undefined) {
+      next.lanes[1] = normalizeLaneCfg({ ...next.lanes[1], workerId: patch.secondaryWorkerId });
+    }
+    next.workerId = next.lanes[0].workerId;
+    next.secondaryWorkerId = next.lanes[1].workerId;
     this.store.setConfig('workspace', next);
+    this.#syncLanes(next.lanes.length);
     return next;
+  }
+
+  addLane() {
+    const cfg = this.getConfig();
+    if (cfg.lanes.length >= MAX_LANES) {
+      return { ok: false, error: `最多支持 ${MAX_LANES} 个并发通道` };
+    }
+    const config = this.setConfig({ lanes: [...cfg.lanes, { workerId: '' }] });
+    return { ok: true, index: config.lanes.length - 1, config };
+  }
+
+  removeLane(laneIndex) {
+    const idx = Number(laneIndex);
+    const cfg = this.getConfig();
+    if (!Number.isInteger(idx) || idx < MIN_LANES || idx >= cfg.lanes.length) {
+      return { ok: false, error: `只能移除第 ${MIN_LANES + 1}–${cfg.lanes.length} 号通道（端点 1 和 2 为基础通道）` };
+    }
+    const lane = this.lanes[idx];
+    if (lane && (lane.running || lane.stopping || lane.loopPromise)) {
+      return { ok: false, error: `通道 ${idx + 1} 正在运行中，请先暂停再移除` };
+    }
+    const nextLanes = cfg.lanes.filter((_, i) => i !== idx);
+    this.lanes.splice(idx, 1);
+    for (let i = 0; i < this.lanes.length; i += 1) {
+      this.lanes[i].index = i;
+      this.lanes[i].key = laneKeyAt(i);
+    }
+    const config = this.setConfig({ lanes: nextLanes });
+    return { ok: true, removed: idx, config };
   }
 
   // ---- 手动同步请求（/workspace/request → /ping.pendingWorkspace → 油猴强推）----
@@ -491,10 +593,20 @@ export class WorkspaceRunner {
     // 带着与可信站点不匹配的 origin（mock/回环/私网/任意他站）的快照只镜像、绝不墓碑；
     // 空 origin 走旧行为（浏览器推送总带 origin；空 origin 只出现在库调用/旧测试）。
     // 模式化导入不做墓碑——补抓/完成同步绝不删改现有队列。
-    const tombstoneAllowed = !snapshot.truncated && !modeActive && this.#snapshotOriginTrusted(snapshot.origin);
+    const blankAutoSnapshot = snapshot.auto === true
+      && snapshot.jobs.length === 0
+      && snapshot.records.length === 0
+      && Number(snapshot.workersCount || 0) === 0;
+    const allJobsForTombstone = this.store.listWorkspaceJobs();
+    const hasActiveSiteJobs = allJobsForTombstone.some((row) => row.origin !== 'daemon' && !TERMINAL.has(row.state));
+    const blankAutoGuarded = blankAutoSnapshot && hasActiveSiteJobs;
+    if (blankAutoGuarded) {
+      this.log.log('[workspace] 跳过自动空快照墓碑（浏览器端队列为空且翻译器数为 0）；如需同步清零请在站点点手动同步或在控制台操作');
+    }
+    const tombstoneAllowed = !snapshot.truncated && !modeActive && !blankAutoGuarded && this.#snapshotOriginTrusted(snapshot.origin);
     if (tombstoneAllowed) {
       const protectedTasks = new Set([...seenJobs, ...seenRecords, ...nativeTasks, ...this.store.workspaceOpTasks()]);
-      for (const row of this.store.listWorkspaceJobs()) {
+      for (const row of allJobsForTombstone) {
         if (row.origin === 'daemon') continue;
         if (protectedTasks.has(row.task)) continue;
         if (row.state === 'running' || TERMINAL.has(row.state)) continue;
@@ -617,13 +729,14 @@ export class WorkspaceRunner {
     return result;
   }
 
-  // ---- 双 lane 执行：共享 FIFO，每个端点各跑一个 job（同书不并发）----
+  // ---- 多 lane 并发：共享 FIFO，每条通道各跑一个 job（同书绝不并发）----
   start(laneIndex = null) {
-    const indices = laneIndex == null ? [0, 1] : [Number(laneIndex)];
+    const config = this.getConfig();
+    this.#syncLanes(config.lanes.length);
+    const indices = laneIndex == null ? this.lanes.map((_, i) => i) : [Number(laneIndex)];
     if (indices.some((i) => !Number.isInteger(i) || i < 0 || i >= this.lanes.length)) {
       return { ok: false, error: `无效的端点：${laneIndex}` };
     }
-    const config = this.getConfig();
     const started = [];
     const skipped = [];
     for (const index of indices) {
@@ -632,8 +745,9 @@ export class WorkspaceRunner {
         skipped.push({ lane: index, reason: lane.loopPromise ? '上一轮仍在停止中' : '已在运行' });
         continue;
       }
-      if (index === 1 && !config.secondaryWorkerId) {
-        skipped.push({ lane: index, reason: '端点 2 未配置端点' });
+      const laneCfg = (config.lanes && config.lanes[index]) || {};
+      if (index >= 1 && !laneCfg.workerId) {
+        skipped.push({ lane: index, reason: `端点 ${index + 1} 未配置端点` });
         continue;
       }
       lane.running = true;
@@ -641,7 +755,7 @@ export class WorkspaceRunner {
       lane.stopAfterBook = false;
       lane.abortController = new AbortController();
       lane.loopPromise = this.#runLoop(lane)
-        .catch((err) => { this.log.error(`[workspace] 端点 ${index + 1} 循环异常：${(err && err.message) || err}`); })
+        .catch((err) => { this.log.error(`[workspace] 端点 ${lane.index + 1} 循环异常：${(err && err.message) || err}`); })
         .finally(() => {
           lane.running = false;
           lane.stopping = false;
@@ -649,6 +763,7 @@ export class WorkspaceRunner {
           lane.currentTask = '';
           lane.currentBookKey = '';
           lane.activeWorkerId = '';
+          lane.activeWorkerIds = null;
           lane.startedAt = 0;
           lane.waitingLock = false;
           lane.abortController = null;
@@ -682,7 +797,7 @@ export class WorkspaceRunner {
   }
 
   pause(laneIndex = null) {
-    const indices = laneIndex == null ? [0, 1] : [Number(laneIndex)];
+    const indices = laneIndex == null ? this.lanes.map((_, i) => i) : [Number(laneIndex)];
     if (indices.some((i) => !Number.isInteger(i) || i < 0 || i >= this.lanes.length)) {
       return { ok: false, error: `无效的端点：${laneIndex}` };
     }
@@ -716,8 +831,10 @@ export class WorkspaceRunner {
         break;
       }
       const config = this.getConfig();
-      // 端点 2 的配置被清空后，当前 job 跑完就停，避免下一个任务回落到端点 1。
-      if (lane.index === 1 && !config.secondaryWorkerId) break;
+      const laneCfg = (config.lanes && config.lanes[lane.index]) || {};
+      const laneWorkerId = lane.index === 0 ? (laneCfg.workerId || config.workerId || '') : (laneCfg.workerId || '');
+      // 额外通道的配置被清空后，当前 job 跑完就停，避免回落到默认端点。
+      if (lane.index >= 1 && !laneWorkerId) break;
       const job = this.#claimNext(lane);
       if (!job) {
         const pending = this.store.listPendingWorkspaceJobs();
@@ -732,12 +849,16 @@ export class WorkspaceRunner {
       lane.waitingLock = false;
       lane.currentTask = job.task;
       lane.currentBookKey = job.bookKey || '';
-      lane.activeWorkerId = lane.index === 0 ? config.workerId : config.secondaryWorkerId;
+      lane.activeWorkerId = laneWorkerId;
+      lane.activeWorkerIds = laneWorkerId === POOL_WORKER_ID && Array.isArray(laneCfg.workerIds) && laneCfg.workerIds.length > 0
+        ? [...laneCfg.workerIds]
+        : null;
       lane.startedAt = Number(job.startedAt) || Date.now();
       await this.#runJob(job, lane);
       lane.currentTask = '';
       lane.currentBookKey = '';
       lane.activeWorkerId = '';
+      lane.activeWorkerIds = null;
       lane.startedAt = 0;
       this.#wakeWaitingLanes();
     }
@@ -823,6 +944,7 @@ export class WorkspaceRunner {
     let logs = Array.isArray(job.logs) ? [...job.logs] : [];
     const pushLog = (entry) => {
       if (!entry) return;
+      const msNum = entry && typeof entry === 'object' ? Number(entry.ms) : NaN;
       const item = typeof entry === 'string'
         ? nowLog('run', entry)
         : {
@@ -830,12 +952,16 @@ export class WorkspaceRunner {
           level: entry.level || 'info',
           scope: entry.scope || 'run',
           msg: String(entry.msg == null ? '' : entry.msg).slice(0, 500),
+          ...(entry.detail ? { detail: String(entry.detail).slice(0, 1200) } : {}),
           ...(entry.chapter !== undefined ? { chapter: entry.chapter } : {}),
           ...(entry.chapterIndex !== undefined ? { chapterIndex: entry.chapterIndex } : {}),
           ...(entry.chapterTotal !== undefined ? { chapterTotal: entry.chapterTotal } : {}),
+          ...(entry.segmentIndex !== undefined ? { segmentIndex: entry.segmentIndex } : {}),
+          ...(entry.segmentsTotal !== undefined ? { segmentsTotal: entry.segmentsTotal } : {}),
           ...(entry.segments !== undefined ? { segments: entry.segments } : {}),
+          ...(Number.isFinite(msNum) && msNum >= 0 ? { ms: Math.round(msNum) } : {}),
         };
-      logs = [...logs, item].slice(-500);
+      logs = [...logs, item].slice(-1000);
       this.store.updateWorkspaceJob(job.task, { logs });
     };
     const startedAt = Number(job.startedAt) || Date.now();
@@ -910,8 +1036,9 @@ export class WorkspaceRunner {
           concurrency: 1,
           // sync 档：没有爬虫钩子时也让站点服务端抓源（旧工作区的 syncSource 语义）
           syncSource: parsed.syncSource === true,
-          // 本 job 固定端点；空值让 TranslationPipeline 跟随翻译设置（只可能是端点 1）
+          // 本 job 固定端点或 '__pool__' 池轮转（含可选 workerIds 子池）；空值跟随翻译设置
           ...(lane.activeWorkerId ? { workerId: lane.activeWorkerId } : {}),
+          ...(Array.isArray(lane.activeWorkerIds) && lane.activeWorkerIds.length > 0 ? { workerIds: lane.activeWorkerIds } : {}),
         },
         progress: onProgress,
         onLog: pushLog,
@@ -991,10 +1118,12 @@ export class WorkspaceRunner {
         pushLog(nowLog('run', '已暂停（已完成的章/段已缓存，继续时复用）', 'warn'));
         return;
       }
+      const needAuth = Boolean(err && err.code === 'unauthorized');
+      if (needAuth) { try { requestAuth(this.store, { withWorkers: false, ua: 'daemon/workspace' }); } catch { } }
       const current = this.store.getWorkspaceJob(job.task) || job;
       const progress = {
         ...(current.progress || {}),
-        phase: 'failed', message, at: Date.now(),
+        phase: needAuth ? 'need-auth' : 'failed', message, at: Date.now(),
       };
       this.store.updateWorkspaceJob(job.task, { state: 'failed', error: message, finishedAt: 0, progress });
       this.#queueOpForRow('complete', job, {
@@ -1283,13 +1412,22 @@ export class WorkspaceRunner {
       finished: isWorkspaceJobFinished(rec),
     }));
     const cfg = this.getConfig();
+    const lanesCfg = Array.isArray(cfg.lanes) ? cfg.lanes : [];
     const lanes = this.lanes.map((lane) => {
       const row = lane.currentTask ? byTask.get(lane.currentTask) : null;
       const p = row && row.progress ? row.progress : null;
+      const laneCfg = lanesCfg[lane.index] || {};
+      const configuredWorkerId = lane.index === 0
+        ? (laneCfg.workerId || cfg.workerId || '')
+        : (laneCfg.workerId || '');
+      const effectiveWorkerId = lane.activeWorkerId || configuredWorkerId;
+      const workerIds = lane.running && Array.isArray(lane.activeWorkerIds)
+        ? lane.activeWorkerIds
+        : (Array.isArray(laneCfg.workerIds) ? laneCfg.workerIds : []);
       return {
         index: lane.index,
         key: lane.key,
-        label: lane.index === 0 ? '端点 1' : '端点 2',
+        label: `端点 ${lane.index + 1}`,
         running: lane.running,
         stopping: lane.stopping,
         stopAfterBook: lane.stopAfterBook,
@@ -1297,10 +1435,12 @@ export class WorkspaceRunner {
         currentChapter: row ? row.currentChapter : '',
         progress: p,
         requests: p ? Number(p.requests) || 0 : 0,
-        workerId: lane.activeWorkerId || (lane.index === 0 ? cfg.workerId : cfg.secondaryWorkerId),
+        workerId: effectiveWorkerId,
+        workerIds,
+        poolMode: effectiveWorkerId === POOL_WORKER_ID,
         startedAt: lane.startedAt,
         waitingLock: lane.waitingLock,
-        configured: lane.index === 0 || Boolean(cfg.secondaryWorkerId),
+        configured: lane.index === 0 || Boolean(configuredWorkerId),
       };
     });
     return {
@@ -1337,15 +1477,28 @@ export class WorkspaceRunner {
       } : null,
       siteJobs,
       siteRecords,
-      queue: rows.map((row) => ({
-        ...withMeta(row, row),
-        reason: safeParse(row.task).reason || safeParse(row.task).warning || '',
-        bookKey: safeParse(row.task).bookKey || row.bookKey,
-      })),
+      queue: rows.map((row) => {
+        const meta = withMeta(row, row);
+        const rawLogs = Array.isArray(meta.logs) ? meta.logs : [];
+        return {
+          ...meta,
+          logCount: rawLogs.length,
+          logs: rawLogs.slice(-120),
+          reason: safeParse(row.task).reason || safeParse(row.task).warning || '',
+          bookKey: safeParse(row.task).bookKey || row.bookKey,
+        };
+      }),
       stats: this.store.workspaceJobStats(),
       tombstones: this.tombstoneCount(),
       lastImport: this.store.getConfig('workspaceLastImport') || null,
     };
+  }
+
+  getJobLogs(task) {
+    const row = this.store.getWorkspaceJob(String(task || ''));
+    if (!row) return null;
+    const logs = Array.isArray(row.logs) ? row.logs : [];
+    return { task: row.task, logCount: logs.length, logs };
   }
 
   recover() {

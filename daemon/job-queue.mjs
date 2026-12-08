@@ -4,6 +4,9 @@ export function createJobQueue({ resolveRunner, log = console, cap = 50 } = {}) 
   const items = [];
   let seq = 0;
   let pumping = false;
+  let activeItem = null;
+  let activeController = null;
+  let activeDone = null;
 
   const publicItem = (it) => ({
     id: it.id, bookKey: it.bookKey, job: it.job, state: it.state,
@@ -21,20 +24,37 @@ export function createJobQueue({ resolveRunner, log = console, cap = 50 } = {}) 
         if (!item) break;
         item.state = 'running';
         item.startedAt = Date.now();
+        activeItem = item;
+        activeController = new AbortController();
+        let settleRun;
+        activeDone = new Promise((r) => { settleRun = r; });
         try {
           const runner = resolveRunner ? resolveRunner(item.job) : null;
           if (!runner) throw new Error(`${item.job} 管线未装配`);
           // progress：runner 可在执行中持续上报（publicItem 暴露给前端轮询）；不用的 runner 忽略即可
-          const result = await runner.runBook(item.bookKey, { options: item.options, progress: (p) => { item.progress = p; } });
-          item.state = 'done';
-          item.stats = (result && result.stats) || null;
+          const result = await runner.runBook(item.bookKey, {
+            signal: activeController.signal,
+            options: item.options,
+            progress: (p) => { item.progress = p; },
+          });
+          if (activeController.signal.aborted && item.state !== 'done') {
+            item.state = 'aborted';
+            item.error = item.error || '服务已请求中止';
+          } else {
+            item.state = 'done';
+            item.stats = (result && result.stats) || null;
+          }
         } catch (e) {
-          item.state = 'failed';
+          item.state = activeController && activeController.signal.aborted ? 'aborted' : 'failed';
           item.error = (e && e.message) || String(e);
           log.log(`[queue] ${item.job} ${item.bookKey} 失败: ${item.error}`);
         } finally {
           item.finishedAt = Date.now();
           if (item._settle) item._settle(publicItem(item));
+          activeItem = null;
+          activeController = null;
+          settleRun();
+          activeDone = null;
         }
         if (items.length > cap) items.splice(0, items.length - cap);
       }
@@ -51,6 +71,24 @@ export function createJobQueue({ resolveRunner, log = console, cap = 50 } = {}) 
       items.push(item);
       pump();
       return { id: item.id, item, done };
+    },
+    async abortAll(reason = '服务正在停止') {
+      let cancelled = 0;
+      for (const q of items) {
+        if (q.state === 'queued') {
+          q.state = 'aborted';
+          q.error = reason;
+          q.finishedAt = Date.now();
+          if (q._settle) q._settle(publicItem(q));
+          cancelled += 1;
+        }
+      }
+      if (activeController && activeItem) {
+        activeItem.error = reason;
+        try { activeController.abort(); } catch { /* ignore */ }
+        cancelled += 1;
+      }
+      return { cancelled, currentDone: activeDone || Promise.resolve() };
     },
     list: () => items.map(publicItem),
     get: (id) => {

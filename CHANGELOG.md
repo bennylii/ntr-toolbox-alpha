@@ -4,6 +4,15 @@ All notable changes 按版本记录；版本号跟随油猴脚本 `@version`。
 
 ## 未发布（user.js + daemon v0.8.0-alpha.25）
 
+### 改进（控制台 / 工作区 / 托盘 / 油猴：六阶段体验与可靠性路线）
+
+- 可靠性：翻译/术语/质检/工作区遇 401 统一触发站点重推凭据，旧标签页推来的过期 token 不再反向覆盖新 token；Addon 爬虫桥 `auto` 模式启动死锁与多标签抢单修复；空白快照不再墓碑现存站点任务、`workspace_ops` 只在站点域消费；助手记忆注入上限与前端口径统一（字数提示）；端点池保存前校验 id 唯一。
+- 托盘/生命周期：`POST /shutdown` 优雅退出；`EADDRINUSE` 非零退出、`.serve-port` 监听成功后再写；启动时把遗留 `running` 的 runs 标 `aborted`；Windows PID 复用不再让锁永不过期；托盘不阻塞 UI、日志 >5MB 轮转、单实例、回环绕过系统代理。
+- GPT 工作区：运行通道 2–8 条动态增减，通道可选 `__pool__` 池轮转，429 零等待换端点，`llm.maxInFlight` 自动抬到不小于通道数；新增「译文预览」弹窗（站点双语对照 + 本地分段草稿，逐行「送审」走审校队列、不直写站点）与单章前 N 段非写入试译；本地草稿表 `chapter_preview` 有界（≤15 章 / ≤1MB）。
+- 控制台打磨：`/workspace` 队列行只下发最近 120 条日志，完整日志按需 `GET /workspace/logs`；`waitingLock` 提示与跳转运行锁；重试日志按轮次分组；工作区参数/规则预设/提示词/记忆/技能各自脏标 + 侧栏 `*` + `beforeunload`；端口 1–65535 校验；窄屏会话选择器；SSE 指数退避重连；`write` 审批 300s 倒计时；审校切行自动保存未保存编辑、徽标 `99+`；LG/EPUB 校验展示 `warnings` 与跳过章节；状态页刷新/自动刷新；错误 toast 5s。
+- 控制台前端拆分：`daemon/ui.mjs` 拆为 `daemon/ui/*`（单 `<script>` 内联，零依赖不变）。
+- 油猴：排队类按钮执行中防重入；Daemon 目标入队前先探测 daemon；文库列表去重 + 限流并发；阅读页按已知源站取书路径；术语合并审核勾选实时刷新预估/半选态；术语队列面板行签名不变不重建；「填充术语表」仅列表页；离线角标区分 LNA 拦截；`/ping` 新增 `workspaceRunning`，站内工作区页提醒避免双开；面板标题 `VERSION` 与 `@version` 对齐，dev 构建带 `-dev`。
+
 ### 修复（401 自愈 / 「重新同步凭据」顺带整表覆盖 daemon 端点池）
 
 - 症状：上一轮只堵住了「自动同步（token 定时刷新）」这一条路，但 `pendingAuth` 还有几条**自动**入口：`lg-import` / `lg-readback` 遇到站点 401 会自己 `store.setConfig('authRequest', …)`，油猴 ≤5s 看到就把 `withWorkers: force` 置真，再把站点 `workspace-gpt-pipeline` 清单推给 `/auth` → `mergeAuthWorkers` 删掉 daemon 独有端点、同 id 模型/地址覆盖回站点旧值。项目卡「重新同步凭据」、审校 401 报错引导的「从站点同步」也走这条（按钮文案还写着「只取当前 token」）。

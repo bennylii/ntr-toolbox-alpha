@@ -9,7 +9,7 @@ const imp = (name) => import(pathToFileURL(path.join(here, name)).href);
 const { Store } = await imp('store.mjs');
 const { parseToolArguments, trimToBudget } = await imp('agent-llm.mjs');
 const { createAgentSession, DEFAULT_AGENT_SYSTEM, resetSummaryIfBeyond } = await imp('agent-session.mjs');
-const { createAgentLoop } = await imp('agent-loop.mjs');
+const { createAgentLoop, MEMORY_INJECT_LIMIT } = await imp('agent-loop.mjs');
 const { doingTool, askUserTool } = await imp('agent-tools.mjs');
 
 const TEST_DB = path.join(here, '.test-agent.db');
@@ -710,6 +710,35 @@ console.log('== Agent：审校提案/列表工具（只写本地，不写站点�
     assert.equal(uploads, 0, 'list_reviews 只读');
   });
   localStore.db.prepare('DELETE FROM chapter_edits WHERE bookKey = ?').run('web:syosetu/reviewtool');
+}
+
+console.log('== Agent：记忆注入上限（8000 字符） ==');
+{
+  const MEM_LIMIT_BOOK = 'web:syosetu/mem-limit';
+  store.upsertBook({ key: MEM_LIMIT_BOOK, kind: 'web', providerId: 'syosetu', novelId: 'mem-limit', origin: 'http://x', title: '记忆上限测试' });
+  let capturedSystem = '';
+  const memLoop = createAgentLoop({
+    store,
+    chat: async (params) => { capturedSystem = String(params.messages[0].content || ''); return text('ok'); },
+    tools: [],
+    log: quiet,
+  });
+  await t('记忆注入：5000 字完整保留，超出 8000 字截断到 MEMORY_INJECT_LIMIT', async () => {
+    assert.equal(MEMORY_INJECT_LIMIT, 8000);
+    const midGlobal = 'G'.repeat(5000);
+    const overBook = 'B'.repeat(9000);
+    store.setMemory('', midGlobal);
+    store.setMemory(MEM_LIMIT_BOOK, overBook);
+    const sid = store.createAgentSession({ bookKey: MEM_LIMIT_BOOK, title: 'mem-8000' });
+    const res = await memLoop.runTurn(sid, 'hello');
+    assert.equal(res.ok, true, JSON.stringify(res));
+    assert.ok(capturedSystem.includes(midGlobal), '5000 字不应被旧 4000 上限截断');
+    const bookPart = capturedSystem.split(`【本书记忆：${MEM_LIMIT_BOOK}】\n`)[1] || '';
+    const bMatch = bookPart.match(/^B+/);
+    assert.equal(bMatch ? bMatch[0].length : 0, 8000, '单块注入应截断在 8000 字');
+    store.clearMemory('');
+    store.clearMemory(MEM_LIMIT_BOOK);
+  });
 }
 
 console.log(`\n通过 ${pass}，失败 ${fail}`);

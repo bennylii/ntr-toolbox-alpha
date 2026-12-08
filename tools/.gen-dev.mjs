@@ -16,7 +16,9 @@ const out = src
   .replace(/^\/\/ @name\s+.*$/m, '// @name         NTR Toolbox Alpha (dev)')
   .replace(/^\/\/ @version\s+.*$/m, `// @version      ${devVersion}`)
   .replace(/^\/\/ @downloadURL.*$/m, '')
-  .replace(/^\/\/ @updateURL.*$/m, '');
+  .replace(/^\/\/ @updateURL.*$/m, '')
+  // 面板标题里的 VERSION 常量同步加 -dev，dev 构建一眼可辨
+  .replace(/^(\s*const VERSION = ')([^']*)(';)/m, '$1$2-dev$3');
 // 行数必须一致（只动头部那 4 行的内容），防止正则误伤正文
 if (out === src || out.split('\n').length !== src.split('\n').length) throw new Error('替换异常：dev 与主文件行数应一致');
 fs.writeFileSync(devPath, out);

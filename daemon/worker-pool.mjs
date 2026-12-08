@@ -12,6 +12,8 @@
 
 import { normalizeProfile } from './llm-protocol.mjs';
 
+export const POOL_WORKER_ID = '__pool__';
+
 const normConcurrency = (v) => {
   const n = Math.floor(Number(v));
   return Number.isFinite(n) && n >= 1 ? Math.min(100, n) : 1;
@@ -82,7 +84,7 @@ export function resolveSelections({ workers, off, llm, agentLlm, workspace } = {
   const translate = pick(llm && llm.workerId);
   const agent = pick(agentLlm && agentLlm.workerId);
   const wsRaw = String((workspace && workspace.workerId) || '');
-  const workspaceOverride = ids.includes(wsRaw) ? wsRaw : '';
+  const workspaceOverride = (ids.includes(wsRaw) || (wsRaw === POOL_WORKER_ID && ids.length > 0)) ? wsRaw : '';
   return { translate, agent, workspace: workspaceOverride || translate, workspaceOverride };
 }
 

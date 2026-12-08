@@ -6,6 +6,7 @@
 
 import { buildRequest, parseResponse, normalizeProfile } from './llm-protocol.mjs';
 
+export const POOL_WORKER_ID = '__pool__';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const abortError = () => Object.assign(new Error('aborted'), { code: 'aborted' });
 
@@ -82,6 +83,7 @@ export class LlmScheduler {
     this._rpmNext = 0;
     this._usage = { requests: 0, promptTokens: 0, completionTokens: 0 };
     this._usageByWorker = new Map();
+    this._usageByKey = new Map();
     this._stats = { requests: 0, transportRetries: 0, promptTooLong: 0, byWorker: {}, lastError: '' };
     if (Array.isArray(options.workers)) this.setWorkers(options.workers);
   }
@@ -144,7 +146,7 @@ export class LlmScheduler {
     }
   }
 
-  _pickWorker() {
+  _pickWorker(allowedSet = null, { peek = false } = {}) {
     const n = this.workers.length;
     if (n === 0) return null;
     const now = Date.now();
@@ -152,8 +154,12 @@ export class LlmScheduler {
     for (let i = 1; i <= n; i += 1) {
       const idx = (this._index + i) % n;
       const w = this.workers[idx];
+      if (allowedSet && allowedSet.size > 0 && !allowedSet.has(w.id)) continue;
       const st = this._keyState.get(w.id) || { until: 0 };
-      if (now >= st.until) { this._index = idx; return { worker: w, waitMs: 0 }; }
+      if (now >= st.until) {
+        if (!peek) this._index = idx;
+        return { worker: w, waitMs: 0 };
+      }
       const waitMs = st.until - now;
       if (!best || waitMs < best.waitMs) best = { worker: w, waitMs };
     }
@@ -302,9 +308,12 @@ export class LlmScheduler {
     ]);
   }
 
-  _account(messages, result, usage) {
+  _account(messages, result, usage, usageKey = '') {
     const workerId = String((result && result.workerId) || '');
-    const bucket = this._usageByWorker.get(workerId) || { requests: 0, promptTokens: 0, completionTokens: 0 };
+    const key = String(usageKey || '');
+    const map = key ? this._usageByKey : this._usageByWorker;
+    const bucketKey = key || workerId;
+    const bucket = map.get(bucketKey) || { requests: 0, promptTokens: 0, completionTokens: 0 };
     let promptTokens;
     let completionTokens;
     if (usage) {
@@ -326,12 +335,12 @@ export class LlmScheduler {
     bucket.requests += 1;
     bucket.promptTokens += promptTokens;
     bucket.completionTokens += completionTokens;
-    this._usageByWorker.set(workerId, bucket);
+    map.set(bucketKey, bucket);
   }
 
-  // call(messages, { signal, tools, toolChoice, workerId }) → { ok, content, reasoning, toolCalls, finishReason, workerId, … }
-  // workerId：点名要某个 worker（工作区「测试」用），不走轮转但照样过冷却/并发门/重试
-  async call(messages, { signal, tools, toolChoice, workerId = '' } = {}) {
+  // call(messages, { signal, tools, toolChoice, workerId, workerIds, usageKey }) → { ok, content, ... }
+  // workerId：点名某个 worker（工作区「测试」用）；传 '__pool__' 或 workerIds 数组则走池内轮转与 429 秒切。
+  async call(messages, { signal, tools, toolChoice, workerId = '', workerIds = null, usageKey = '' } = {}) {
     const size = estimateTokens(messages);
     if (size.chars > this.options.maxPromptChars) {
       this._stats.promptTooLong += 1;
@@ -340,11 +349,19 @@ export class LlmScheduler {
     }
     if (this.workers.length === 0) return { ok: false, error: '没有可用的翻译器' };
 
+    const allowedSet = Array.isArray(workerIds) && workerIds.length > 0
+      ? new Set(workerIds.map((x) => String(x || '').trim()).filter(Boolean))
+      : null;
+    const poolMode = workerId === POOL_WORKER_ID || Boolean(allowedSet && allowedSet.size > 0);
+
     let attempts = 0;
     for (;;) {
       if (signal && signal.aborted) return { ok: false, error: 'aborted' };
       let picked;
-      if (workerId) {
+      if (poolMode) {
+        picked = this._pickWorker(allowedSet);
+        if (!picked) return { ok: false, error: allowedSet ? '子池中没有可用端点' : '没有可用的翻译器' };
+      } else if (workerId) {
         const forced = this.workers.find((w) => w.id === workerId);
         if (!forced) return { ok: false, error: `翻译器不在池里：${workerId}` };
         const st = this._keyState.get(forced.id) || { until: 0 };
@@ -377,7 +394,7 @@ export class LlmScheduler {
       if (result.ok) {
         this._markOk(picked.worker);
         this._autoAdjust(true, result);
-        this._account(messages, result, usage);
+        this._account(messages, result, usage, usageKey);
         return result;
       }
       st.failures += 1;
@@ -387,8 +404,14 @@ export class LlmScheduler {
       if (!business) this._markCooling(picked.worker, result.retryAfterMs);
       attempts += 1;
       if (business || attempts > this.options.transportRetries || (signal && signal.aborted)) {
-        this._account(messages, result, usage);
+        this._account(messages, result, usage, usageKey);
         return result;
+      }
+      const alt = poolMode ? this._pickWorker(allowedSet, { peek: true }) : null;
+      if (alt && alt.worker.id !== picked.worker.id && alt.waitMs === 0) {
+        this._stats.transportRetries += 1;
+        this.log.log(`[llm] 端点 ${picked.worker.id} 遇错冷却（${result.error || '?'}），秒切备用端点 ${alt.worker.id}（${attempts}/${this.options.transportRetries}）`);
+        continue;
       }
       const waitMs = Math.min(this.options.maxCooldownMs, Math.max(this.options.minRetryWaitMs, Number(result.retryAfterMs) || 0));
       this._stats.transportRetries += 1;
@@ -398,16 +421,18 @@ export class LlmScheduler {
   }
 
   // 取出并清零待落库用量（管线在每轮 run 结束时调用）。
-  // 传 workerId 时只取该端点的桶（两个工作区 lane 并发时各记各的账）；不传 = 旧的全局清零。
-  takeUsage(workerId = '') {
-    if (!workerId) {
+  // 传 usageKey（run:...）或 workerId 时各自取独立桶；不传 = 旧的全局清零。
+  takeUsage(key = '') {
+    if (!key) {
       const u = this._usage;
       this._usage = { requests: 0, promptTokens: 0, completionTokens: 0 };
       this._usageByWorker.clear();
+      this._usageByKey.clear();
       return u;
     }
-    const u = this._usageByWorker.get(workerId) || { requests: 0, promptTokens: 0, completionTokens: 0 };
-    this._usageByWorker.delete(workerId);
+    const map = this._usageByKey.has(key) ? this._usageByKey : this._usageByWorker;
+    const u = map.get(key) || { requests: 0, promptTokens: 0, completionTokens: 0 };
+    map.delete(key);
     this._usage.requests = Math.max(0, this._usage.requests - u.requests);
     this._usage.promptTokens = Math.max(0, this._usage.promptTokens - u.promptTokens);
     this._usage.completionTokens = Math.max(0, this._usage.completionTokens - u.completionTokens);

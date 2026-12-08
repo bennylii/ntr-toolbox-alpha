@@ -2978,6 +2978,23 @@ await t('/workspace/test-worker：内联 worker（未保存端点）可直测；
   const bad = await wsPost('/workspace/test-worker', { worker: { id: '', model: 'm', endpoint: '' } });
   assert.equal(bad.status, 404, JSON.stringify(bad));
 });
+await t('/workspace/test-worker：已保存端点带 worker 且 key 留空时回落已存 key', async () => {
+  const saved = store.getConfig('workers');
+  store.setConfig('workers', [
+    { id: 'fb-w1', model: 'mock-glossary-1', endpoint: `${MOCK}/v1?requirekey=saved-secret-key`, key: 'saved-secret-key', concurrency: 1, profile: { id: '', values: {} } },
+  ]);
+  try {
+    const res = await wsPost('/workspace/test-worker', {
+      id: 'fb-w1',
+      worker: { id: 'fb-w1', model: 'mock-glossary-1', endpoint: `${MOCK}/v1`, key: '', profile: { id: '', values: {} } },
+    });
+    assert.equal(res.status, 200, JSON.stringify(res));
+    assert.equal(res.data.ok, true, JSON.stringify(res.data));
+    assert.equal(res.data.workerId, 'fb-w1');
+  } finally {
+    store.setConfig('workers', saved);
+  }
+});
 await t('/workspace/control stop-after-book：未运行 409；lane 校验沿用', async () => {
   const none = await wsPost('/workspace/control', { action: 'stop-after-book', lane: 0 });
   assert.equal(none.status, 409, JSON.stringify(none));
@@ -3711,6 +3728,519 @@ console.log('== 审校队列：/reviews API（edit → decide → apply → 回�
 
   await t('清理：审校测试服务器', () => { rvServer.close(); });
   store.db.prepare('DELETE FROM chapter_edits WHERE bookKey = ?').run(rvKey);
+}
+
+console.log('== Agent 记忆（/agent/memory + agent-loop 注入 + forgetBook 清理） ==');
+{
+  const MEM_BOOK = `web:mock/mock-mem-${RUN}`;
+  store.upsertBook({ key: MEM_BOOK, kind: 'web', providerId: 'mock', novelId: `mock-mem-${RUN}`, origin: MOCK, title: '记忆测试书' });
+  let seenSystem = '';
+  const memLoop = createAgentLoop({
+    store,
+    chat: async (params) => { seenSystem = String(params.messages[0].content || ''); return { ok: true, content: '收到记忆。', toolCalls: [], finishReason: 'stop' }; },
+    tools: [doingTool],
+    log: quiet,
+  });
+  const memSrv = await startServer({ store, pipeline: null, glossaryPipeline: null, scheduler: null, queue: createJobQueue({ resolveRunner: () => null, log: quiet }), makeClient, engine, agentLoop: memLoop, port: 7375, log: quiet });
+  const MEM_URL = 'http://127.0.0.1:7375';
+  const memGet = (p) => fetch(MEM_URL + p).then(async (r) => ({ status: r.status, body: await r.json() }));
+  const memPost = (p, body) => fetch(MEM_URL + p, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then(async (r) => ({ status: r.status, body: await r.json() }));
+  try {
+    await t('/agent/memory：保存、超长 400、清空与读取', async () => {
+      const init = await memGet('/agent/memory?book=' + encodeURIComponent(MEM_BOOK));
+      assert.equal(init.status, 200);
+      assert.equal(init.body.global, '');
+      assert.equal(init.body.book, '');
+
+      const over = await memPost('/agent/memory', { bookKey: '', text: 'x'.repeat(32769) });
+      assert.equal(over.status, 400, JSON.stringify(over.body));
+
+      const sg = await memPost('/agent/memory', { bookKey: '', text: '全局规范：人名保持片假名音译。' });
+      assert.equal(sg.status, 200);
+      const sb = await memPost('/agent/memory', { bookKey: MEM_BOOK, text: '本书主角译为亚历克斯。' });
+      assert.equal(sb.status, 200);
+
+      const got = await memGet('/agent/memory?book=' + encodeURIComponent(MEM_BOOK));
+      assert.equal(got.body.global, '全局规范：人名保持片假名音译。');
+      assert.equal(got.body.book, '本书主角译为亚历克斯。');
+    });
+
+    await t('agent-loop：runTurn 注入【全局记忆】与【本书记忆】', async () => {
+      const sidM = store.createAgentSession({ bookKey: MEM_BOOK, title: 'mem-loop' });
+      const res = await memLoop.runTurn(sidM, '测试记忆注入');
+      assert.equal(res.ok, true, JSON.stringify(res));
+      assert.ok(seenSystem.includes('【全局记忆】') && seenSystem.includes('人名保持片假名音译'), seenSystem);
+      assert.ok(seenSystem.includes(`【本书记忆：${MEM_BOOK}】`) && seenSystem.includes('亚历克斯'), seenSystem);
+    });
+
+    await t('/agent/memory clear 与 forgetBook 清理', async () => {
+      const clrBook = await memPost('/agent/memory', { bookKey: MEM_BOOK, action: 'clear' });
+      assert.equal(clrBook.status, 200);
+      assert.equal(store.getMemory(MEM_BOOK), null);
+
+      await memPost('/agent/memory', { bookKey: MEM_BOOK, text: '待遗忘' });
+      assert.ok(store.getMemory(MEM_BOOK));
+      store.forgetBook(MEM_BOOK);
+      assert.equal(store.getMemory(MEM_BOOK), null, 'forgetBook 应清掉单书记忆');
+      assert.ok(store.getMemory(''), 'forgetBook 不应清掉全局记忆');
+
+      const clrGlobal = await memPost('/agent/memory', { bookKey: '', action: 'clear' });
+      assert.equal(clrGlobal.status, 200);
+      assert.equal(store.getMemory(''), null);
+    });
+  } finally {
+    memSrv.close();
+  }
+}
+
+console.log('== Phase 1 P0 回归：JWT 防回退、401 自愈与端点重复 ID 拦截 ==');
+{
+  const { AuthSession } = await imp('auth-session.mjs');
+  const p1Db = path.join(os.tmpdir(), `ntr-p1-test-${RUN}.db`);
+  const p1Key = path.join(os.tmpdir(), `ntr-p1-key-${RUN}`);
+  for (const s of ['', '-wal', '-shm']) { try { fs.unlinkSync(p1Db + s); } catch { } }
+  const p1Store = new Store(p1Db);
+  const realAuth = new AuthSession({ store: p1Store, keyPath: p1Key, log: quiet });
+  const p1Srv = await startServer({
+    store: p1Store, pipeline: null, glossaryPipeline: null, scheduler: null,
+    queue: createJobQueue({ resolveRunner: () => null, log: quiet }),
+    makeClient, engine, authSession: realAuth, port: 7376, log: quiet,
+  });
+  const P1_URL = 'http://127.0.0.1:7376';
+  const p1Post = (p, body) => fetch(P1_URL + p, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then(async (r) => ({ status: r.status, body: await r.json() }));
+  const makeJwt = (expSec) => {
+    const b64 = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
+    return `${b64({ alg: 'none', typ: 'JWT' })}.${b64({ sub: 'u1', role: 'normal', exp: expSec })}.sig`;
+  };
+  try {
+    await t('/auth：已存较新 JWT 时，拒绝旧 JWT 推送且绝不覆盖', async () => {
+      const nowSec = Math.floor(Date.now() / 1000);
+      const newerJwt = makeJwt(nowSec + 7200);
+      const olderJwt = makeJwt(nowSec + 1800);
+      const newestJwt = makeJwt(nowSec + 10800);
+
+      let r = await p1Post('/auth', { token: newerJwt, origin: 'https://n.novelia.cc' });
+      assert.equal(r.status, 200);
+      assert.equal(p1Store.getConfig('token'), newerJwt);
+
+      r = await p1Post('/auth', { token: olderJwt, auto: true });
+      assert.equal(r.status, 200);
+      assert.equal(p1Store.getConfig('token'), newerJwt, '旧 JWT 被 authSession 拒收后绝不能覆盖已存新 JWT');
+
+      r = await p1Post('/auth', { token: newestJwt });
+      assert.equal(r.status, 200);
+      assert.equal(p1Store.getConfig('token'), newestJwt);
+
+      // 无 authSession 的无头实例同样保护较新 JWT
+      const noSessSrv = await startServer({
+        store: p1Store, pipeline: null, glossaryPipeline: null, scheduler: null,
+        queue: createJobQueue({ resolveRunner: () => null, log: quiet }),
+        makeClient, engine, port: 7377, log: quiet,
+      });
+      try {
+        const r2 = await fetch('http://127.0.0.1:7377/auth', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: olderJwt }) });
+        assert.equal(r2.status, 200);
+        assert.equal(p1Store.getConfig('token'), newestJwt);
+      } finally {
+        noSessSrv.close();
+      }
+    });
+
+    await t('/settings：重复端点 ID 返回 400 并保留原端点列表', async () => {
+      const prevWorkers = [{ id: 'keep-w', endpoint: 'http://127.0.0.1:8790/v1', model: 'm0', key: 'k', concurrency: 1 }];
+      let r = await p1Post('/settings', { workers: prevWorkers });
+      assert.equal(r.status, 200, JSON.stringify(r.body));
+
+      r = await p1Post('/settings', {
+        workers: [
+          { id: 'dup-id', endpoint: 'http://127.0.0.1:8790/v1', model: 'm1', key: 'k1', concurrency: 1 },
+          { id: 'dup-id', endpoint: 'http://127.0.0.1:8790/v1', model: 'm2', key: 'k2', concurrency: 1 },
+        ],
+      });
+      assert.equal(r.status, 400, JSON.stringify(r.body));
+      assert.match(r.body.error, /重复/);
+      assert.equal(p1Store.getConfig('workers').length, 1);
+      assert.equal(p1Store.getConfig('workers')[0].id, 'keep-w');
+    });
+
+    await t('401 自愈：翻译/术语/质检/工作区遇到 unauthorized 自动置 authRequest 且不降级 withWorkers', async () => {
+      const bKey = 'web:syosetu/unauth401';
+      p1Store.upsertBook({ key: bKey, kind: 'web', providerId: 'syosetu', novelId: 'unauth401', origin: MOCK, title: '401测试' });
+      const err401 = () => Object.assign(new Error('HTTP 401 未授权'), { code: 'unauthorized' });
+      const unauthMakeClient = () => ({
+        getTranslateTask: async () => { throw err401(); },
+        getNovel: async () => { throw err401(); },
+        getGlossary: async () => { throw err401(); },
+      });
+
+      const schedStub = new LlmScheduler([], { log: quiet });
+      const tp = new TranslationPipeline({ store: p1Store, engine, scheduler: schedStub, makeClient: unauthMakeClient, log: quiet });
+      p1Store.setConfig('authRequest', null);
+      await assert.rejects(() => tp.runBook(bKey, { options: { translatorId: 'gpt', level: 'normal' } }), /401/);
+      assert.ok(p1Store.getConfig('authRequest') && p1Store.getConfig('authRequest').withWorkers === false, 'TranslationPipeline 401 置 authRequest');
+
+      // 已有 withWorkers=true 请求时，401 自愈绝不降级它
+      p1Store.setConfig('authRequest', { at: Date.now(), ua: 'ui', withWorkers: true });
+      const gp = new GlossaryPipeline({ store: p1Store, engine, scheduler: schedStub, makeClient: unauthMakeClient, log: quiet });
+      await assert.rejects(() => gp.runBook(bKey), /401/);
+      assert.equal(p1Store.getConfig('authRequest').withWorkers, true, 'GlossaryPipeline 401 不降级 withWorkers');
+
+      p1Store.setConfig('authRequest', null);
+      const cp = new CheckPipeline({ store: p1Store, engine, makeClient: unauthMakeClient, log: quiet });
+      await assert.rejects(() => cp.runBook(bKey), /401/);
+      assert.equal(p1Store.getConfig('authRequest').withWorkers, false, 'CheckPipeline 401 置 authRequest');
+    });
+
+    await t('Phase 2 生命周期：abortStaleRuns / abortAll / POST /shutdown / EADDRINUSE 抛错', async () => {
+      const rRunning = p1Store.startRun('web:syosetu/unauth401', 'translate');
+      const rDone = p1Store.startRun('web:syosetu/unauth401', 'check');
+      p1Store.finishRun(rDone, 'done', { ok: true });
+      const changed = p1Store.abortStaleRuns('crash-cleanup');
+      assert.equal(changed, 1);
+      const runs = p1Store.listRuns(10);
+      assert.equal(runs.find((x) => x.id === rRunning).state, 'aborted');
+      assert.equal(runs.find((x) => x.id === rRunning).stats.error, 'crash-cleanup');
+      assert.equal(runs.find((x) => x.id === rDone).state, 'done');
+
+      const aq = createJobQueue({
+        resolveRunner: () => ({
+          runBook: (_bk, { signal }) => new Promise((resolve, reject) => {
+            if (signal.aborted) { reject(new Error('already aborted')); return; }
+            signal.addEventListener('abort', () => reject(new Error('signal aborted')), { once: true });
+          }),
+        }),
+        log: quiet,
+      });
+      const j1 = aq.enqueue({ bookKey: 'b1', job: 'translate' });
+      const j2 = aq.enqueue({ bookKey: 'b2', job: 'check' });
+      await new Promise((r) => setTimeout(r, 30));
+      const ab = await aq.abortAll('unit-stop');
+      await ab.currentDone;
+      const d1 = await j1.done;
+      const d2 = await j2.done;
+      assert.equal(d1.state, 'aborted', JSON.stringify(d1));
+      assert.equal(d2.state, 'aborted', JSON.stringify(d2));
+
+      // 未传 onShutdown 的服务器（p1Srv）：POST /shutdown 返回 501
+      const noCb = await p1Post('/shutdown', {});
+      assert.equal(noCb.status, 501);
+
+      // 带 onShutdown 的服务器：非回环 Origin → 403；本机/无 Origin → 200 并异步触发回调；同端口 EADDRINUSE → reject
+      let shutdownReason = '';
+      const shutSrv = await startServer({
+        store: p1Store, pipeline: null, glossaryPipeline: null, scheduler: null,
+        queue: aq, makeClient, engine, port: 7378, log: quiet,
+        onShutdown: (why) => { shutdownReason = why; },
+      });
+      try {
+        await assert.rejects(() => startServer({
+          store: p1Store, pipeline: null, glossaryPipeline: null, scheduler: null,
+          queue: aq, makeClient, engine, port: 7378, log: quiet,
+        }), (e) => e && e.code === 'EADDRINUSE');
+
+        const badOrigin = await fetch('http://127.0.0.1:7378/shutdown', {
+          method: 'POST', headers: { Origin: 'https://n.novelia.cc' },
+        });
+        assert.equal(badOrigin.status, 403, '外站 Origin 禁止关闭本机 daemon');
+
+        const okShut = await fetch('http://127.0.0.1:7378/shutdown', { method: 'POST' }).then((r) => r.json());
+        assert.equal(okShut.ok, true);
+        assert.equal(okShut.shuttingDown, true);
+        await new Promise((r) => setTimeout(r, 50));
+        assert.equal(shutdownReason, 'http');
+      } finally {
+        shutSrv.close();
+      }
+    });
+
+    await t('Phase 3 痛点 1：调度器池轮转 / 子池白名单 / 429 零等待秒切 / usageKey 独立记账', async () => {
+      const w1 = { id: 'p3-w1', model: 'm1', endpoint: 'http://127.0.0.1:8790/v1', key: 'k1', concurrency: 1 };
+      const w2 = { id: 'p3-w2', model: 'm2', endpoint: 'http://127.0.0.1:8790/v1', key: 'k2', concurrency: 1 };
+      const w3 = { id: 'p3-w3', model: 'm3', endpoint: 'http://127.0.0.1:8790/v1', key: 'k3', concurrency: 1 };
+      const sc = new LlmScheduler({
+        engine, log: quiet,
+        options: { workers: [w1, w2, w3], maxInFlight: 3, transportRetries: 3, minRetryWaitMs: 5000 },
+      });
+      const seenWorkers = [];
+      sc._request = async (worker) => {
+        seenWorkers.push(worker.id);
+        if (worker.id === 'p3-w1') {
+          return { ok: false, status: 429, error: 'rate limit 429', retryAfterMs: 30000, workerId: worker.id };
+        }
+        return { ok: true, content: 'ok-' + worker.id, workerId: worker.id, usage: { promptTokens: 10, completionTokens: 5 } };
+      };
+      const t0 = Date.now();
+      const res = await sc.call([{ role: 'user', content: 'hi' }], {
+        workerId: '__pool__', workerIds: ['p3-w1', 'p3-w2'], usageKey: 'run:p3-1',
+      });
+      const elapsed = Date.now() - t0;
+      assert.equal(res.ok, true, JSON.stringify(res));
+      assert.equal(res.workerId, 'p3-w2');
+      assert.deepEqual(seenWorkers, ['p3-w1', 'p3-w2'], '只能在子池 [w1, w2] 内轮转，绝不落到 w3');
+      assert.ok(elapsed < 1000, '429 秒切备用不得睡眠 minRetryWaitMs(5s) 或 30s，耗时=' + elapsed);
+      const u1 = sc.takeUsage('run:p3-1');
+      assert.equal(u1.requests, 1);
+      assert.equal(sc.takeUsage('p3-w2').requests, 0, 'usageKey 与固定 worker 桶不重复记账');
+      assert.equal(sc.takeUsage('').requests, 0, '全局余量已归零');
+    });
+
+    await t('Phase 3 痛点 1：动态 N 通道配置 / 并发自动抬升 / add-lane 与 remove-lane', async () => {
+      const wPool = [
+        { id: 'c1', model: 'm1', endpoint: 'http://127.0.0.1:8790/v1', key: 'k1', concurrency: 1 },
+        { id: 'c2', model: 'm2', endpoint: 'http://127.0.0.1:8790/v1', key: 'k2', concurrency: 1 },
+        { id: 'c3', model: 'm3', endpoint: 'http://127.0.0.1:8790/v1', key: 'k3', concurrency: 1 },
+      ];
+      p1Store.setConfig('workers', wPool);
+      p1Store.setConfig('workerOff', {});
+      p1Store.setConfig('llm', { workerId: 'c1', maxInFlight: 1 });
+      const p3Sched = new LlmScheduler({ engine, store: p1Store, log: quiet, options: { maxInFlight: 1, workers: wPool } });
+      const p3Runner = new WorkspaceRunner({ store: p1Store, pipeline: { async runBook() { return { stats: {} }; } }, log: quiet });
+      const p3Srv = await startServer({
+        store: p1Store, pipeline: null, glossaryPipeline: null, scheduler: p3Sched,
+        queue: createJobQueue({ resolveRunner: () => null, log: quiet }),
+        makeClient, engine, workspaceRunner: p3Runner, port: 7379, log: quiet,
+      });
+      const P3 = 'http://127.0.0.1:7379';
+      const postP3 = (u, b) => fetch(P3 + u, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(b) }).then(async (r) => ({ status: r.status, body: await r.json() }));
+      try {
+        // 1) 添加第 3 条通道
+        let r = await postP3('/workspace/control', { action: 'add-lane' });
+        assert.equal(r.status, 200, JSON.stringify(r.body));
+        assert.equal(r.body.state.lanes.length, 3);
+
+        // 2) 允许多个通道同时使用 __pool__，但固定同一单端点被拒
+        r = await postP3('/workspace/config', {
+          lanes: [
+            { workerId: '__pool__', workerIds: ['c1', 'c2'] },
+            { workerId: 'c2' },
+            { workerId: 'c2' },
+          ],
+        });
+        assert.equal(r.status, 400);
+        assert.match(r.body.error, /不能与端点/);
+
+        r = await postP3('/workspace/config', {
+          lanes: [
+            { workerId: '__pool__', workerIds: ['c1', 'c2'] },
+            { workerId: '__pool__' },
+            { workerId: 'c3' },
+          ],
+        });
+        assert.equal(r.status, 200, JSON.stringify(r.body));
+        assert.deepEqual(r.body.llmAdjusted, { from: 1, to: 3 }, '3 条活跃通道将 maxInFlight 1 → 3');
+        assert.equal(p3Sched.options.maxInFlight, 3);
+
+        // 3) maxInFlight=0（自动档）保持 0 不动
+        await postP3('/settings', { llm: { maxInFlight: 0 } });
+        r = await postP3('/workspace/config', { laneUpdate: { index: 1, workerId: 'c2' } });
+        assert.equal(r.status, 200);
+        assert.equal(r.body.llmAdjusted, undefined, 'maxInFlight=0 自动档不改写');
+        assert.equal(p3Sched.options.maxInFlight, 0);
+
+        // 4) 移除第 3 条通道；不能移除基础 0/1 通道
+        r = await postP3('/workspace/control', { action: 'remove-lane', lane: 2 });
+        assert.equal(r.status, 200);
+        assert.equal(r.body.state.lanes.length, 2);
+        const badRm = await postP3('/workspace/control', { action: 'remove-lane', lane: 0 });
+        assert.equal(badRm.status, 409);
+      } finally {
+        p3Srv.close();
+      }
+    });
+
+    await t('Phase 4 痛点 2：chapter_preview 有界 LRU（≤15 章 / ≤1MB）与 forgetBook 联动', async () => {
+      p1Store.clearChapterPreviews();
+      for (let i = 1; i <= 18; i += 1) {
+        p1Store.upsertChapterPreview('web:lru/1', `c${i}`, {
+          title: `章${i}`, state: 'translating', segmentsTotal: 2, segmentsDone: 1,
+          segments: [{ index: 1, jp: [`jp-${i}`], zh: [`zh-${i}`] }],
+          updatedAt: 1000 + i,
+        });
+      }
+      const kept = p1Store.listChapterPreviews('web:lru/1');
+      assert.equal(kept.length, 15, '全局最多保留 15 章');
+      assert.equal(p1Store.getChapterPreview('web:lru/1', 'c1'), null, '最早的 c1 已淘汰');
+      assert.ok(p1Store.getChapterPreview('web:lru/1', 'c18'), '最新的 c18 保留');
+
+      p1Store.clearChapterPreviews();
+      p1Store.upsertChapterPreview('web:lru/2', 'old', {
+        segments: [{ index: 1, jp: ['a'.repeat(1500)], zh: ['b'.repeat(1500)] }],
+        updatedAt: 2000,
+      }, { maxChapters: 15, maxBytes: 4096 });
+      p1Store.upsertChapterPreview('web:lru/2', 'new', {
+        segments: [{ index: 1, jp: ['c'.repeat(1200)], zh: ['d'.repeat(1200)] }],
+        updatedAt: 2001,
+      }, { maxChapters: 15, maxBytes: 4096 });
+      assert.equal(p1Store.getChapterPreview('web:lru/2', 'old'), null, '总字节超 4096 时优先淘汰旧章');
+      assert.ok(p1Store.getChapterPreview('web:lru/2', 'new'));
+
+      p1Store.upsertBook({ key: 'web:lru/forget', kind: 'web', providerId: 'mock', novelId: 'forget-1', origin: MOCK, title: 'f' });
+      p1Store.upsertChapterPreview('web:lru/forget', 'c1', { segments: [{ index: 1, jp: ['x'], zh: ['y'] }] });
+      assert.equal(p1Store.listChapterPreviews('web:lru/forget').length, 1);
+      p1Store.forgetBook('web:lru/forget');
+      assert.equal(p1Store.listChapterPreviews('web:lru/forget').length, 0, 'forgetBook 联动清空 chapter_preview');
+      p1Store.clearChapterPreviews();
+    });
+
+    await t('Phase 4 痛点 2：工作区预览全链路（只读目录/双语预览+草稿/手工送审/非写入试译，零书锁零上传）', async () => {
+      const { createReviewService } = await imp('review-service.mjs');
+      const { TranslationPipeline } = await imp('translate-pipeline.mjs');
+      const { acquireBookLock } = await imp('book-lock.mjs');
+      const P4_BOOK = `mock-trans-p4-${RUN}`;
+      const p4Key = `web:mock/${P4_BOOK}`;
+      const p4Task = `web/mock/${P4_BOOK}?level=all&startIndex=0&endIndex=2`;
+      p1Store.setConfig('origin', MOCK);
+      const mockBook = { key: p4Key, kind: 'web', providerId: 'mock', novelId: P4_BOOK, origin: MOCK, title: '' };
+      await makeClient(mockBook).uploadChapter(mockBook, 't1', {
+        glossaryId: 'g-current',
+        paragraphsZh: Array.from({ length: 6 }, (_, i) => `旧译第${i + 1}行`),
+      }, 'gpt', '');
+      p1Store.upsertChapterPreview(p4Key, 't2', {
+        title: '第二章草稿', state: 'paused', segmentsTotal: 2, segmentsDone: 1,
+        segments: [{ index: 1, jp: ['草稿原文1', '草稿原文2'], zh: ['草稿译文1', '草稿译文2'] }],
+      });
+      const lock = acquireBookLock({ store: p1Store, bookKey: p4Key, role: 'translate' });
+
+      const wPool = [{ id: 'p4-w', model: 'm4', endpoint: `${MOCK}/v1`, key: 'k4', concurrency: 1 }];
+      p1Store.setConfig('workers', wPool);
+      p1Store.setConfig('workerOff', {});
+      const p4Sched = new LlmScheduler({ engine, store: p1Store, log: quiet, options: { workers: wPool, maxInFlight: 2 } });
+      p4Sched._request = async () => ({
+        ok: true,
+        content: '#1:试译行1\n#2:试译行2\n#3:试译行3\n#4:试译行4\n#5:试译行5\n#6:试译行6',
+        workerId: 'p4-w',
+        usage: { promptTokens: 9, completionTokens: 6 },
+      });
+      const p4Pipe = new TranslationPipeline({ store: p1Store, scheduler: p4Sched, makeClient, log: quiet });
+      const p4Review = createReviewService({ store: p1Store, makeClient, log: quiet });
+      const p4Runner = new WorkspaceRunner({ store: p1Store, pipeline: p4Pipe, log: quiet });
+      p4Runner.setConfig({ lanes: [{ workerId: 'p4-w' }, { workerId: '' }] });
+      const p4Srv = await startServer({
+        store: p1Store, pipeline: p4Pipe, glossaryPipeline: null, scheduler: p4Sched,
+        queue: createJobQueue({ resolveRunner: () => null, log: quiet }),
+        makeClient, engine, workspaceRunner: p4Runner, reviewService: p4Review, port: 7380, log: quiet,
+      });
+      const P4 = 'http://127.0.0.1:7380';
+      const get4 = (u) => fetch(P4 + u).then(async (r) => ({ status: r.status, body: await r.json() }));
+      const post4 = (u, b) => fetch(P4 + u, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(b) }).then(async (r) => ({ status: r.status, body: await r.json() }));
+      try {
+        const chRes = await get4('/workspace/chapters?task=' + encodeURIComponent(p4Task));
+        assert.equal(chRes.status, 200, JSON.stringify(chRes.body));
+        assert.equal(chRes.body.bookKey, p4Key);
+        assert.equal(chRes.body.chapters.length, 2, 'startIndex=0&endIndex=2 应切片成 2 章');
+        assert.equal(chRes.body.chapters[1].draft.state, 'paused');
+
+        const prevRes = await get4(`/workspace/chapter-preview?task=${encodeURIComponent(p4Task)}&chapterId=t1`);
+        assert.equal(prevRes.status, 200, JSON.stringify(prevRes.body));
+        assert.equal(prevRes.body.site.paragraphJp.length, 6);
+        assert.equal(prevRes.body.site.paragraphZh[0], '旧译第1行');
+        const draftRes = await get4(`/workspace/chapter-preview?task=${encodeURIComponent(p4Task)}&chapterId=t2&mode=draft`);
+        assert.equal(draftRes.status, 200);
+        assert.equal(draftRes.body.site, null, 'mode=draft 不发站点请求');
+        assert.equal(draftRes.body.draft.segments[0].zh[1], '草稿译文2');
+
+        const beforeStats = await fetch(`${MOCK}/__stats`).then((r) => r.json());
+        const propRes = await post4('/reviews/propose', {
+          task: p4Task, chapterId: 't1', edits: [{ n: 1, text: '手工改写第1行' }], note: 'P4 预览送审',
+        });
+        assert.equal(propRes.status, 200, JSON.stringify(propRes.body));
+        assert.equal(propRes.body.count, 1);
+        const siteAfterProp = await makeClient(mockBook).getChapterTask(mockBook, 't1', 'gpt', '', { sync: false });
+        assert.equal(siteAfterProp.oldParagraphZh[0], '旧译第1行', '送审绝不直接改写站点译文');
+        const afterPrev = await get4(`/workspace/chapter-preview?task=${encodeURIComponent(p4Task)}&chapterId=t1&mode=draft`);
+        assert.equal(afterPrev.body.pendingEdits.length, 1);
+        assert.equal(afterPrev.body.pendingEdits[0].lineNo, 1);
+
+        const dryRes = await post4('/workspace/chapter-dryrun', {
+          task: p4Task, chapterId: 't1', maxSegments: 1,
+        });
+        assert.equal(dryRes.status, 200, JSON.stringify(dryRes.body));
+        assert.equal(dryRes.body.testedSegments, 1);
+        assert.equal(dryRes.body.segments[0].lines.length, 6);
+        assert.equal(dryRes.body.segments[0].lines[0].dryZh, '试译行1');
+        assert.equal(dryRes.body.segments[0].lines[0].oldZh, '旧译第1行');
+        const siteAfterDry = await makeClient(mockBook).getChapterTask(mockBook, 't1', 'gpt', '', { sync: false });
+        assert.equal(siteAfterDry.oldParagraphZh[0], '旧译第1行', 'dryrun 绝不上传站点');
+        const afterStats = await fetch(`${MOCK}/__stats`).then((r) => r.json());
+        assert.equal(afterStats.lastChapterUpload.chapterId, beforeStats.lastChapterUpload.chapterId, '站点最近上传记录保持不变');
+      } finally {
+        lock.release();
+        p4Srv.close();
+        p1Store.forgetBook(p4Key);
+      }
+    });
+
+    await t('Phase 5 控制台后端契约：/workspace 裁剪 logs / /workspace/logs 全量 / serve.port 校验 / regenerate approvalMode', async () => {
+      const p5Task = `web/mock/p5-logs-${Date.now()}?level=all&startIndex=0&endIndex=1`;
+      const p5Logs = Array.from({ length: 150 }, (_, i) => ({ at: 1700000000000 + i, level: 'info', scope: 'run', msg: `日志#${i + 1}` }));
+      p1Store.addWorkspaceJob({ task: p5Task, description: 'p5 logs', bookKey: 'web:mock/p5-logs', state: 'done', logs: p5Logs });
+      const recorded = [];
+      const p5Loop = {
+        registry: new Map(),
+        options: {},
+        running: () => false,
+        skills: null,
+        runTurn: async (sessionId, text, opts) => { recorded.push({ sessionId, text, opts }); return { ok: true, steps: 0 }; },
+      };
+      const p5Runner = new WorkspaceRunner({ store: p1Store, pipeline: { async runBook() { return { stats: {} }; } }, log: quiet });
+      const p5Srv = await startServer({
+        store: p1Store, pipeline: null, glossaryPipeline: null, scheduler: null,
+        queue: createJobQueue({ resolveRunner: () => null, log: quiet }),
+        makeClient, engine, workspaceRunner: p5Runner, agentLoop: p5Loop, port: 7381, log: quiet,
+      });
+      const P5 = 'http://127.0.0.1:7381';
+      const get5 = (u) => fetch(P5 + u).then(async (r) => ({ status: r.status, body: await r.json() }));
+      const post5 = (u, b) => fetch(P5 + u, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(b) }).then(async (r) => ({ status: r.status, body: await r.json() }));
+      let sid = '';
+      try {
+        // 1) serve.port 非法值 400（且不落库）
+        for (const bad of [0, 70000, 'abc', 1.5]) {
+          const r = await post5('/settings', { serve: { port: bad } });
+          assert.equal(r.status, 400, `port=${bad}: ${JSON.stringify(r.body)}`);
+          assert.match(r.body.error, /1–65535/);
+        }
+        // 2) /workspace 队列行裁剪 logs，保留 logCount
+        const ws = await get5('/workspace');
+        assert.equal(ws.status, 200, JSON.stringify(ws.body).slice(0, 200));
+        const rows = (ws.body.state && ws.body.state.queue) || ws.body.queue || [];
+        const row = rows.find((x) => x.task === p5Task);
+        assert.ok(row, '队列里应有 p5 任务：' + JSON.stringify(Object.keys(ws.body)));
+        assert.equal(row.logCount, 150);
+        assert.equal(row.logs.length, 120);
+        assert.equal(row.logs[119].msg, '日志#150');
+        // 3) /workspace/logs 全量
+        const full = await get5('/workspace/logs?task=' + encodeURIComponent(p5Task));
+        assert.equal(full.status, 200, JSON.stringify(full.body).slice(0, 200));
+        assert.equal(full.body.logCount, 150);
+        assert.equal(full.body.logs.length, 150);
+        assert.equal((await get5('/workspace/logs')).status, 400);
+        assert.equal((await get5('/workspace/logs?task=nope')).status, 404);
+        // 4) regenerate 透传 approvalMode
+        sid = p1Store.createAgentSession({ bookKey: '', title: 'p5' });
+        p1Store.appendAgentMessage({ sessionId: sid, role: 'user', content: '重跑这句' });
+        const rg = await post5('/agent/message/regenerate', { session: sid, approvalMode: 'auto' });
+        assert.equal(rg.status, 202, JSON.stringify(rg.body));
+        for (let i = 0; i < 20 && recorded.length === 0; i += 1) await new Promise((r) => setTimeout(r, 25));
+        assert.equal(recorded.length, 1);
+        assert.equal(recorded[0].text, '重跑这句');
+        assert.equal(recorded[0].opts.approvalMode, 'auto');
+        assert.equal(recorded[0].opts.appendUserMessage, false);
+        const rg2 = await post5('/agent/message/regenerate', { session: sid, approvalMode: 'bogus' });
+        assert.equal(rg2.status, 202);
+        for (let i = 0; i < 20 && recorded.length < 2; i += 1) await new Promise((r) => setTimeout(r, 25));
+        assert.equal(recorded[1].opts.approvalMode, undefined);
+      } finally {
+        p5Srv.close();
+        p1Store.deleteWorkspaceJob(p5Task);
+        if (sid) p1Store.deleteAgentSession(sid);
+      }
+    });
+  } finally {
+    p1Srv.close();
+    p1Store.close();
+    for (const s of ['', '-wal', '-shm']) { try { fs.unlinkSync(p1Db + s); } catch { } }
+    try { fs.unlinkSync(p1Key); } catch { }
+  }
 }
 
 console.log(`\n通过 ${pass}，失败 ${fail}`);

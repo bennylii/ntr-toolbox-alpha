@@ -240,6 +240,15 @@ t('按 id 找得到，返回归一化形状', () => {
 });
 t('找不到返回 null', () => assert.equal(W.findWorker([w('a')], 'zzz'), null));
 
+t('resolveSelections：__pool__ 在池非空时保留，空池时清空', () => {
+  const s1 = W.resolveSelections({ workers: [w('a'), w('b')], off: {}, llm: { workerId: 'a' }, workspace: { workerId: W.POOL_WORKER_ID } });
+  assert.equal(s1.workspaceOverride, W.POOL_WORKER_ID);
+  assert.equal(s1.workspace, W.POOL_WORKER_ID);
+  const s2 = W.resolveSelections({ workers: [], off: {}, llm: {}, workspace: { workerId: W.POOL_WORKER_ID } });
+  assert.equal(s2.workspaceOverride, '');
+  assert.equal(s2.workspace, '');
+});
+
 console.log('');
 console.log(`通过 ${pass}，失败 ${fail}`);
 process.exit(fail === 0 ? 0 : 1);

@@ -7,6 +7,7 @@ import crypto from 'node:crypto';
 import { LlmScheduler } from './scheduler.mjs';
 import { resolveWorkerId } from './worker-pool.mjs';
 import { acquireBookLock } from './book-lock.mjs';
+import { requestAuth } from './auth-request.mjs';
 
 export class GlossaryPipeline {
   constructor({ store, engine, workers, scheduler, makeClient, log = console, options = {} }) {
@@ -204,6 +205,7 @@ export class GlossaryPipeline {
       return { stats, clusters: clusters.clusters.length, proposalId };
     } catch (e) {
       const state = e.code === 'unauthorized' ? 'need-auth' : 'failed';
+      if (state === 'need-auth') { try { requestAuth(this.store, { withWorkers: false, ua: 'daemon/glossary' }); } catch { } }
       this.store.finishRun(runId, state, { error: String((e && e.message) || e) });
       this.store.setBookState(bookKey, state);
       throw e;

@@ -15,7 +15,7 @@ export function lockPid(holder) {
   return m ? Number(m[1]) : 0;
 }
 
-// true=存活；false=明确已退出（ESRCH）；null=无法判断（没有 PID / 权限不足等）
+// true=存活；false=明确已退出（ESRCH）；null=无法判断（没有 PID / EPERM 权限不足或系统 PID 复用等）
 export function pidAlive(pid) {
   const n = Number(pid) || 0;
   if (!n) return null;
@@ -23,7 +23,8 @@ export function pidAlive(pid) {
     process.kill(n, 0);
     return true;
   } catch (e) {
-    return e && e.code === 'ESRCH' ? false : true;
+    if (e && e.code === 'ESRCH') return false;
+    return null;   // EPERM 等无法确认归属：由 TTL / bootTime 接管，防止 PID 复用永不释放
   }
 }
 

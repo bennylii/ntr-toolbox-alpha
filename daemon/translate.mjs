@@ -442,7 +442,7 @@ export async function translateSegment(lines, context) {
   if (!segmentHasTranslatableText(lines)) return [...lines];
   const log = context.log || (() => { });
   let retry = 0;
-  const bump = () => { retry += 1; if (context.onRetry) context.onRetry(retry); };
+  const bump = (detail) => { retry += 1; if (context.onRetry) context.onRetry(retry, detail || null); };
   // 条目级补发（③）：已拿到的行按原位保存；免译行原样保留、不占编号。整段重试时重置回全量。
   const resetPending = () => {
     const got = lines.map((line) => (isPassthroughLine(line) ? line : null));
@@ -462,7 +462,7 @@ export async function translateSegment(lines, context) {
       if (context.wait && err && err.retryAfterMs) {
         try { await context.wait(err.retryAfterMs); } catch (e) { throw err; }
       }
-      bump();
+      bump({ reason: 'error', error: message, retryAfterMs: Number(err && err.retryAfterMs) || 0 });
       continue;
     }
     let hit = 0;
@@ -474,26 +474,28 @@ export async function translateSegment(lines, context) {
     if (hit === 0) {
       // 全失败（一条编号都没对账上）：真实原因常是模型改说「抱歉我无法翻译这段」，
       // 不是行数差一。带上模型原文前几十字，一眼能分清是「拒译」还是「格式不守」。
-      const snippet = String((parsed && parsed.raw) || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+      const rawText = String((parsed && parsed.raw) || '');
+      const snippet = rawText.replace(/\s+/g, ' ').trim().slice(0, 80);
       log(snippet
         ? `输出错误：未按 #编号 格式输出（模型返回：${snippet}）`
         : '输出错误：未按 #编号 格式输出（模型返回为空）');
       ({ got, pending } = resetPending());
-      bump();
+      bump({ reason: 'format', snippet, raw: rawText.slice(0, 400) });
       continue;
     }
     pending = lines.map((line, idx) => ({ idx, line })).filter((p) => got[p.idx] === null);
     if (pending.length > 0) {
       log(`输出错误：缺少 ${pending.length} 行，下一轮只补发缺失行`);
-      bump();
+      bump({ reason: 'missing', missing: pending.length, total: lines.length });
       continue;
     }
     // 只看真正送译的行：免译行（分隔线里的 …/— 与 join 空格都算在 RE_CHINESE 里）会把
     // 漏译日文稀释到 pZh>0.75 以下阈值以上，误判成中文放行。
-    if (!detectChinese(got.filter((line) => !isPassthroughLine(line)).join(' '))) {
+    const zhSample = got.filter((line) => !isPassthroughLine(line)).join(' ');
+    if (!detectChinese(zhSample)) {
       log('输出错误：输出语言不是中文');
       ({ got, pending } = resetPending());
-      bump();
+      bump({ reason: 'not-chinese', sample: zhSample.slice(0, 200) });
       continue;
     }
     return got;

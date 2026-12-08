@@ -361,8 +361,29 @@ await t('instance lock：真实子进程持有 → 拒绝；退出后可接管',
   }
   assert.equal(await waitUntil(() => !L.pidAlive(child.pid), 3000), true, '子进程 PID 仍被判定存活');
   const lock = I.acquireInstanceLock(db, { label: 'parent' });
-  assert.equal(JSON.parse(fs.readFileSync(lock.path, 'utf8')).label, 'parent');
+  const lockBody = JSON.parse(fs.readFileSync(lock.path, 'utf8'));
+  assert.equal(lockBody.label, 'parent');
+  assert.ok(Number(lockBody.bootTime) > 0, '单实例锁记录开机时间戳 bootTime');
   lock.release();
+});
+
+await t('instance lock：跨系统重启（bootTime 偏差 > 60s）即使旧 PID 碰巧存活也可接管', async () => {
+  const db = path.join(dir, 'inst-reboot.db');
+  const lockPath = I.instanceLockPath(db);
+  const child = aliveChild();
+  try {
+    const staleBoot = Math.round((Date.now() - os.uptime() * 1000) / 1000) - 3600;
+    fs.writeFileSync(lockPath, JSON.stringify({
+      pid: child.pid, at: Date.now(), bootTime: staleBoot, dbPath: db, label: 'pre-reboot',
+    }), 'utf8');
+    const lock = I.acquireInstanceLock(db, { label: 'post-reboot' });
+    assert.equal(JSON.parse(fs.readFileSync(lockPath, 'utf8')).pid, process.pid);
+    lock.release();
+  } finally {
+    child.kill();
+    await new Promise((r) => child.once('exit', r));
+    fs.rmSync(lockPath, { force: true });
+  }
 });
 
 console.log('== origin 迁移 ==');

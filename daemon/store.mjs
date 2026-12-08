@@ -4,6 +4,9 @@ import { DatabaseSync } from 'node:sqlite';
 import crypto from 'node:crypto';
 import { LOCK_TTL_MS, lockPid, pidAlive } from './book-lock.mjs';
 
+export const CHAPTER_PREVIEW_MAX_CHAPTERS = 15;
+export const CHAPTER_PREVIEW_MAX_BYTES = 1024 * 1024;
+
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS books (
   key TEXT PRIMARY KEY, kind TEXT, providerId TEXT, novelId TEXT, origin TEXT,
@@ -127,6 +130,24 @@ CREATE TABLE IF NOT EXISTS chapter_edits (
   createdAt INTEGER, decidedAt INTEGER, appliedAt INTEGER, error TEXT DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_chapter_edits_book ON chapter_edits(bookKey, state, chapterId, lineNo);
+CREATE TABLE IF NOT EXISTS memories (
+  bookKey TEXT PRIMARY KEY,
+  text TEXT NOT NULL DEFAULT '',
+  updateAt INTEGER
+);
+-- 有界本地分段草稿缓存（供工作区预览进行中/中断段落；全局 LRU ≤15 章 / ≤1MB）
+CREATE TABLE IF NOT EXISTS chapter_preview (
+  bookKey TEXT NOT NULL,
+  chapterKey TEXT NOT NULL,
+  title TEXT DEFAULT '',
+  state TEXT DEFAULT 'translating',
+  segmentsTotal INTEGER DEFAULT 0,
+  segmentsDone INTEGER DEFAULT 0,
+  segmentsJson TEXT DEFAULT '[]',
+  updatedAt INTEGER NOT NULL,
+  PRIMARY KEY (bookKey, chapterKey)
+);
+CREATE INDEX IF NOT EXISTS idx_chapter_preview_updated ON chapter_preview(updatedAt);
 `;
 
 const parseJson = (text, fallback) => {
@@ -208,6 +229,8 @@ export class Store {
       'DELETE FROM locks WHERE bookKey = ?',
       'DELETE FROM workspace_jobs WHERE bookKey = ?',
       'DELETE FROM chapter_edits WHERE bookKey = ?',
+      'DELETE FROM memories WHERE bookKey = ?',
+      'DELETE FROM chapter_preview WHERE bookKey = ?',
     ]) this.db.prepare(sql).run(key);
   }
 
@@ -287,6 +310,31 @@ export class Store {
   }
   clearPrompt(bookKey, slot) {
     this.db.prepare('DELETE FROM prompts WHERE bookKey = ? AND slot = ?').run(bookKey || '', slot || '');
+  }
+
+  // ---- Agent 记忆（bookKey='' 为全局记忆，否则为单书记忆） ----
+  getMemory(bookKey = '') {
+    return this.db.prepare('SELECT bookKey, text, updateAt FROM memories WHERE bookKey = ?').get(String(bookKey || '')) || null;
+  }
+  listMemories(bookKey = '') {
+    const k = String(bookKey || '');
+    return k
+      ? this.db.prepare("SELECT bookKey, text, updateAt FROM memories WHERE bookKey = '' OR bookKey = ? ORDER BY bookKey").all(k)
+      : this.db.prepare('SELECT bookKey, text, updateAt FROM memories ORDER BY bookKey').all();
+  }
+  setMemory(bookKey = '', text = '') {
+    const k = String(bookKey || '');
+    const t = String(text == null ? '' : text);
+    const now = Date.now();
+    this.db.prepare(`
+      INSERT INTO memories(bookKey, text, updateAt) VALUES(?, ?, ?)
+      ON CONFLICT(bookKey) DO UPDATE SET text = excluded.text, updateAt = excluded.updateAt
+    `).run(k, t, now);
+    return { bookKey: k, text: t, updateAt: now };
+  }
+  clearMemory(bookKey = '') {
+    const r = this.db.prepare('DELETE FROM memories WHERE bookKey = ?').run(String(bookKey || ''));
+    return (Number(r.changes) || 0) > 0;
   }
 
   // ---- Agent：会话 / 消息 / 决定（审批与追问） ----
@@ -409,6 +457,93 @@ export class Store {
     return this.db.prepare('SELECT * FROM chaptermeta WHERE bookKey = ?').all(bookKey);
   }
 
+  // ---- 有界本地分段草稿缓存（工作区实时预览；全局 LRU ≤15 章 / ≤1MB） ----
+  upsertChapterPreview(bookKey, chapterKey, data = {}, limits = {}) {
+    const bk = String(bookKey || '').trim();
+    const ck = String(chapterKey || '').trim();
+    if (!bk || !ck) return null;
+    const maxChapters = Math.max(1, Math.floor(Number(limits.maxChapters) || CHAPTER_PREVIEW_MAX_CHAPTERS));
+    const maxBytes = Math.max(256, Math.floor(Number(limits.maxBytes) || CHAPTER_PREVIEW_MAX_BYTES));
+    const normSegs = (Array.isArray(data.segments) ? data.segments : [])
+      .filter((s) => s && typeof s === 'object')
+      .map((s) => ({
+        index: Number(s.index) || 0,
+        jp: Array.isArray(s.jp) ? s.jp.map((x) => String(x == null ? '' : x)) : [],
+        zh: Array.isArray(s.zh) ? s.zh.map((x) => String(x == null ? '' : x)) : [],
+      }))
+      .sort((a, b) => a.index - b.index);
+    let json = JSON.stringify(normSegs);
+    while (normSegs.length > 0 && Buffer.byteLength(json, 'utf8') > maxBytes) {
+      normSegs.shift();
+      json = JSON.stringify(normSegs);
+    }
+    const now = Number(data.updatedAt) > 0 ? Math.floor(Number(data.updatedAt)) : Date.now();
+    const segTotal = Math.max(0, Math.floor(Number(data.segmentsTotal) || normSegs.length));
+    const segDone = Math.max(0, Math.floor(Number(data.segmentsDone != null ? data.segmentsDone : normSegs.length)));
+    const curBytes = Buffer.byteLength(json, 'utf8');
+    this.db.prepare(`
+      INSERT INTO chapter_preview(bookKey, chapterKey, title, state, segmentsTotal, segmentsDone, segmentsJson, updatedAt)
+      VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(bookKey, chapterKey) DO UPDATE SET
+        title = excluded.title,
+        state = excluded.state,
+        segmentsTotal = excluded.segmentsTotal,
+        segmentsDone = excluded.segmentsDone,
+        segmentsJson = excluded.segmentsJson,
+        updatedAt = excluded.updatedAt
+    `).run(bk, ck, String(data.title || '').slice(0, 300), String(data.state || 'translating'), segTotal, segDone, json, now);
+
+    // 全局 LRU 淘汰：当前最新写入行保底留 1 条（除非其自身空置仍超限），其余按 updatedAt DESC 淘汰超出章数或总字节的旧条目
+    const rows = this.db.prepare(
+      'SELECT bookKey, chapterKey, LENGTH(CAST(segmentsJson AS BLOB)) AS bytes, updatedAt FROM chapter_preview ORDER BY updatedAt DESC, rowid DESC',
+    ).all();
+    let kept = 1;
+    let totalBytes = curBytes;
+    const delStmt = this.db.prepare('DELETE FROM chapter_preview WHERE bookKey = ? AND chapterKey = ?');
+    for (const row of rows) {
+      if (row.bookKey === bk && row.chapterKey === ck) continue;
+      const b = Number(row.bytes) || 0;
+      if (kept >= maxChapters || (totalBytes + b) > maxBytes) {
+        delStmt.run(row.bookKey, row.chapterKey);
+      } else {
+        kept += 1;
+        totalBytes += b;
+      }
+    }
+    return { bookKey: bk, chapterKey: ck, segmentsTotal: segTotal, segmentsDone: segDone, bytes: curBytes, updatedAt: now };
+  }
+
+  getChapterPreview(bookKey, chapterKey) {
+    const row = this.db.prepare('SELECT * FROM chapter_preview WHERE bookKey = ? AND chapterKey = ?')
+      .get(String(bookKey || ''), String(chapterKey || ''));
+    if (!row) return null;
+    return {
+      bookKey: row.bookKey,
+      chapterKey: row.chapterKey,
+      title: row.title || '',
+      state: row.state || 'translating',
+      segmentsTotal: Number(row.segmentsTotal) || 0,
+      segmentsDone: Number(row.segmentsDone) || 0,
+      segments: parseJson(row.segmentsJson, []),
+      updatedAt: Number(row.updatedAt) || 0,
+    };
+  }
+
+  listChapterPreviews(bookKey = '') {
+    const bk = String(bookKey || '').trim();
+    const sql = bk
+      ? 'SELECT bookKey, chapterKey, title, state, segmentsTotal, segmentsDone, updatedAt, LENGTH(CAST(segmentsJson AS BLOB)) AS bytes FROM chapter_preview WHERE bookKey = ? ORDER BY updatedAt DESC, rowid DESC'
+      : 'SELECT bookKey, chapterKey, title, state, segmentsTotal, segmentsDone, updatedAt, LENGTH(CAST(segmentsJson AS BLOB)) AS bytes FROM chapter_preview ORDER BY updatedAt DESC, rowid DESC';
+    return bk ? this.db.prepare(sql).all(bk) : this.db.prepare(sql).all();
+  }
+
+  clearChapterPreviews(bookKey = '') {
+    const bk = String(bookKey || '').trim();
+    return bk
+      ? Number(this.db.prepare('DELETE FROM chapter_preview WHERE bookKey = ?').run(bk).changes) || 0
+      : Number(this.db.prepare('DELETE FROM chapter_preview').run().changes) || 0;
+  }
+
   // ---- 串行工作区队列（旧 GPT/Sakura 工作区的 daemon 持久化） ----
   addWorkspaceJob(job) {
     const now = Date.now();
@@ -459,7 +594,7 @@ export class Store {
     for (const [key, value] of Object.entries(patch || {})) {
       if (key === 'progress') { sets.push('progressJson = ?'); values.push(value ? JSON.stringify(value) : ''); continue; }
       if (key === 'siteProgress') { sets.push('siteProgressJson = ?'); values.push(value ? JSON.stringify(value) : ''); continue; }
-      if (key === 'logs') { sets.push('logJson = ?'); values.push(value ? JSON.stringify(value.slice(-500)) : ''); continue; }
+      if (key === 'logs') { sets.push('logJson = ?'); values.push(value ? JSON.stringify(value.slice(-1000)) : ''); continue; }
       if (!WS_UPDATABLE.has(key)) continue;
       sets.push(`${key} = ?`);
       values.push(value);
@@ -860,6 +995,11 @@ export class Store {
     return this.db.prepare('SELECT * FROM runs ORDER BY id DESC LIMIT ?').all(limit)
       .map((r) => ({ ...r, stats: JSON.parse(r.statsJson || '{}') }));
   }
+  abortStaleRuns(reason = '进程异常退出或重启中断') {
+    const r = this.db.prepare("UPDATE runs SET finishedAt = ?, state = 'aborted', statsJson = ? WHERE state = 'running'")
+      .run(Date.now(), JSON.stringify({ error: String(reason || 'aborted') }));
+    return Number(r.changes) || 0;
+  }
   addMetrics({ rss, heap }) {
     this.db.prepare('INSERT OR REPLACE INTO metrics(ts, rss, heap) VALUES(?, ?, ?)').run(Date.now(), rss, heap);
     this.db.prepare('DELETE FROM metrics WHERE ts < ?').run(Date.now() - 7 * 24 * 60 * 60 * 1000);
@@ -894,7 +1034,8 @@ export class Store {
     const row = this.getLock(bookKey);
     if (!row) return false;
     const pid = lockPid(row.holder);
-    if (pid) return pidAlive(pid) !== false;   // 存活或无法判断都保守视为占用
+    const alive = pid ? pidAlive(pid) : null;
+    if (alive !== null) return alive;   // true = 活进程占用；false = 死进程已释放；null(无 PID / EPERM) = 按 TTL 兜底
     return now - Number(row.at || 0) < LOCK_TTL_MS;
   }
   // 原子获取：事务内查锁 → 判断 → UPSERT；死 PID 可立即接管，活 PID 永远拒绝。
@@ -949,12 +1090,14 @@ export class Store {
     }
     return removed;
   }
-  // 非 PID holder（测试桩/旧格式）超过 TTL 才清；PID holder 由上面的死进程清理负责。
+  // 无 PID 或无法确认归属（如 Windows 重启后 EPERM 系统 PID 复用）且超过 TTL 才清理；存活进程不动。
   releaseStaleLocks(now = Date.now()) {
     let removed = 0;
     for (const row of this.listLocks()) {
-      if (lockPid(row.holder)) continue;
-      if (now - Number(row.at || 0) < LOCK_TTL_MS) continue;
+      const pid = lockPid(row.holder);
+      const alive = pid ? pidAlive(pid) : null;
+      if (alive === true) continue;
+      if (alive === null && now - Number(row.at || 0) < LOCK_TTL_MS) continue;
       removed += Number(this.db.prepare('DELETE FROM locks WHERE bookKey = ? AND holder = ?').run(row.bookKey, row.holder).changes) || 0;
     }
     return removed;

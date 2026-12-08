@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseBookUrl } from './book-url.mjs';
+import { parseWorkspaceTask } from './workspace-task.mjs';
 import { PROMPT_SLOTS, DEFAULT_TEMPLATE, FORMAT_RULES } from './prompt.mjs';
 import { UI_HTML } from './ui.mjs';
 import { createJobQueue } from './job-queue.mjs';
@@ -18,9 +19,10 @@ import { readLgProject, prepareLgProjectImport, isLgProjectPath } from './lg-pro
 import { PRESET_NAMES, presetInfo, readTextPreserveConfig } from './preserve.mjs';
 import { VERSION } from './version.mjs';
 import { authRequestFresh, requestAuth, isAuthRequestSatisfied, describeAuthRequest } from './auth-request.mjs';
+import { tokenExpiry } from './auth-crypto.mjs';
 import { createProxyFetch, normalizeProxyConfig, assertProxyConfig, curlAvailable } from './proxy.mjs';
 import { resetSummaryIfBeyond } from './agent-session.mjs';
-import { poolView, poolEnabled, resolveSelections, mergeSavedWorkers, mergeAuthWorkers, findWorker, normalizeWorkers } from './worker-pool.mjs';
+import { poolView, poolEnabled, resolveSelections, mergeSavedWorkers, mergeAuthWorkers, findWorker, normalizeWorkers, POOL_WORKER_ID } from './worker-pool.mjs';
 import { PROFILES, defaultEndpoint } from './llm-protocol.mjs';
 
 const DAEMON_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -81,7 +83,48 @@ const normalizeContextLines = (raw, field) => {
   return Number.isFinite(n) ? Math.max(0, Math.min(20, n)) : 0;
 };
 
-export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, scheduler, agentScheduler = null, queue, makeClient, engine, agentLoop, agentEvents, port = 7331, log = console, lgImportRunner = null, lgReadbackRunner = null, lgDirs = null, workspaceRunner = null, authSession = null, crawlerService = null, browserBridge = null, reviewService = null }) {
+// 只读解析任务串或 bookKey 为站点客户端可用的 book 对象（不写入 store.books）
+const resolvePreviewBookRef = ({ store, task = '', bookKey = '' }) => {
+  const t = String(task || '').trim();
+  if (t) {
+    const parsed = parseWorkspaceTask(t);
+    if (!parsed.supported) {
+      throw Object.assign(new Error(parsed.reason || '该任务类型不支持预览'), { code: 'bad_arguments' });
+    }
+    const stored = store.getBook(parsed.bookKey);
+    const book = stored || {
+      key: parsed.bookKey,
+      kind: parsed.type,
+      providerId: parsed.providerId || '',
+      novelId: parsed.novelId || '',
+      origin: store.getConfig('origin') || '',
+      title: '',
+      sourceLanguage: 'JA',
+    };
+    return { book, parsed };
+  }
+  const bk = String(bookKey || '').trim();
+  if (!bk) throw Object.assign(new Error('缺少 task 或 book 参数'), { code: 'bad_arguments' });
+  const stored = store.getBook(bk);
+  if (stored) return { book: stored, parsed: null };
+  const webM = /^web:([^/]+)\/(.+)$/.exec(bk);
+  if (webM) {
+    return {
+      book: { key: bk, kind: 'web', providerId: webM[1], novelId: webM[2], origin: store.getConfig('origin') || '', title: '', sourceLanguage: 'JA' },
+      parsed: null,
+    };
+  }
+  const wenkuM = /^wenku:(.+)$/.exec(bk);
+  if (wenkuM) {
+    return {
+      book: { key: bk, kind: 'wenku', providerId: '', novelId: wenkuM[1], origin: store.getConfig('origin') || '', title: '', sourceLanguage: 'JA' },
+      parsed: null,
+    };
+  }
+  throw Object.assign(new Error(`未知书籍标识：${bk}`), { code: 'bad_arguments' });
+};
+
+export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, scheduler, agentScheduler = null, queue, makeClient, engine, agentLoop, agentEvents, port = 7331, log = console, lgImportRunner = null, lgReadbackRunner = null, lgDirs = null, workspaceRunner = null, authSession = null, crawlerService = null, browserBridge = null, reviewService = null, onShutdown = null }) {
   // 单队列（控制面 /run 与 Agent 工具共用；未传入时按本进程管线自建）
   const jobQueue = queue || createJobQueue({
     resolveRunner: (job) => ({ glossary: glossaryPipeline, check: checkPipeline, translate: pipeline }[job]),
@@ -120,13 +163,43 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
     if ((agentLlm.workerId || '') !== sel.agent) {
       store.setConfig('agent', { ...cfgAgent, llm: { ...agentLlm, workerId: sel.agent } });
     }
+    const enabledIds = new Set(poolEnabled(store.getConfig('workers'), store.getConfig('workerOff')).map((w) => w.id));
     const ws = store.getConfig('workspace') || {};
-    const secondary = String(ws.secondaryWorkerId || '');
-    const secondaryOk = secondary && secondary !== sel.workspace
-      && poolEnabled(store.getConfig('workers'), store.getConfig('workerOff')).some((w) => w.id === secondary);
+    const rawLanes = Array.isArray(ws.lanes) && ws.lanes.length > 0
+      ? ws.lanes
+      : [{ workerId: ws.workerId || '' }, { workerId: ws.secondaryWorkerId || '' }];
+    let lanesChanged = false;
+    const nextLanes = rawLanes.slice(0, 8).map((l, idx) => {
+      const src = l && typeof l === 'object' ? l : {};
+      let wid = String(src.workerId || '').trim();
+      if (wid) {
+        if (wid === POOL_WORKER_ID && enabledIds.size > 0) wid = POOL_WORKER_ID;
+        else if (!enabledIds.has(wid)) wid = '';
+      }
+      const prevSub = Array.isArray(src.workerIds) ? src.workerIds : [];
+      const nextSub = prevSub.filter((id) => enabledIds.has(id));
+      if (wid !== String(src.workerId || '') || nextSub.length !== prevSub.length) lanesChanged = true;
+      return { workerId: wid, ...(nextSub.length > 0 ? { workerIds: nextSub } : {}) };
+    });
+    while (nextLanes.length < 2) nextLanes.push({ workerId: '' });
+    const fixedSeen = new Set();
+    const firstEff = (nextLanes[0].workerId && nextLanes[0].workerId !== POOL_WORKER_ID)
+      ? nextLanes[0].workerId
+      : (nextLanes[0].workerId === POOL_WORKER_ID ? '' : sel.translate);
+    if (firstEff) fixedSeen.add(firstEff);
+    for (let i = 1; i < nextLanes.length; i += 1) {
+      const wid = nextLanes[i].workerId;
+      if (wid && wid !== POOL_WORKER_ID) {
+        if (fixedSeen.has(wid)) { nextLanes[i] = { ...nextLanes[i], workerId: '' }; lanesChanged = true; }
+        else fixedSeen.add(wid);
+      }
+    }
     const patch = {};
-    if ((ws.workerId || '') !== sel.workspaceOverride) patch.workerId = sel.workspaceOverride;
-    if (secondary && !secondaryOk) patch.secondaryWorkerId = '';
+    const firstWid = nextLanes[0].workerId || '';
+    const secondWid = nextLanes[1].workerId || '';
+    if ((ws.workerId || '') !== firstWid) patch.workerId = firstWid;
+    if ((ws.secondaryWorkerId || '') !== secondWid) patch.secondaryWorkerId = secondWid;
+    if (lanesChanged || !Array.isArray(ws.lanes)) patch.lanes = nextLanes;
     if (Object.keys(patch).length > 0) store.setConfig('workspace', { ...ws, ...patch });
     return sel;
   };
@@ -224,6 +297,7 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
           pendingAuthWorkers: Boolean(authReq && authReq.withWorkers),
           pendingWorkspace: Boolean(workspaceRunner && workspaceRunner.pendingSync()),
           pendingWorkspaceOps: wsOps ? Number(wsOps.pending) || 0 : 0,
+          workspaceRunning: Boolean(workspaceRunner && workspaceRunner.running),
           browserBridgeActive: Boolean(browserBridge && browserBridge.pendingCount && browserBridge.pendingCount() > 0),
           crawler: crawlerService ? crawlerService.status() : null,
         });
@@ -295,6 +369,23 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
       }
       if (req.method === 'POST' && url.pathname === '/settings') {
         const body = await readBody();
+        if (Array.isArray(body.workers)) {
+          const seenIds = new Set();
+          for (const w of normalizeWorkers(body.workers)) {
+            if (seenIds.has(w.id)) {
+              send(400, { ok: false, error: `端点名称重复：${w.id}（请修改名称或模型名使其唯一）` });
+              return;
+            }
+            seenIds.add(w.id);
+          }
+        }
+        if (body.serve && typeof body.serve === 'object' && body.serve.port !== undefined) {
+          const portNum = Number(body.serve.port);
+          if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+            send(400, { ok: false, error: '端口必须是 1–65535 之间的整数' });
+            return;
+          }
+        }
         if (body.llm && typeof body.llm === 'object') {
           const merged = { ...llmConfig(), ...body.llm };
           store.setConfig('llm', merged);
@@ -404,11 +495,21 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
         const agentLlm = cfgAgent.llm || {};
         if (agentLlm.workerId === from) store.setConfig('agent', { ...cfgAgent, llm: { ...agentLlm, workerId: to } });
         const ws = store.getConfig('workspace') || {};
-        if (ws.workerId === from || ws.secondaryWorkerId === from) {
+        const wsHasRef = ws.workerId === from || ws.secondaryWorkerId === from
+          || (Array.isArray(ws.lanes) && ws.lanes.some((l) => l && (l.workerId === from || (Array.isArray(l.workerIds) && l.workerIds.includes(from)))));
+        if (wsHasRef) {
+          const nextLanes = Array.isArray(ws.lanes)
+            ? ws.lanes.map((l) => (l && typeof l === 'object' ? {
+              ...l,
+              workerId: fix(l.workerId),
+              ...(Array.isArray(l.workerIds) ? { workerIds: l.workerIds.map(fix) } : {}),
+            } : l))
+            : undefined;
           store.setConfig('workspace', {
             ...ws,
             workerId: fix(ws.workerId),
             secondaryWorkerId: fix(ws.secondaryWorkerId),
+            ...(nextLanes ? { lanes: nextLanes } : {}),
           });
         }
         store.setConfig('workers', renamed);
@@ -575,6 +676,24 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
             send(200, { ok: true, ...reviewService.editText({ id: body.id, text: body.text }) });
             return;
           }
+          if (req.method === 'POST' && url.pathname === '/reviews/propose') {
+            const body = await readBody();
+            const { book } = resolvePreviewBookRef({ store, task: body.task, bookKey: body.book });
+            if (!store.getBook(book.key)) store.upsertBook(book);
+            const source = ['manual', 'check'].includes(body.source) ? body.source : 'manual';
+            const result = await reviewService.propose({
+              book: book.key,
+              chapterId: body.chapterId,
+              volumeId: body.volumeId || '',
+              translator: body.translator || 'gpt',
+              edits: body.edits,
+              full: body.full,
+              source,
+              note: String(body.note || '工作区预览手工提案'),
+            });
+            send(200, { ok: true, ...result });
+            return;
+          }
           if (req.method === 'POST' && url.pathname === '/reviews/decide') {
             const body = await readBody();
             const decision = String(body.decision || '');
@@ -591,8 +710,11 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
           }
         } catch (e) {
           const code = (e && e.code) || 'review_error';
-          send(code === 'bad_arguments' || code === 'not_found' || code === 'too_many' ? 400 : 500,
-            { ok: false, error: String((e && e.message) || e), code });
+          const msg = String((e && e.message) || e);
+          const isAuth = code === 'unauthorized' || /401|unauthorized|凭据/i.test(msg);
+          if (isAuth) { try { requestAuth(store, { withWorkers: false, ua: 'daemon/review' }); } catch { } }
+          const badCodes = new Set(['bad_arguments', 'not_found', 'book_not_found', 'too_many', 'chapter_empty', 'bad_site_contract', 'line_out_of_range', 'line_count_mismatch', 'text_too_long', 'site_read_failed']);
+          send(isAuth ? 401 : (badCodes.has(code) ? 400 : 500), { ok: false, error: msg, code, ...(isAuth ? { needAuth: true } : {}) });
           return;
         }
         send(404, { ok: false, error: '未知审校接口' });
@@ -754,7 +876,16 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
       if (req.method === 'POST' && url.pathname === '/auth') {
         const body = await readBody();
         if (body.token) {
-          if (!authSession || !authSession.acceptPushedToken(body.token)) store.setConfig('token', body.token);
+          const currentExp = tokenExpiry(store.getConfig('token'));
+          const incomingExp = tokenExpiry(body.token);
+          if (authSession) {
+            // 有 authSession 时，JWT 严格由 acceptPushedToken 按 exp 仲裁；被拒时绝不覆盖已有有效 JWT
+            if (!authSession.acceptPushedToken(body.token) && !currentExp && !incomingExp) {
+              store.setConfig('token', body.token);
+            }
+          } else if (!(currentExp > 0 && (!incomingExp || incomingExp <= currentExp + 60 * 1000))) {
+            store.setConfig('token', body.token);
+          }
         }
         if (body.origin) store.setConfig('origin', body.origin);
         // 站点清单为准（连 profile/concurrency 一起），但停用是 daemon 独有的概念，只按 id 沿用
@@ -803,9 +934,18 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
       // 传 worker 对象则不查池直测（批量添加/未保存的新卡片先用后存）
       if (req.method === 'POST' && url.pathname === '/workspace/test-worker') {
         const body = await readBody();
-        const w = body.worker && typeof body.worker === 'object'
-          ? normalizeWorkers([body.worker])[0] || null
-          : findWorker(store.getConfig('workers'), body.id);
+        let w = null;
+        if (body.worker && typeof body.worker === 'object') {
+          const raw = { ...body.worker };
+          if (!raw.key && body.id) {
+            const saved = findWorker(store.getConfig('workers'), body.id);
+            if (saved && saved.key) raw.key = saved.key;
+            if (!raw.id && saved) raw.id = saved.id;
+          }
+          w = normalizeWorkers([raw])[0] || null;
+        } else {
+          w = findWorker(store.getConfig('workers'), body.id);
+        }
         if (!w) {
           send(404, { ok: false, error: body.worker && typeof body.worker === 'object' ? '端点不合法（缺少 API 端点）' : '翻译器不存在' });
           return;
@@ -828,11 +968,9 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
         return;
       }
       // ---- 移植的串行 GPT 工作区（站点快照单向同步 + daemon 持久队列）----
-      if (req.method === 'GET' && url.pathname === '/workspace') {
-        if (!workspaceRunner) { send(503, { ok: false, error: '工作区运行器未装配' }); return; }
+      const fullWorkspaceState = () => {
         const llmNow = llmConfig();
-        send(200, {
-          ok: true,
+        return {
           ...workspaceRunner.state(),
           pool: poolForWorkspace(),
           selection: currentSelection(),
@@ -842,7 +980,11 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
               ? Number(scheduler.options.maxInFlight) || 0
               : (llmNow.maxInFlight === undefined ? 1 : Number(llmNow.maxInFlight)),
           },
-        });
+        };
+      };
+      if (req.method === 'GET' && url.pathname === '/workspace') {
+        if (!workspaceRunner) { send(503, { ok: false, error: '工作区运行器未装配' }); return; }
+        send(200, { ok: true, ...fullWorkspaceState() });
         return;
       }
       if (req.method === 'POST' && url.pathname === '/workspace/snapshot') {
@@ -880,55 +1022,104 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
         if (!workspaceRunner) { send(503, { ok: false, error: '工作区运行器未装配' }); return; }
         const body = await readBody();
         const enabled = poolEnabled(store.getConfig('workers'), store.getConfig('workerOff'));
-        if (body.workerId !== undefined) {
-          const id = String(body.workerId || '').trim();
-          if (id && !enabled.some((w) => w.id === id)) {
-            send(400, { ok: false, error: `端点不在池里：${id}` });
-            return;
-          }
-          body.workerId = id;
-        }
-        if (body.secondaryWorkerId !== undefined) {
-          const id2 = String(body.secondaryWorkerId || '').trim();
-          if (id2 && !enabled.some((w) => w.id === id2)) {
-            send(400, { ok: false, error: `端点 2 不在池里：${id2}` });
-            return;
-          }
-          body.secondaryWorkerId = id2;
-        }
-        // 两个端点必须不同：无论这次改的是端点 1 还是端点 2，都按“保存后”的配置合并校验。
-        const wsSaved = store.getConfig('workspace') || {};
-        const wsNext = {
-          ...wsSaved,
-          ...(body.workerId !== undefined ? { workerId: body.workerId } : {}),
-          ...(body.secondaryWorkerId !== undefined ? { secondaryWorkerId: body.secondaryWorkerId } : {}),
+        const enabledSet = new Set(enabled.map((w) => w.id));
+        const wsCur = workspaceRunner.getConfig();
+        let nextLanes = (Array.isArray(wsCur.lanes) ? wsCur.lanes : [{ workerId: wsCur.workerId || '' }, { workerId: wsCur.secondaryWorkerId || '' }])
+          .map((l) => ({
+            workerId: String((l && l.workerId) || '').trim(),
+            ...(l && Array.isArray(l.workerIds) && l.workerIds.length ? { workerIds: l.workerIds.slice() } : {}),
+          }));
+        const validateWorkerRef = (wid, label) => {
+          const id = String(wid || '').trim();
+          if (!id || id === POOL_WORKER_ID) return id;
+          if (!enabledSet.has(id)) throw new Error(`${label}不在池里：${id}`);
+          return id;
         };
-        const primaryNext = resolveSelections({
-          workers: store.getConfig('workers'),
-          off: store.getConfig('workerOff'),
-          llm: llmConfig(),
-          agentLlm: (store.getConfig('agent') || {}).llm || {},
-          workspace: wsNext,
-        }).workspace;
-        const secondaryNext = String(wsNext.secondaryWorkerId || '');
-        if (secondaryNext && primaryNext && secondaryNext === primaryNext) {
-          send(400, { ok: false, error: `端点 2 不能与端点 1 相同：${secondaryNext}` });
+        const validateSubpool = (rawList, label) => {
+          if (!Array.isArray(rawList)) return [];
+          const out = [];
+          const seen = new Set();
+          for (const rawId of rawList) {
+            const id = String(rawId || '').trim();
+            if (!id || seen.has(id)) continue;
+            if (!enabledSet.has(id)) throw new Error(`${label}子池端点不在池里：${id}`);
+            seen.add(id);
+            out.push(id);
+          }
+          return out;
+        };
+        try {
+          if (Array.isArray(body.lanes)) {
+            if (body.lanes.length < 2 || body.lanes.length > 8) throw new Error('并发通道数必须为 2–8 条');
+            nextLanes = body.lanes.map((l, idx) => {
+              const s = l && typeof l === 'object' ? l : {};
+              const wid = validateWorkerRef(s.workerId, idx === 0 ? '端点 ' : `端点 ${idx + 1} `);
+              const sub = validateSubpool(s.workerIds, `通道 ${idx + 1} `);
+              return { workerId: wid, ...(sub.length > 0 ? { workerIds: sub } : {}) };
+            });
+          }
+          if (body.laneUpdate && typeof body.laneUpdate === 'object') {
+            const idx = Number(body.laneUpdate.index);
+            if (!Number.isInteger(idx) || idx < 0 || idx >= nextLanes.length) throw new Error(`无效的通道编号：${body.laneUpdate.index}`);
+            const curLane = nextLanes[idx] || { workerId: '' };
+            const wid = body.laneUpdate.workerId !== undefined
+              ? validateWorkerRef(body.laneUpdate.workerId, idx === 0 ? '端点 ' : `端点 ${idx + 1} `)
+              : curLane.workerId;
+            const sub = body.laneUpdate.workerIds !== undefined
+              ? validateSubpool(body.laneUpdate.workerIds, `通道 ${idx + 1} `)
+              : (curLane.workerIds || []);
+            nextLanes[idx] = { workerId: wid, ...(sub.length > 0 ? { workerIds: sub } : {}) };
+          }
+          if (body.workerId !== undefined) {
+            body.workerId = validateWorkerRef(body.workerId, '端点');
+            nextLanes[0] = { ...nextLanes[0], workerId: body.workerId };
+          }
+          if (body.secondaryWorkerId !== undefined) {
+            body.secondaryWorkerId = validateWorkerRef(body.secondaryWorkerId, '端点 2 ');
+            nextLanes[1] = { ...nextLanes[1], workerId: body.secondaryWorkerId };
+          }
+        } catch (err) {
+          send(400, { ok: false, error: (err && err.message) || String(err) });
           return;
         }
-        const config = workspaceRunner.setConfig(body || {});
-        // 两个 job 各要一个真实在途请求：单线程默认 1 会把它们串起来，这里提到 2
+        // 多通道不得固定同一单端点（'__pool__' 池轮转允许被多条通道同时选用）
+        const primaryEff = nextLanes[0].workerId === POOL_WORKER_ID
+          ? ''
+          : (nextLanes[0].workerId || currentSelection().translate || '');
+        const fixedOwner = new Map();
+        if (primaryEff) fixedOwner.set(primaryEff, 0);
+        for (let i = 1; i < nextLanes.length; i += 1) {
+          const wid = nextLanes[i].workerId;
+          if (!wid || wid === POOL_WORKER_ID) continue;
+          if (fixedOwner.has(wid)) {
+            const prevIdx = fixedOwner.get(wid);
+            const msg = (i === 1 && prevIdx === 0)
+              ? `端点 2 不能与端点 1 相同：${wid}`
+              : `端点 ${i + 1} 不能与端点 ${prevIdx + 1} 固定同一端点：${wid}`;
+            send(400, { ok: false, error: msg });
+            return;
+          }
+          fixedOwner.set(wid, i);
+        }
+        const config = workspaceRunner.setConfig({
+          ...(body || {}),
+          lanes: nextLanes,
+          workerId: nextLanes[0].workerId,
+          secondaryWorkerId: nextLanes[1].workerId,
+        });
+        // 已启用的通道各有独立在途请求：llm.maxInFlight > 0 且 < 活跃通道数时自动抬高（0 = 自动档不动）
+        const activeLanes = config.lanes.filter((l, i) => i === 0 || Boolean(l && l.workerId)).length;
         let llmAdjusted = null;
         const llm = llmConfig();
-        // 未显式设置时调度器默认就是 1；显式 0 是自动档，不动
         const inFlight = llm.maxInFlight === undefined ? 1 : Number(llm.maxInFlight);
-        if (config.secondaryWorkerId && inFlight === 1) {
-          const merged = { ...llm, maxInFlight: 2 };
+        if (inFlight > 0 && inFlight < activeLanes) {
+          const merged = { ...llm, maxInFlight: activeLanes };
           store.setConfig('llm', merged);
           if (scheduler) scheduler.setOptions(schedulerOptionsFrom(merged));
-          llmAdjusted = { from: 1, to: 2 };
+          llmAdjusted = { from: inFlight, to: activeLanes };
         }
         sanitizeSelections();
-        send(200, { ok: true, config, ...(llmAdjusted ? { llmAdjusted } : {}) });
+        send(200, { ok: true, config: workspaceRunner.getConfig(), ...(llmAdjusted ? { llmAdjusted } : {}) });
         return;
       }
       if (req.method === 'POST' && url.pathname === '/workspace/control') {
@@ -939,22 +1130,27 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
         let lane = null;
         if (body.lane !== undefined && body.lane !== null && body.lane !== '') {
           lane = Number(body.lane);
-          if (!Number.isInteger(lane) || lane < 0 || lane > 1) {
-            send(400, { ok: false, error: '无效的端点（lane 只能是 0 或 1）' });
+          if (!Number.isInteger(lane) || lane < 0 || lane >= workspaceRunner.lanes.length) {
+            send(400, { ok: false, error: `无效的端点（lane 范围 0–${workspaceRunner.lanes.length - 1}）` });
             return;
           }
         }
-        if (action === 'start' && (lane === 1 || lane === null)) {
-          const ws = store.getConfig('workspace') || {};
-          const secondary = String(ws.secondaryWorkerId || '');
-          if (lane === 1 && !secondary) {
-            send(409, { ok: false, error: '端点 2 未配置端点' });
+        if (action === 'start') {
+          const ws = workspaceRunner.getConfig();
+          const lanesCfg = Array.isArray(ws.lanes) ? ws.lanes : [];
+          if (lane !== null && lane >= 1 && !(lanesCfg[lane] && lanesCfg[lane].workerId)) {
+            send(409, { ok: false, error: `端点 ${lane + 1} 未配置端点` });
             return;
           }
-          if (secondary) {
-            const primary = currentSelection().workspace;
-            if (primary && secondary === primary) {
-              send(409, { ok: false, error: '端点 2 与端点 1 相同，请先更换' });
+          const primaryEff = lanesCfg[0] && lanesCfg[0].workerId === POOL_WORKER_ID
+            ? ''
+            : ((lanesCfg[0] && lanesCfg[0].workerId) || currentSelection().translate || '');
+          const targets = lane === null ? lanesCfg.map((_, i) => i) : [lane];
+          for (const idx of targets) {
+            if (idx < 1) continue;
+            const wid = lanesCfg[idx] && lanesCfg[idx].workerId;
+            if (wid && wid !== POOL_WORKER_ID && primaryEff && wid === primaryEff) {
+              send(409, { ok: false, error: `端点 ${idx + 1} 与端点 1 相同，请先更换` });
               return;
             }
           }
@@ -964,6 +1160,8 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
           if (action === 'start') result = workspaceRunner.start(lane);
           else if (action === 'pause') result = workspaceRunner.pause(lane);
           else if (action === 'stop-after-book') result = workspaceRunner.setStopAfterBook(lane, body.stop !== false);
+          else if (action === 'add-lane') result = workspaceRunner.addLane();
+          else if (action === 'remove-lane') result = workspaceRunner.removeLane(lane);
           else if (action === 'retry') result = workspaceRunner.retry(task, { top: body.top === true });
           else if (action === 'retry-all') result = workspaceRunner.retryAll({ top: body.top === true });
           else if (action === 'delete') result = workspaceRunner.delete(task);
@@ -991,10 +1189,189 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
           const reason = result.unsupported && result.unsupported.length > 0
             ? `没有可执行任务：${result.unsupported.slice(0, 3).map((x) => `${x.task}（${x.reason}）`).join('；')}`
             : '没有任务（tasks 为空）';
-          send(400, { ok: false, error: reason, result, state: workspaceRunner.state() });
+          send(400, { ok: false, error: reason, result, state: fullWorkspaceState() });
           return;
         }
-        send(200, { ok: true, result, state: workspaceRunner.state() });
+        send(200, { ok: true, result, state: fullWorkspaceState() });
+        return;
+      }
+      if (req.method === 'GET' && url.pathname === '/workspace/logs') {
+        if (!workspaceRunner) { send(503, { ok: false, error: '工作区运行器未装配' }); return; }
+        const task = url.searchParams.get('task') || '';
+        if (!task) { send(400, { ok: false, error: '缺少 task 参数' }); return; }
+        const got = workspaceRunner.getJobLogs(task);
+        if (!got) { send(404, { ok: false, error: '任务不存在' }); return; }
+        send(200, { ok: true, ...got });
+        return;
+      }
+      // ---- 工作区预览（只读章节目录 / 站点双语+草稿预览 / 单章非写入试译，绝不拿书锁/绝不写站点） ----
+      if (req.method === 'GET' && url.pathname === '/workspace/chapters') {
+        if (!makeClient) { send(500, { ok: false, error: 'makeClient 未装配' }); return; }
+        const task = url.searchParams.get('task') || '';
+        const bookParam = url.searchParams.get('book') || '';
+        const translator = String(url.searchParams.get('translator') || 'gpt').trim() || 'gpt';
+        let book;
+        let parsed;
+        try { ({ book, parsed } = resolvePreviewBookRef({ store, task, bookKey: bookParam })); }
+        catch (e) { send(400, { ok: false, error: (e && e.message) || String(e) }); return; }
+        let catalog;
+        try {
+          catalog = await makeClient(book).getChapterCatalog(book, translator);
+        } catch (e) {
+          const isAuth = (e && (e.code === 'unauthorized' || e.code === 'forbidden')) || /401/.test(String((e && e.message) || ''));
+          if (isAuth) { try { requestAuth(store, { withWorkers: false, ua: 'daemon/preview' }); } catch { } }
+          send(isAuth ? 401 : 400, { ok: false, error: (e && e.message) || String(e), needAuth: isAuth });
+          return;
+        }
+        const all = Array.isArray(catalog.chapters) ? catalog.chapters : [];
+        let list = all;
+        if (parsed) {
+          if (parsed.type === 'web') list = all.slice(parsed.startIndex, parsed.endIndex);
+          else if (parsed.type === 'wenku' && parsed.volumeId) list = all.filter((c) => (c.volumeId || '') === parsed.volumeId);
+        }
+        const progMap = new Map(store.listProgress(book.key).map((p) => [p.chapterKey, p]));
+        const metaMap = new Map(store.listChapterMeta(book.key).map((m) => [m.chapterKey, m]));
+        const previews = store.listChapterPreviews(book.key);
+        const previewMap = new Map(previews.map((d) => [d.chapterKey, d]));
+        send(200, {
+          ok: true,
+          bookKey: book.key,
+          kind: book.kind,
+          task,
+          volumeId: parsed ? parsed.volumeId : '',
+          translator,
+          catalogTotal: all.length,
+          bookUpdatedAt: catalog.bookUpdatedAt,
+          chapters: list.map((c) => {
+            const vol = c.volumeId || '';
+            const chapterKey = vol ? `${vol}/${c.chapterId}` : String(c.chapterId);
+            const prog = progMap.get(chapterKey);
+            const meta = metaMap.get(chapterKey);
+            const prev = previewMap.get(chapterKey);
+            return {
+              chapterId: String(c.chapterId),
+              volumeId: vol,
+              chapterKey,
+              titleJp: c.titleJp || '',
+              titleZh: c.titleZh || '',
+              glossaryUuid: c.glossaryUuid,
+              translated: c.glossaryUuid != null && String(c.glossaryUuid) !== '',
+              retries: Number(meta && meta.retries) || 0,
+              progressState: prog ? prog.state : '',
+              draft: prev ? { state: prev.state, segmentsDone: prev.segmentsDone, segmentsTotal: prev.segmentsTotal, updatedAt: prev.updatedAt } : null,
+            };
+          }),
+          drafts: previews,
+        });
+        return;
+      }
+      if (req.method === 'GET' && url.pathname === '/workspace/chapter-preview') {
+        const task = url.searchParams.get('task') || '';
+        const bookParam = url.searchParams.get('book') || '';
+        const chapterId = String(url.searchParams.get('chapterId') || '').trim();
+        const translator = String(url.searchParams.get('translator') || 'gpt').trim() || 'gpt';
+        const mode = ['both', 'site', 'draft'].includes(url.searchParams.get('mode')) ? url.searchParams.get('mode') : 'both';
+        let book;
+        let parsed;
+        try { ({ book, parsed } = resolvePreviewBookRef({ store, task, bookKey: bookParam })); }
+        catch (e) { send(400, { ok: false, error: (e && e.message) || String(e) }); return; }
+        if (!chapterId) { send(400, { ok: false, error: '缺少 chapterId' }); return; }
+        const volumeId = String(url.searchParams.get('volumeId') || (parsed && parsed.volumeId) || '');
+        if (book.kind === 'wenku' && !volumeId) { send(400, { ok: false, error: '文库书预览必须提供 volumeId' }); return; }
+        const chapterKey = volumeId ? `${volumeId}/${chapterId}` : chapterId;
+        const draft = store.getChapterPreview(book.key, chapterKey);
+        const allDrafts = store.listChapterPreviews(book.key);
+        const pendingEdits = store.listChapterEdits({ bookKey: book.key, state: 'pending', limit: 500 }).rows
+          .filter((e) => e.chapterId === chapterId && (e.volumeId || '') === volumeId)
+          .map((e) => ({ id: e.id, lineNo: e.lineNo, newText: e.newText, note: e.note || '' }));
+
+        let site = null;
+        let siteError = '';
+        let needAuth = false;
+        if (mode !== 'draft') {
+          if (!makeClient) {
+            siteError = 'makeClient 未装配';
+          } else {
+            try {
+              const dto = await makeClient(book).getChapterTask(book, chapterId, translator, volumeId, { sync: false });
+              const jp = Array.isArray(dto.paragraphJp) ? dto.paragraphJp : [];
+              const zh = Array.isArray(dto.oldParagraphZh) ? dto.oldParagraphZh : [];
+              const glossary = dto.glossary && typeof dto.glossary === 'object' ? dto.glossary : {};
+              site = {
+                paragraphJp: jp,
+                paragraphZh: zh,
+                glossaryId: dto.glossaryId == null ? '' : String(dto.glossaryId),
+                oldGlossaryId: dto.oldGlossaryId == null ? '' : String(dto.oldGlossaryId),
+                glossaryCount: Object.keys(glossary).length,
+                translatedCount: zh.filter((z) => typeof z === 'string' && z !== '').length,
+              };
+            } catch (e) {
+              siteError = (e && e.message) || String(e);
+              needAuth = (e && (e.code === 'unauthorized' || e.code === 'forbidden')) || /401/.test(siteError);
+              if (needAuth) { try { requestAuth(store, { withWorkers: false, ua: 'daemon/preview' }); } catch { } }
+              if (mode === 'site' || !draft) {
+                send(needAuth ? 401 : 400, { ok: false, error: siteError, needAuth, bookKey: book.key, chapterId, volumeId, chapterKey });
+                return;
+              }
+            }
+          }
+        }
+        send(200, {
+          ok: true,
+          bookKey: book.key,
+          chapterId,
+          volumeId,
+          chapterKey,
+          translator,
+          site,
+          siteError,
+          needAuth,
+          draft,
+          drafts: allDrafts,
+          pendingEdits,
+        });
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/workspace/chapter-dryrun') {
+        if (!pipeline || typeof pipeline.dryRunChapter !== 'function') {
+          send(500, { ok: false, error: '翻译管线未装配试译功能' });
+          return;
+        }
+        const body = await readBody();
+        let book;
+        let parsed;
+        try { ({ book, parsed } = resolvePreviewBookRef({ store, task: body.task, bookKey: body.book })); }
+        catch (e) { send(400, { ok: false, error: (e && e.message) || String(e) }); return; }
+        const chapterId = String(body.chapterId || '').trim();
+        if (!chapterId) { send(400, { ok: false, error: '缺少 chapterId' }); return; }
+        const volumeId = String(body.volumeId || (parsed && parsed.volumeId) || '');
+        if (book.kind === 'wenku' && !volumeId) { send(400, { ok: false, error: '文库书试译必须提供 volumeId' }); return; }
+        const wsCfg = workspaceRunner ? workspaceRunner.getConfig() : (store.getConfig('workspace') || {});
+        const lane0 = Array.isArray(wsCfg.lanes) && wsCfg.lanes[0] ? wsCfg.lanes[0] : {};
+        const workerId = body.workerId !== undefined ? String(body.workerId || '') : String(lane0.workerId || wsCfg.workerId || '');
+        const workerIds = Array.isArray(body.workerIds) ? body.workerIds : (Array.isArray(lane0.workerIds) ? lane0.workerIds : null);
+        try {
+          const result = await pipeline.dryRunChapter(book.key, {
+            book,
+            chapterId,
+            volumeId,
+            translatorId: String(body.translator || 'gpt'),
+            maxSegments: body.maxSegments,
+            workerId,
+            workerIds,
+            segmentMode: body.segmentMode === 'gpt' ? 'gpt' : 'sakura',
+            segLength: wsCfg.segLength,
+            segMaxLines: wsCfg.segMaxLines,
+            prevSegLength: wsCfg.prevSegLength,
+            prevSegCount: wsCfg.prevSegCount,
+            nextSegCount: wsCfg.nextSegCount,
+          });
+          send(200, { ok: true, ...result });
+        } catch (e) {
+          const msg = (e && e.message) || String(e);
+          const isAuth = (e && (e.code === 'unauthorized' || e.code === 'forbidden')) || /401/.test(msg);
+          send(isAuth ? 401 : 400, { ok: false, error: msg, needAuth: isAuth });
+        }
         return;
       }
       if (req.method === 'POST' && url.pathname === '/workspace/ops/claim') {
@@ -1254,6 +1631,7 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
               cached: !!prep.cached,
               convertError: '',
               diagnostics: prep.diagnostics || null,
+              warnings: prep.warnings || (prep.diagnostics && prep.diagnostics.warnings) || [],
               prepChapters: (prep.chapters || []).filter((c) => c.status === 'skip').slice(0, 60).map((c) => ({ chapterId: c.chapterId, title: c.title || '', reason: c.reason || '', fetch: !!c.fetch })),
               okCount: verified.okCount, total: verified.total, untranslated: verified.untranslated,
               needAuth: !!verified.needAuth,
@@ -1505,6 +1883,38 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
         send(200, { ok: true });
         return;
       }
+      if (req.method === 'GET' && url.pathname === '/agent/memory') {
+        const book = url.searchParams.get('book') || '';
+        const globalRow = store.getMemory('');
+        const bookRow = book ? store.getMemory(book) : null;
+        send(200, {
+          ok: true,
+          bookKey: book,
+          global: (globalRow && globalRow.text) || '',
+          book: (bookRow && bookRow.text) || '',
+          globalRow,
+          bookRow,
+        });
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/agent/memory') {
+        const body = await readBody();
+        const bookKey = String(body.bookKey || '');
+        const action = String(body.action || 'save');
+        const text = String(body.text == null ? '' : body.text);
+        if (action !== 'clear' && text.length > 32768) {
+          send(400, { ok: false, error: '记忆内容过长（上限 32768 字符）' });
+          return;
+        }
+        if (action === 'clear') {
+          store.clearMemory(bookKey);
+          send(200, { ok: true, cleared: true, bookKey });
+          return;
+        }
+        const row = store.setMemory(bookKey, text);
+        send(200, { ok: true, bookKey, updateAt: row.updateAt });
+        return;
+      }
       if (req.method === 'GET' && url.pathname === '/agent/sessions') {
         send(200, { ok: true, sessions: store.listAgentSessions(100).map((x) => ({ id: x.id, bookKey: x.bookKey, title: x.title, state: x.state, updatedAt: x.updatedAt, running: agentLoop ? agentLoop.running(x.id) : false })) });
         return;
@@ -1596,7 +2006,12 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
         resetSummaryIfBeyond(store, sid, fromSeq);
         const dropped = store.deleteAgentMessagesFrom(sid, fromSeq);
         const onEvent = (ev) => { if (agentEvents) agentEvents.publish(sid, ev); };
-        agentLoop.runTurn(sid, text, { onEvent, appendUserMessage: false, pinnedSkills: m.skills })
+        agentLoop.runTurn(sid, text, {
+          onEvent,
+          appendUserMessage: false,
+          pinnedSkills: m.skills,
+          approvalMode: body.approvalMode === 'auto' || body.approvalMode === 'manual' ? body.approvalMode : undefined,
+        })
           .then((result) => onEvent({ type: 'turn_end', ok: result.ok, error: result.error || '', steps: result.steps || 0 }))
           .catch((e) => onEvent({ type: 'turn_end', ok: false, error: String((e && e.message) || e) }));
         log.log(`[agent] 重新生成：丢弃 seq ≥ ${fromSeq} 的 ${dropped} 条消息`);
@@ -1659,15 +2074,40 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
         req.on('error', cleanup);
         return;
       }
+      if (req.method === 'POST' && url.pathname === '/shutdown') {
+        if (origin) {
+          let isLocal = false;
+          try {
+            const u = new URL(origin);
+            isLocal = (u.hostname === '127.0.0.1' || u.hostname === 'localhost') && (u.protocol === 'http:' || u.protocol === 'https:');
+          } catch { isLocal = false; }
+          if (!isLocal) { send(403, { ok: false, error: '仅本机回环页面或本地工具允许调用 /shutdown' }); return; }
+        }
+        if (typeof onShutdown !== 'function') { send(501, { ok: false, error: '当前运行模式不支持远程停止' }); return; }
+        log.log('[serve] 收到 /shutdown 请求，准备优雅退出…');
+        send(200, { ok: true, shuttingDown: true });
+        setImmediate(() => {
+          try { onShutdown('http'); } catch (err) { log.error('[serve] shutdown 回调异常：', err); }
+        });
+        return;
+      }
       send(404, { ok: false, error: `not found: ${url.pathname}` });
     } catch (e) {
       send(500, { ok: false, error: String((e && e.message) || e) });
     }
   });
-  return new Promise((resolve) => {
-    server.listen(port, '127.0.0.1', () => {
+  return new Promise((resolve, reject) => {
+    const onError = (err) => {
+      server.off('listening', onListening);
+      reject(err);
+    };
+    const onListening = () => {
+      server.off('error', onError);
       log.log(`[serve] http://127.0.0.1:${port}（控制台 /ui；API /status /runs /progress /proposals /snapshots /settings /rules /prompts /books /auth /run /agent/*）`);
       resolve(server);
-    });
+    };
+    server.once('error', onError);
+    server.once('listening', onListening);
+    server.listen(port, '127.0.0.1');
   });
 }

@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const S = await import(pathToFileURL(path.join(here, 'crawler-service.mjs')).href);
 const W = await import(pathToFileURL(path.join(here, 'crawler-writeback.mjs')).href);
+const { BrowserBridge } = await import(pathToFileURL(path.join(here, 'browser-bridge.mjs')).href);
 
 let pass = 0;
 let fail = 0;
@@ -286,6 +287,30 @@ await t('未加载爬虫时 ensureLoaded 报明确错误（配置路径不存在
     if (savedEnv !== undefined) process.env.AUTO_NOVEL_CRAWLER = savedEnv;
   }
   assert.equal(service.status().loaded, false);
+});
+
+await t('Addon 桥：next() 保活 lastSeen；addonAvailable=false 时快速失败且 auto 回落 direct', async () => {
+  const realBridge = new BrowserBridge({ log: quiet, timeoutMs: 8000 });
+  realBridge.hello({ version: '1.9.3' });
+  assert.equal(realBridge.status().addonAvailable, true);
+  realBridge.lastSeen = Date.now() - 89 * 1000;
+  await realBridge.next(10);
+  assert.ok(Date.now() - realBridge.status().lastSeen < 1000, 'next() 刷新 lastSeen 避免长轮询假离线');
+
+  realBridge.hello({ version: '', addonAvailable: false });
+  assert.equal(realBridge.status().addonAvailable, false);
+  const t0 = Date.now();
+  await assert.rejects(() => realBridge.request({ url: 'https://syosetu.com/x', method: 'GET' }), /未检测到 auto-novel Addon/);
+  assert.ok(Date.now() - t0 < 500, '无 Addon 时必须快速失败而非等待 90s');
+
+  const { service, proxyCalls } = makeService(realBridge);
+  await service.configure({ modulePath: fakeModulePath, transport: 'auto' });
+  assert.equal(service.status().effectiveTransport, 'direct', 'addonAvailable=false 时 auto 模式走 direct');
+  await service.getMetadata('syosetu', 'n1');
+  assert.equal(proxyCalls.length, 1, '已走直连抓包');
+
+  realBridge.hello({ version: '1.9.3', addonAvailable: true });
+  assert.equal(service.status().effectiveTransport, 'browser', '扩展恢复后 auto 切回 browser');
 });
 
 fs.rmSync(tmp, { recursive: true, force: true });

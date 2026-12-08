@@ -5,6 +5,8 @@ import { estimateTokens, trimToBudget } from './agent-llm.mjs';
 import { createAgentSession } from './agent-session.mjs';
 import { createToolRegistry, toolSchemas } from './agent-tools.mjs';
 
+export const MEMORY_INJECT_LIMIT = 8000;
+
 const anySignal = (signals) => {
   const controller = new AbortController();
   const onAbort = () => controller.abort();
@@ -121,6 +123,20 @@ export function createAgentLoop({ store, chat, takeUsage = null, tools = [], log
 
 【当前项目】${session.bookKey}${title ? '（' + title + '）' : ''}
 本会话绑定这本书：阅读、翻译、术语、质检等操作的 book 参数缺省即此书；操作其它书需用户明说。`;
+        }
+        const globalMem = typeof store.getMemory === 'function' ? (store.getMemory('')?.text || '').trim() : '';
+        const bookMem = session.bookKey && typeof store.getMemory === 'function' ? (store.getMemory(session.bookKey)?.text || '').trim() : '';
+        if (globalMem) {
+          extraSystem = `${extraSystem}
+
+【全局记忆】
+${globalMem.slice(0, MEMORY_INJECT_LIMIT)}`;
+        }
+        if (bookMem) {
+          extraSystem = `${extraSystem}
+
+【本书记忆：${session.bookKey}】
+${bookMem.slice(0, MEMORY_INJECT_LIMIT)}`;
         }
         for (const name of pinnedSkills || []) {
           const loaded = opt.deps.skills.read(name);

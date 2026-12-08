@@ -15,9 +15,11 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $daemonDir = $PSScriptRoot
+[System.Net.WebRequest]::DefaultWebProxy = New-Object System.Net.WebProxy
+$PortExplicit = ($Port -ge 1)
 
 function Get-ServePort {
-  if ($Port -ge 1) { return $Port }
+  if ($PortExplicit) { return $Port }
   $portFile = Join-Path $daemonDir '.serve-port'
   if (Test-Path $portFile) {
     $candidate = 0
@@ -45,19 +47,44 @@ function Get-DaemonPid([int]$p) {
   return 0
 }
 
-function Wait-Ready([int]$p, [int]$seconds = 30) {
+function Stop-DaemonGraceful([int]$p, [int]$procId) {
+  if ($p -ge 1) {
+    try {
+      Invoke-RestMethod -Uri "http://127.0.0.1:$p/shutdown" -Method Post -ContentType 'application/json' -Body '{}' -TimeoutSec 2 | Out-Null
+    } catch { }
+  }
+  for ($i = 0; $i -lt 25; $i++) {
+    $alive = $false
+    if ($procId -gt 0 -and (Get-Process -Id $procId -ErrorAction SilentlyContinue)) { $alive = $true }
+    elseif (Get-Status $p) { $alive = $true }
+    if (-not $alive) { return $true }
+    Start-Sleep -Milliseconds 200
+  }
+  if ($procId -eq 0) { $procId = Get-DaemonPid $p }
+  if ($procId -ne 0) {
+    & cmd /c taskkill /PID $procId /T /F | Out-Null
+  }
+  return $true
+}
+
+function Wait-Ready([ref]$portRef, [int]$seconds = 30) {
   $deadline = (Get-Date).AddSeconds($seconds)
   while ((Get-Date) -lt $deadline) {
-    if (Get-Status $p) { return $true }
+    if (-not $PortExplicit) {
+      $latest = Get-ServePort
+      if ($latest -ne $portRef.Value) { $portRef.Value = $latest }
+    }
+    if (Get-Status $portRef.Value) { return $true }
     Start-Sleep -Milliseconds 500
   }
   return $false
 }
 
 function Start-Tray([int]$p) {
-  Start-Process -FilePath 'powershell' -WindowStyle Hidden -ArgumentList @(
-    '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $daemonDir 'tray.ps1'), '-Port', "$p"
-  ) | Out-Null
+  $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $daemonDir 'tray.ps1'))
+  # 仅显式传入 -Port 时才钉死端口；无参数启动交给 daemon 读取 SQLite config.serve.port
+  if ($PortExplicit) { $argList += @('-Port', "$p") }
+  Start-Process -FilePath 'powershell' -WindowStyle Hidden -ArgumentList $argList | Out-Null
 }
 
 # 已有的托盘进程（避免重复拉起：start 发现已有托盘就不再拉；restart 先全部清掉再拉一个）
@@ -106,11 +133,11 @@ switch ($Action) {
   'stop' {
     $killedTrays = Stop-Trays
     $procId = Get-DaemonPid $port
-    if ($procId -eq 0) {
+    if ($procId -eq 0 -and -not $status) {
       if ($killedTrays -gt 0) { Write-Output "托盘已清理 ×$killedTrays（端口 $port 上没有 daemon 在跑）"; exit 0 }
       Write-Output "端口 $port 上没有 daemon 在跑"; exit 0
     }
-    & cmd /c taskkill /PID $procId /T /F | Out-Null
+    [void](Stop-DaemonGraceful $port $procId)
     Write-Output "已停止 daemon（端口 $port，PID $procId）$(if ($killedTrays -gt 0) { "与托盘 ×$killedTrays" })"
     exit 0
   }
@@ -118,13 +145,13 @@ switch ($Action) {
     $killedTrays = Stop-Trays   # 旧托盘绑的是旧 daemon：先清掉，避免托盘越重越多
     if ($killedTrays -gt 0) { Write-Output "已清理旧托盘 ×$killedTrays" }
     $procId = Get-DaemonPid $port
-    if ($procId -ne 0) {
-      & cmd /c taskkill /PID $procId /T /F | Out-Null
+    if ($procId -ne 0 -or $status) {
+      [void](Stop-DaemonGraceful $port $procId)
       Write-Output "已停止旧进程（PID $procId），重新拉起…"
       for ($i = 0; $i -lt 20; $i++) { Start-Sleep -Milliseconds 300; if (-not (Get-Status $port)) { break } }
     }
     Start-Tray $port
-    if (Wait-Ready $port) { Write-Output "daemon 已重启并就绪（端口 $port）"; Open-Console $port; exit 0 }
+    if (Wait-Ready ([ref]$port)) { Write-Output "daemon 已重启并就绪（端口 $port）"; Open-Console $port; exit 0 }
     Write-Output "daemon 30s 未就绪，详见 daemon\.tray-$port.log"
     exit 1
   }
@@ -137,12 +164,23 @@ switch ($Action) {
     if ((Get-TrayPids).Count -eq 0) {
       Start-Tray $port
     } else {
-      # 有残留托盘但 daemon 没起来：托盘不会自己重启，清掉重拉一个，保证最后一个托盘一定管着新 daemon
+      $livePid = Get-DaemonPid $port
+      if ($livePid -ne 0) {
+        Write-Output "已有 daemon 正在运行（PID $livePid，端口 $port），等待就绪（避免误杀产生孤儿进程）…"
+        if (Wait-Ready ([ref]$port) 15) {
+          Write-Output "daemon 已就绪（端口 $port）"
+          Open-Console $port
+          exit 0
+        }
+        Write-Output "daemon 进程（PID $livePid）正忙或未响应 /status，可用 daemon.cmd restart 重启或查看 daemon\.tray-$port.log"
+        exit 1
+      }
+      # 确认无活 node 进程后才清理残留托盘重拉，防止撞锁双开
       $killed = Stop-Trays
       Write-Output "已有托盘在跑但 daemon 未运行：清理旧托盘 ×$killed 后重新拉起"
       Start-Tray $port
     }
-    if (Wait-Ready $port) { Write-Output "daemon 已启动（端口 $port）"; Open-Console $port; exit 0 }
+    if (Wait-Ready ([ref]$port)) { Write-Output "daemon 已启动（端口 $port）"; Open-Console $port; exit 0 }
     Write-Output "daemon 30s 未就绪，详见 daemon\.tray-$port.log"
     exit 1
   }

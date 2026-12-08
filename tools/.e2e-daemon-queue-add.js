@@ -40,11 +40,14 @@ try {
   const origTasks = addMod ? settingValue(addMod, '任务串（留空=当前页）') : '';
   const origDesc = addMod ? settingValue(addMod, '说明') : '';
   const origLevel = addMod ? settingValue(addMod, '档位') : '';
+  const origWebLimit = addMod ? settingValue(addMod, '单次撷取web数量(可破限)') : 20;
+  const origR18 = addMod ? settingValue(addMod, 'R18(需登入)') : true;
   const origTop = addMod ? settingValue(addMod, '置顶') : false;
   const origTarget = qMod ? settingValue(qMod, '队列目标') : '';
   const origGpt = localStorage.getItem('workspace-gpt');
   const origTitle = document.title;
   const origPath = location.pathname + location.search + location.hash;
+  const origFetch = window.fetch;
   if (daemonMod) setSetting(daemonMod, 'Daemon 地址', STUB);
   check('Daemon 地址设置可写到 stub', daemonMod && settingValue(daemonMod, 'Daemon 地址') === STUB);
 
@@ -198,6 +201,169 @@ try {
   check('文库列表页：每个链接都生成卷任务', listTasks.some((t) => /^wenku\/mock-src\/v1\?/.test(t)) && listTasks.some((t) => /^wenku\/mock-boost\/vb1\?/.test(t)), listTasks);
   lisA.remove(); lisB.remove();
 
+  // 9b) 网络小说搜索/列表页 /novel：抓当前页条目，常规模式跳过已翻完与无章节，重翻模式保留已翻完
+  {
+    const fetchedNovelUrls = [];
+    let novelMode = 'list'; // 'list' | 'paged' | 'error'
+    let novelItems = [
+      { providerId: 'syosetu', novelId: 'n111', titleJp: 'A本', total: 20, gpt: 4 },
+      { providerId: 'kakuyomu', novelId: 'k222', titleZh: 'B本', total: 12, gpt: 12 },
+      { providerId: 'novelup', novelId: 'u333', titleJp: 'C本', total: 0, gpt: 0 },
+    ];
+    window.fetch = async (url, opts) => {
+      const u = String(url);
+      if (u.includes('/api/novel?')) {
+        fetchedNovelUrls.push(u);
+        if (novelMode === 'error') {
+          return new Response('boom', { status: 500 });
+        }
+        if (novelMode === 'paged') {
+          const q = new URL(u, location.origin).searchParams;
+          const page = Number(q.get('page')) || 0;
+          const size = Number(q.get('pageSize')) || 20;
+          const items = [];
+          for (let i = 0; i < size; i += 1) {
+            const n = page * size + i;
+            items.push({ providerId: 'mock', novelId: 'p' + n, titleJp: 'P' + n, total: 10, gpt: 0 });
+          }
+          return new Response(JSON.stringify({ items }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        return new Response(JSON.stringify({ items: novelItems }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return origFetch(url, opts);
+    };
+    try {
+      await stubReset();
+      toastTexts.length = 0;
+      history.replaceState({}, '', '/novel');
+      setSetting(addMod, '任务串（留空=当前页）', '');
+      setSetting(addMod, '说明', '');
+      setSetting(addMod, '档位', '常规');
+      setSetting(addMod, '单次撷取web数量(可破限)', 20);
+      setSetting(addMod, 'R18(需登入)', true);
+      setSetting(addMod, '置顶', false);
+      await addMod.run(addMod);
+      await sleep(300);
+      last = await stubLast();
+      const sentNormal = last.__lastAdd ? (last.__lastAdd.body.tasks || []) : [];
+      check('网络小说列表页：调用 /api/novel?page=0&pageSize=20', fetchedNovelUrls.some((u) => /\/api\/novel\?page=0&pageSize=20\b/.test(u)), fetchedNovelUrls);
+      check('网络小说列表页（常规）：跳过已翻完与无章节，只送未翻完整本任务', last.__addCount === 1 && sentNormal.length === 1 &&
+        sentNormal[0].task === 'web/syosetu/n111?level=normal&forceMetadata=false&startIndex=0&endIndex=65536' &&
+        !sentNormal[0].task.includes('useBrowserCrawler') && sentNormal[0].description === 'A本',
+        { addCount: last.__addCount, sentNormal });
+      check('网络小说列表页（常规）：成功提示附带跳过统计', toastTexts.some((t) => /已加入 Daemon 队列：新增 1 个，已存在 0 个/.test(t) &&
+        /常规模式已翻完跳过 1 本/.test(t) && /无章节跳过 1 本/.test(t)), toastTexts);
+
+      await stubReset();
+      setSetting(addMod, '说明', '列表统一说明');
+      await addMod.run(addMod);
+      await sleep(300);
+      last = await stubLast();
+      const sentDesc = last.__lastAdd ? (last.__lastAdd.body.tasks || []) : [];
+      check('网络小说列表页：填写「说明」时覆盖书名', sentDesc.length === 1 && sentDesc[0].description === '列表统一说明', sentDesc);
+
+      await stubReset();
+      setSetting(addMod, '说明', '');
+      setSetting(addMod, '档位', '重翻');
+      await addMod.run(addMod);
+      await sleep(300);
+      last = await stubLast();
+      const sentAll = last.__lastAdd ? (last.__lastAdd.body.tasks || []) : [];
+      check('网络小说列表页（重翻）：包含已翻完小说且仍跳过无章节', sentAll.length === 2 &&
+        sentAll[0].task === 'web/syosetu/n111?level=all&forceMetadata=false&startIndex=0&endIndex=65536' &&
+        sentAll[1].task === 'web/kakuyomu/k222?level=all&forceMetadata=false&startIndex=0&endIndex=65536' &&
+        sentAll[1].description === 'B本',
+        sentAll);
+
+      await stubReset();
+      fetchedNovelUrls.length = 0;
+      history.replaceState({}, '', '/novel?page=2&query=foo');
+      setSetting(addMod, '档位', '常规');
+      await addMod.run(addMod);
+      await sleep(300);
+      check('网络小说列表页：带 ?page=2&query=foo 时正确对齐分页与搜索词', fetchedNovelUrls.some((u) => /\/api\/novel\?page=1&pageSize=20&query=foo\b/.test(u)), fetchedNovelUrls);
+
+      // 破限跨页切片：page=2 + webLimit=35 → 跨 API page=0/1 拉取并从 p20 切到 p54
+      await stubReset();
+      fetchedNovelUrls.length = 0;
+      novelMode = 'paged';
+      history.replaceState({}, '', '/novel?page=2');
+      setSetting(addMod, '单次撷取web数量(可破限)', 35);
+      setSetting(addMod, '档位', '常规');
+      await addMod.run(addMod);
+      await sleep(350);
+      last = await stubLast();
+      const sentPaged = last.__lastAdd ? (last.__lastAdd.body.tasks || []) : [];
+      check('网络小说列表页（破限 35 条 + page=2）：跨页切片对齐 p20..p54', last.__addCount === 1 && sentPaged.length === 35 &&
+        sentPaged[0].task === 'web/mock/p20?level=normal&forceMetadata=false&startIndex=0&endIndex=65536' &&
+        sentPaged[34].task === 'web/mock/p54?level=normal&forceMetadata=false&startIndex=0&endIndex=65536',
+        { addCount: last.__addCount, len: sentPaged.length, first: sentPaged[0], last: sentPaged[34], urls: fetchedNovelUrls });
+
+      // 过期档 + selected= 筛选参数透传
+      await stubReset();
+      fetchedNovelUrls.length = 0;
+      novelMode = 'list';
+      history.replaceState({}, '', '/novel?selected=3&selected=1&selected=2&selected=1&selected=2');
+      setSetting(addMod, '单次撷取web数量(可破限)', 20);
+      setSetting(addMod, '档位', '过期');
+      await addMod.run(addMod);
+      await sleep(300);
+      last = await stubLast();
+      const sentExpire = last.__lastAdd ? (last.__lastAdd.body.tasks || []) : [];
+      check('网络小说列表页（过期档 + selected 筛选）：筛选参数透传且保留已翻完、跳过无章节',
+        fetchedNovelUrls.some((u) => u.includes('provider=kakuyomu%2Csyosetu') && u.includes('&type=1&level=2&translate=1&sort=2')) &&
+        sentExpire.length === 2 &&
+        sentExpire[0].task === 'web/syosetu/n111?level=expire&forceMetadata=false&startIndex=0&endIndex=65536' &&
+        sentExpire[1].task === 'web/kakuyomu/k222?level=expire&forceMetadata=false&startIndex=0&endIndex=65536',
+        { fetchedNovelUrls, sentExpire });
+
+      // 搜索接口 HTTP 500 失败
+      await stubReset();
+      toastTexts.length = 0;
+      novelMode = 'error';
+      history.replaceState({}, '', '/novel');
+      setSetting(addMod, '档位', '常规');
+      await addMod.run(addMod);
+      await sleep(300);
+      last = await stubLast();
+      check('网络小说列表页（接口 500）：报错提示且不落入空任务串提示、不发 add', last.__addCount === 0 &&
+        toastTexts.some((t) => /获取网络小说搜索结果失败/.test(t)) &&
+        !toastTexts.some((t) => /已加入 Daemon 队列|请填任务串/.test(t)),
+        { addCount: last.__addCount, toastTexts });
+
+      // 搜索返回空列表 items: []
+      await stubReset();
+      toastTexts.length = 0;
+      novelMode = 'list';
+      novelItems = [];
+      await addMod.run(addMod);
+      await sleep(300);
+      last = await stubLast();
+      check('网络小说列表页（空结果 items:[]）：明确提示无任务且不发 add', last.__addCount === 0 &&
+        toastTexts.some((t) => /当前页没有可加入的任务/.test(t)) &&
+        !toastTexts.some((t) => /已加入 Daemon 队列/.test(t)),
+        { addCount: last.__addCount, toastTexts });
+
+      await stubReset();
+      toastTexts.length = 0;
+      history.replaceState({}, '', '/novel');
+      novelItems = [{ providerId: 'kakuyomu', novelId: 'k222', titleZh: 'B本', total: 12, gpt: 12 }];
+      setSetting(addMod, '档位', '常规');
+      await addMod.run(addMod);
+      await sleep(300);
+      last = await stubLast();
+      check('网络小说列表页（全已翻完）：给出提示且不发送 add', last.__addCount === 0 &&
+        toastTexts.some((t) => /当前页没有需要加入 Daemon 的任务/.test(t)) &&
+        !toastTexts.some((t) => /已加入 Daemon 队列/.test(t)),
+        { addCount: last.__addCount, toastTexts });
+    } finally {
+      window.fetch = origFetch;
+      setSetting(addMod, '说明', '');
+      setSetting(addMod, '档位', '常规');
+      setSetting(addMod, '单次撷取web数量(可破限)', 20);
+    }
+  }
+
   // 10) 排队GPT 详情页无统计：Daemon 目标按整本全区间入队
   await stubReset();
   history.replaceState({}, '', '/novel/mock/provider/no-stats');
@@ -333,10 +499,13 @@ try {
     const addMod = (window._NTRToolBox.configuration.modules || []).find((m) => m.name === '加入 Daemon 队列');
     const qMod = (window._NTRToolBox.configuration.modules || []).find((m) => m.name === '排队GPT v2');
     const daemonMod = (window._NTRToolBox.configuration.modules || []).find((m) => m.name === 'Daemon 连接');
+    window.fetch = origFetch;
     if (addMod) {
       setSetting(addMod, '任务串（留空=当前页）', origTasks);
       setSetting(addMod, '说明', origDesc);
       setSetting(addMod, '档位', origLevel);
+      setSetting(addMod, '单次撷取web数量(可破限)', origWebLimit);
+      setSetting(addMod, 'R18(需登入)', origR18);
       setSetting(addMod, '置顶', origTop);
     }
     if (qMod) setSetting(qMod, '队列目标', origTarget);

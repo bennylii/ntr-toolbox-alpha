@@ -47,12 +47,14 @@ export class BrowserBridge {
     this.queue = [];            // 待取 id
     this.waiters = [];          // next() 的等待者
     this.version = '';
+    this.addonAvailable = null;  // null=未知, true=扩展就绪, false=页面明确汇报无扩展
     this.lastSeen = 0;
   }
 
   status() {
     return {
       connected: Date.now() - this.lastSeen < 90 * 1000,
+      addonAvailable: this.addonAvailable,
       version: this.version,
       lastSeen: this.lastSeen,
       pending: this.queue.length,
@@ -62,6 +64,8 @@ export class BrowserBridge {
 
   hello(info = {}) {
     this.version = String(info.version || this.version || '').slice(0, 40);
+    if (typeof info.addonAvailable === 'boolean') this.addonAvailable = info.addonAvailable;
+    else if (this.version) this.addonAvailable = true;
     this.lastSeen = Date.now();
     return this.status();
   }
@@ -83,6 +87,7 @@ export class BrowserBridge {
   }
 
   next(waitMs = 20000) {
+    this.lastSeen = Date.now();
     if (this.queue.length > 0) return Promise.resolve(this.#take());
     if (!(waitMs > 0)) return Promise.resolve(null);
     return new Promise((resolve) => {
@@ -91,6 +96,7 @@ export class BrowserBridge {
         if (done) return;
         done = true;
         clearTimeout(timer);
+        this.lastSeen = Date.now();
         const index = this.waiters.indexOf(onReady);
         if (index >= 0) this.waiters.splice(index, 1);
         resolve(value);
@@ -125,6 +131,9 @@ export class BrowserBridge {
   }
 
   request({ url, method = 'GET', headers = {}, bodyB64 = '', body = undefined, transport = 'fetch', tabUrl = '', provider = '', forceWaitForLoad = false }) {
+    if (this.addonAvailable === false) {
+      return Promise.reject(new Error('站点页面未检测到 auto-novel Addon 扩展（已快速失败，请确认扩展已安装或将爬虫传输改为直连）'));
+    }
     const upper = String(method || 'GET').toUpperCase();
     if (!hostAllowed(url)) return Promise.reject(new Error(`浏览器抓取不允许的目标：${String(url).slice(0, 120)}`));
     if (!ALLOWED_METHODS.has(upper)) return Promise.reject(new Error(`浏览器抓取不允许的方法：${upper}`));

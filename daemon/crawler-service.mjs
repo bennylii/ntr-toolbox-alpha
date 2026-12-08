@@ -179,7 +179,8 @@ export class CrawlerService {
     const cfg = this.getConfig();
     if (cfg.transport === 'direct') return false;
     if (cfg.transport === 'browser') return true;
-    return this.browserBridge.status().connected;
+    const st = this.browserBridge.status();
+    return Boolean(st && st.connected && st.addonAvailable !== false);
   }
 
   #makeCrawler() {

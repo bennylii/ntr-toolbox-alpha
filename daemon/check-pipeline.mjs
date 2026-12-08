@@ -4,6 +4,7 @@
 import { checkAligned, QUALITY_CODES } from './quality.mjs';
 import { effectivePreserveRules } from './preserve.mjs';
 import { acquireBookLock } from './book-lock.mjs';
+import { requestAuth } from './auth-request.mjs';
 
 export function samplesToTsv(samples) {
   const rows = [['code', 'chapter', 'jp', 'zh', 'detail']];
@@ -108,6 +109,7 @@ export class CheckPipeline {
       return { stats, proposalId };
     } catch (e) {
       const state = e && e.code === 'unauthorized' ? 'need-auth' : 'failed';
+      if (state === 'need-auth') { try { requestAuth(this.store, { withWorkers: false, ua: 'daemon/check' }); } catch { } }
       this.store.finishRun(runId, state, { error: String((e && e.message) || e) });
       this.store.setBookState(bookKey, state);
       throw e;

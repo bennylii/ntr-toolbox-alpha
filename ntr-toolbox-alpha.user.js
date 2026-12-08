@@ -21,7 +21,7 @@
     window._NTRToolBoxInstance = true;
 
     const CONFIG_VERSION = 23;
-    const VERSION = 'v0.8.0-alpha.16';
+    const VERSION = 'v0.8.0-alpha.25';
     const CONFIG_STORAGE_KEY = 'NTR_ToolBox_Config';
     const IS_MOBILE = /Mobi|Android/i.test(navigator.userAgent);
     const domainAllowed = (location.hostname === 'books.fishhawk.top' || location.hostname === 'books1.fishhawk.top' || location.hostname === 'n.novelia.cc');
@@ -168,6 +168,11 @@
         }
         if (!modItem.whitelist) {
             return domainAllowed;
+        }
+        // pageTypes：在 whitelist 之上再按 TaskUtils.getTypeString 收窄页型（如只要列表页，不要详情/阅读页）
+        if (Array.isArray(modItem.pageTypes) && modItem.pageTypes.length > 0
+            && !modItem.pageTypes.includes(TaskUtils.getTypeString(location.pathname))) {
+            return false;
         }
         const routes = Array.isArray(modItem.whitelist) ? modItem.whitelist : [modItem.whitelist];
         const onAllowedRoute = routes.some((route) => {
@@ -424,8 +429,8 @@
                         if (document.title.includes('轻小说机翻机器人')) throw new Error('小说页尚未载入');
                         const matched = statSpan.textContent.match(statsRe);
                         const novel = {
-                            url: window.location.pathname.split('/novel')[1],
-                            bookKey: window.location.pathname.split('/novel')[1].replace(/^\//, ''),
+                            url: TaskUtils.novelBookPath(),
+                            bookKey: TaskUtils.novelBookPath().replace(/^\//, ''),
                             description: document.title,
                             total: matched[1],
                             sakura: matched[5],
@@ -515,7 +520,8 @@
     const moduleQueueGPTV2 = {
         name: '排队GPT v2',
         type: 'onclick',
-        whitelist: ['/wenku', '/novel', '/favorite/web'],
+        whitelist: ['/wenku', '/novel', '/favorite/web', '/favorite/wenku'],
+        lockClick: true,
         progress: { percentage: 0, info: '' },
         settings: [
             newNumberSetting('单次撷取web数量(可破限)', 20),
@@ -545,6 +551,9 @@
             const r18Bypass = getModuleSetting(cfg, 'R18(需登入)');
             const level = SettingUtils.getTranslateMode(mode);
             const storeKey = StorageUtils.gpt;
+            if (daemonTarget) {
+                if (!(await daemonPreflight(daemonBase(), '加入 Daemon 队列'))) return;
+            }
 
             // 文库详情页借用站点自己的排队按钮：先按模式点一遍，再点「排队GPT」
             const clickSiteQueueButtons = async () => {
@@ -583,15 +592,13 @@
             switch (pageType) {
                 case 'wenkus': {
                     // 列表页：每个 /wenku/{id} 链接 → 拉卷目录 → 每卷一个 wenku 任务
-                    const batches = await Promise.all(
-                        TaskUtils.wenkuIds().map(async (id) => {
-                            const volumes = await fetchWenkuVolumes(id, r18Bypass);
-                            return volumes.map((volumeId) => ({
-                                task: TaskUtils.wenkuLinkBuilder(id, volumeId, level),
-                                description: volumeId,
-                            }));
-                        })
-                    );
+                    const batches = await TaskUtils.mapLimit(TaskUtils.wenkuIds(), 4, async (id) => {
+                        const volumes = await fetchWenkuVolumes(id, r18Bypass);
+                        return volumes.map((volumeId) => ({
+                            task: TaskUtils.wenkuLinkBuilder(id, volumeId, level),
+                            description: volumeId,
+                        }));
+                    });
                     await enqueue(batches.flat());
                     break;
                 }
@@ -633,8 +640,8 @@
                         if (document.title.includes('轻小说机翻机器人')) throw new Error('小说页尚未载入');
                         const matched = statSpan.textContent.match(statsRe);
                         novel = {
-                            url: window.location.pathname.split('/novel')[1],
-                            bookKey: window.location.pathname.split('/novel')[1].replace(/^\//, ''),
+                            url: TaskUtils.novelBookPath(),
+                            bookKey: TaskUtils.novelBookPath().replace(/^\//, ''),
                             description: document.title,
                             total: matched[1],
                             gpt: matched[4],
@@ -649,7 +656,7 @@
                             NotificationUtils.showError(`Failed to fetch data for ${document.title}.`);
                             break;
                         }
-                        const path = window.location.pathname.split('/novel')[1] || '';
+                        const path = TaskUtils.novelBookPath();
                         if (!path) {
                             failed = true;
                             NotificationUtils.showError(`Failed to fetch data for ${document.title}.`);
@@ -706,13 +713,14 @@
                             const ids = data.items.map((n) => n.id);
                             novelCount = ids.length;
                             const tasks = [];
-                            await Promise.all(ids.map(async (id) => {
+                            const perId = await TaskUtils.mapLimit([...new Set(ids)], 4, async (id) => {
                                 const volumes = await fetchWenkuVolumes(id, r18Bypass);
-                                volumes.forEach((volumeId) => tasks.push({
+                                return volumes.map((volumeId) => ({
                                     task: TaskUtils.wenkuLinkBuilder(id, volumeId, level),
                                     description: volumeId,
                                 }));
-                            }));
+                            });
+                            perId.forEach((list) => tasks.push(...list));
                             await enqueue(tasks);
                             NotificationUtils.showSuccess(`成功排队 ${3 * page + 1}-${3 * page + 3}页, 共${tasks.length}本小说`);
                         } catch (error) {
@@ -743,9 +751,9 @@
                 try {
                     const r = await daemonAddTasks(base, daemonBuffer, { top: false, source: 'userscript' });
                     const skipped = r.unsupported.length;
-                    NotificationUtils.showSuccess(`已加入 Daemon 队列：新增 ${r.added} 个，已存在 ${r.existing} 个${skipped ? `，跳过 ${skipped} 个` : ''}。`);
+                    NotificationUtils.showSuccess(`已加入 Daemon 队列：新增 ${r.added} 个，已存在 ${r.existing} 个${skipped ? `，跳过 ${skipped} 个` : ''}。`, 5000);
                     if (skipped > 0) {
-                        NotificationUtils.showWarning(`Daemon 跳过：${r.unsupported.slice(0, 3).map((x) => `${x.task}（${x.reason}）`).join('；')}`);
+                        NotificationUtils.showWarning(`Daemon 跳过：${r.unsupported.slice(0, 3).map((x) => `${x.task}（${x.reason}）`).join('；')}`, 6000);
                     }
                 } catch (e) {
                     NotificationUtils.showError(`加入 Daemon 队列失败：${(e && e.message) || e}`);
@@ -760,11 +768,14 @@
     const moduleDaemonQueueAdd = {
         name: '加入 Daemon 队列',
         type: 'onclick',
+        lockClick: true,
         whitelist: ['/novel', '/wenku', '/workspace'],
         settings: [
             newTextareaSetting('任务串（留空=当前页）', ''),
             newStringSetting('说明', ''),
             newSelectSetting('档位', ['常规', '过期', '重翻'], '常规'),
+            newNumberSetting('单次撷取web数量(可破限)', 20),
+            newBooleanSetting('R18(需登入)', true),
             newBooleanSetting('置顶', false),
             newStringSetting('bind', 'none'),
         ],
@@ -777,7 +788,11 @@
             const level = SettingUtils.getTranslateMode(getModuleSetting(cfg, '档位') || '常规');
             const common = String(getModuleSetting(cfg, '说明') || '').trim();
             const raw = String(getModuleSetting(cfg, '任务串（留空=当前页）') || '').trim();
+            const webLimit = getModuleSetting(cfg, '单次撷取web数量(可破限)') || 20;
+            const r18Bypass = getModuleSetting(cfg, 'R18(需登入)') !== false;
+            const skipStats = { completed: 0, empty: 0 };
             const tasks = [];
+            if (!(await daemonPreflight(base, '加入 Daemon 队列'))) return;
             if (raw) {
                 for (const line of raw.split(/\r?\n/)) {
                     const text = line.trim();
@@ -790,24 +805,55 @@
             } else {
                 const pageType = TaskUtils.getTypeString(window.location.pathname);
                 if (pageType === 'novel') {
-                    const path = window.location.pathname.split('/novel')[1] || '';
+                    const path = TaskUtils.novelBookPath();
                     if (path) {
                         tasks.push({
                             task: TaskUtils.webLinkBuilder(path, 0, 65536, level),
                             description: common || document.title,
                         });
                     }
+                } else if (pageType === 'novels') {
+                    let items;
+                    try {
+                        items = await TaskUtils.fetchWebList(webLimit, r18Bypass);
+                    } catch (error) {
+                        NotificationUtils.showError(`获取网络小说搜索结果失败：${(error && error.message) || error}`);
+                        return;
+                    }
+                    const books = (items || [])
+                        .filter((item) => item && item.providerId && item.novelId)
+                        .map((item) => ({
+                            url: `/${item.providerId}/${item.novelId}`,
+                            description: item.titleZh ?? item.titleJp ?? `${item.providerId}/${item.novelId}`,
+                            total: item.total,
+                            gpt: item.gpt,
+                        }));
+                    const skip = TaskUtils.bookQueueSkip(books, level);
+                    skipStats.completed += skip.completed;
+                    skipStats.empty += skip.empty;
+                    for (const book of books) {
+                        if (!(Number(book.total) > 0)) continue;
+                        if (level === 'normal' && TaskUtils._chaptersLeft(book, level, true) <= 0) continue;
+                        tasks.push({
+                            task: TaskUtils.webLinkBuilder(book.url, 0, 65536, level),
+                            description: common || book.description,
+                        });
+                    }
+                    if (books.length > 0 && tasks.length === 0) {
+                        NotificationUtils.showWarning(`当前页没有需要加入 Daemon 的任务${TaskUtils.queueSuffix(skipStats)}。`);
+                        return;
+                    }
                 } else if (pageType === 'wenku' || pageType === 'wenkus') {
                     const ids = pageType === 'wenku'
                         ? [(window.location.pathname.split('/wenku/')[1] || '').split(/[/?#]/)[0]].filter(Boolean)
                         : TaskUtils.wenkuIds();
-                    for (const id of ids) {
-                        const volumes = await fetchWenkuVolumes(id, true);
-                        volumes.forEach((volumeId) => tasks.push({
+                    const perId = await TaskUtils.mapLimit(ids, 4, (id) => fetchWenkuVolumes(id, r18Bypass));
+                    ids.forEach((id, i) => {
+                        (perId[i] || []).forEach((volumeId) => tasks.push({
                             task: TaskUtils.wenkuLinkBuilder(id, volumeId, level),
                             description: common || volumeId,
                         }));
-                    }
+                    });
                 }
                 if (tasks.length === 0) {
                     NotificationUtils.showError('当前页没有可加入的任务；请填任务串（每行一个）。');
@@ -817,9 +863,9 @@
             try {
                 const r = await daemonAddTasks(base, tasks, { top: getModuleSetting(cfg, '置顶') === true, source: 'userscript' });
                 const skipped = r.unsupported.length;
-                NotificationUtils.showSuccess(`已加入 Daemon 队列：新增 ${r.added} 个，已存在 ${r.existing} 个${skipped ? `，跳过 ${skipped} 个` : ''}。`);
+                NotificationUtils.showSuccess(`已加入 Daemon 队列：新增 ${r.added} 个，已存在 ${r.existing} 个${skipped ? `，跳过 ${skipped} 个` : ''}。${TaskUtils.queueSuffix(skipStats)}`, 5000);
                 if (skipped > 0) {
-                    NotificationUtils.showWarning(`Daemon 跳过：${r.unsupported.slice(0, 3).map((x) => `${x.task}（${x.reason}）`).join('；')}`);
+                    NotificationUtils.showWarning(`Daemon 跳过：${r.unsupported.slice(0, 3).map((x) => `${x.task}（${x.reason}）`).join('；')}`, 6000);
                 }
             } catch (e) {
                 NotificationUtils.showError(`加入 Daemon 队列失败：${(e && e.message) || e}`);
@@ -952,6 +998,7 @@
         name: '填充术语表',
         type: 'onclick',
         whitelist: '/novel',
+        pageTypes: ['novels'],
         settings: [
             newTextareaSetting('术语表', ''),
             newBooleanSetting('追加模式', true),
@@ -2099,9 +2146,14 @@
         const timer = setTimeout(() => ctrl.abort(), 3000);
         try {
             const res = await fetch(`${base}/ping`, { signal: ctrl.signal });
-            if (!res.ok) return null;
+            if (!res.ok) { daemonProbe.lastFail = { kind: 'http', status: res.status, at: Date.now() }; return null; }
+            daemonProbe.lastFail = null;
             return await res.json();
-        } catch (e) { return null; } finally { clearTimeout(timer); }
+        } catch (e) {
+            // 区分「超时」和「立刻被拒/被浏览器拦」（HTTPS 页访问回环地址被 Chrome 本地网络访问拦截时是 TypeError）
+            daemonProbe.lastFail = { kind: e && e.name === 'AbortError' ? 'timeout' : (e instanceof TypeError ? 'blocked' : 'error'), at: Date.now() };
+            return null;
+        } finally { clearTimeout(timer); }
     };
     // Daemon 地址：统一取「Daemon 连接」模块；旧配置/单测里没有该模块时回落到默认端口
     const daemonBase = () => {
@@ -2114,6 +2166,13 @@
     const daemonLnaHint = (e) => (e instanceof TypeError && window.location.protocol === 'https:')
         ? '；HTTPS 页面若被浏览器拦（Failed to fetch），在地址栏允许本站的本地网络访问权限'
         : '';
+    // 入队前先快速探测 daemon：离线/LNA 被拦时立刻报错，不必先串行拉完整页 API 再失败
+    const daemonPreflight = async (base, label) => {
+        const ping = await daemonProbe(base);
+        if (ping && ping.ok) return true;
+        NotificationUtils.showError(`${label}失败：daemon 不可达（${base}）：是否在跑？node daemon/index.mjs serve${daemonLnaHint(new TypeError())}`);
+        return false;
+    };
     // 浏览器 → daemon 原生队列：不写站点 localStorage；按 500 条分批，避免单请求过大
     const daemonAddTasks = async (base, jobs, { top = false, source = 'userscript' } = {}) => {
         const list = (Array.isArray(jobs) ? jobs : [])
@@ -2466,6 +2525,7 @@
         return false;
     };
     const daemonApplyWorkspaceOps = async (base, limit = 50) => {
+        if (!workspaceSyncHostAllowed()) return { ok: false, error: 'not_site', skipped: true };
         let claim = null;
         try {
             const res = await fetch(`${base}/workspace/ops/claim`, {
@@ -2536,11 +2596,45 @@
         await new Promise((resolve) => {
             let done = false;
             const finish = () => { if (done) return; done = true; clearTimeout(timer); try { w.removeEventListener('auto-novel-addon-ready', finish); } catch (e) { } resolve(); };
-            const timer = setTimeout(finish, Math.max(500, Number(timeoutMs) || 5000));
+            const timer = setTimeout(finish, Math.max(200, Number(timeoutMs) || 5000));
             try { w.addEventListener('auto-novel-addon-ready', finish, { once: true }); } catch (e) { finish(); }
             if (w.Addon) finish();
         });
         return w.Addon || null;
+    };
+    const DAEMON_BRIDGE_LEADER_KEY = 'ntr-daemon-bridge-leader';
+    const DAEMON_BRIDGE_LEASE_MS = 45000;
+    const DAEMON_BRIDGE_TAB_ID = 'tab-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+    const readBridgeLeader = () => {
+        try {
+            const raw = localStorage.getItem(DAEMON_BRIDGE_LEADER_KEY);
+            if (!raw) return null;
+            const obj = JSON.parse(raw);
+            return obj && typeof obj === 'object' ? obj : null;
+        } catch (e) { return null; }
+    };
+    const tryClaimBridgeLeader = (base, renewOnly = false) => {
+        const now = Date.now();
+        const cur = readBridgeLeader();
+        if (cur && Number(cur.exp) > now && cur.tabId && cur.tabId !== DAEMON_BRIDGE_TAB_ID) return false;
+        if (renewOnly && cur && Number(cur.exp) > now && cur.tabId !== DAEMON_BRIDGE_TAB_ID) return false;
+        try {
+            localStorage.setItem(DAEMON_BRIDGE_LEADER_KEY, JSON.stringify({
+                tabId: DAEMON_BRIDGE_TAB_ID,
+                base: String(base || ''),
+                exp: now + DAEMON_BRIDGE_LEASE_MS,
+            }));
+            const verify = readBridgeLeader();
+            return !verify || verify.tabId === DAEMON_BRIDGE_TAB_ID;
+        } catch (e) {
+            return true;
+        }
+    };
+    const releaseBridgeLeader = () => {
+        try {
+            const cur = readBridgeLeader();
+            if (cur && cur.tabId === DAEMON_BRIDGE_TAB_ID) localStorage.removeItem(DAEMON_BRIDGE_LEADER_KEY);
+        } catch (e) { }
     };
     const daemonRedirectOf = (source) => {
         try {
@@ -2674,6 +2768,7 @@
             newStringSetting('Daemon 地址', 'http://127.0.0.1:7331'),
             newBooleanSetting('自动同步', true),
             { name: '连接状态', type: 'status', value: '未探测' },
+            { name: '控制台', type: 'action', value: '打开控制台' },
             newStringSetting('bind', 'none'),
         ],
         run: async function (cfg) {
@@ -2906,9 +3001,38 @@
             return `web${path}?level=${mode}&forceMetadata=false${crawler}&startIndex=${from}&endIndex=${to}`;
         }
 
+        // 去重 + 剥掉子路径/查询串/锚点：列表页同一本书常有封面、标题两个链接，不去重会重复拉卷目录、重复入队
         static wenkuIds() {
-            return [...document.querySelectorAll('a[href^="/wenku/"]')]
-                .map((a) => a.getAttribute('href').split('/wenku/')[1]);
+            const ids = [...document.querySelectorAll('a[href^="/wenku/"]')]
+                .map((a) => String(a.getAttribute('href').split('/wenku/')[1] || '').split(/[/?#]/)[0])
+                .filter(Boolean);
+            return [...new Set(ids)];
+        }
+
+        // 限流并发 map：列表页一次可能有几十本文库，不限流会瞬间打出几十个请求
+        static async mapLimit(items, limit, fn) {
+            const list = Array.isArray(items) ? items : [];
+            const out = new Array(list.length);
+            let next = 0;
+            const worker = async () => {
+                while (next < list.length) {
+                    const i = next++;
+                    out[i] = await fn(list[i], i);
+                }
+            };
+            await Promise.all(Array.from({ length: Math.max(1, Math.min(limit || 4, list.length || 1)) }, worker));
+            return out;
+        }
+
+        // 阅读页 /novel/{provider}/{id}/{chapter}：已知源站只取前两段作为书路径，避免拼出带章节号的脏任务串；
+        // 未知源站（如本地 mock 的多段 provider）保持原样，不擅自截断
+        static novelBookPath(pathname = window.location.pathname) {
+            const rest = String(pathname || '').split('/novel')[1] || '';
+            const segs = rest.split(/[?#]/)[0].split('/').filter(Boolean);
+            if (segs.length === 0) return '';
+            const known = ['syosetu', 'kakuyomu', 'novelup', 'hameln', 'alphapolis', 'pixiv'];
+            const keep = known.includes(segs[0]) ? segs.slice(0, 2) : segs;
+            return '/' + keep.join('/');
         }
 
         // /novel 列表页站点固定 20 条一页（XPagination + useWebNovelList 都是 20）；「单次撷取web数量」
@@ -5960,6 +6084,7 @@
                     popover.style.display = open_ ? 'flex' : 'none';
                     syncFilterPanel();
                 };
+                popover._ntrClosePopover = () => setPopoverOpen(false);
                 const popHint = document.createElement('div');
                 popHint.className = 'ntr-g-pop-hint';
                 const popCountRow = document.createElement('div');
@@ -6075,7 +6200,11 @@
                 };
                 const onKeydown = (e) => {
                     if (!overlay.isConnected) { document.removeEventListener('keydown', onKeydown); return; }
-                    if (e.key === 'Escape' && popover.style.display !== 'none') setPopoverOpen(false);
+                    if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+                    if (e.key === 'Escape' && popover.style.display !== 'none') {
+                        e.preventDefault();
+                        setPopoverOpen(false);
+                    }
                 };
                 document.addEventListener('mousedown', closePopover);
                 document.addEventListener('keydown', onKeydown);
@@ -6257,6 +6386,7 @@
             btnDownload.textContent = '下载 JSON';
             const btnClose = document.createElement('button');
             btnClose.className = 'ntr-g-btn';
+            btnClose.dataset.ntrOverlayClose = '1';
             btnClose.textContent = '关闭';
             btnClose.onclick = () => overlay.remove();
             foot.appendChild(warn);
@@ -6436,6 +6566,27 @@
                 }
             };
 
+            // 合并模式底部「写入预估」文案 + 表头全选框的勾选/半选态：单行勾选时也要刷新，不重建整张表
+            const mergeSummaryText = () => {
+                const picked = buildResultRows();
+                const willExpire = stats.add + stats.conflict;
+                const filteredNote = state.countMin > 0 ? `（已按次数≥${state.countMin} 过滤 ${lowCountRows().length} 条）` : '';
+                return (rows.length === 0 && enableImport)
+                    ? '还没有条目：点右上角「选择 JSON 文件」，或把 .json 文件直接拖进这个窗口。'
+                    : `写入预估：${picked.length} 条${filteredNote}；术语表变更后，已翻译章节将被标记为过期（涉及新增/冲突 ${willExpire} 条）。`;
+            };
+            const refreshSelectionSummary = () => {
+                if (mode !== 'merge') return;
+                warn.innerHTML = mergeSummaryText();
+                const headCb = thead.querySelector('input[type=checkbox]');
+                if (headCb) {
+                    const vis = selectableRows();
+                    const selCount = vis.filter((r) => state.selected.has(r._index)).length;
+                    headCb.checked = vis.length > 0 && selCount === vis.length;
+                    headCb.indeterminate = selCount > 0 && selCount < vis.length;
+                }
+            };
+
             const render = () => {
                 const auditCount = auditRows().length;
                 const suspectCount = rows.filter((r) => r.suspect && r.suspect.length).length;
@@ -6472,6 +6623,7 @@
                             pushHistory();
                             if (cb.checked) state.selected.add(row._index);
                             else state.selected.delete(row._index);
+                            refreshSelectionSummary();
                         };
                         td.appendChild(cb);
                         tr.appendChild(td);
@@ -6564,12 +6716,7 @@
                     tbody.appendChild(tr);
                 }
                 if (mode === 'merge') {
-                    const picked = buildResultRows();
-                    const willExpire = stats.add + stats.conflict;
-                    const filteredNote = state.countMin > 0 ? `（已按次数≥${state.countMin} 过滤 ${lowCountRows().length} 条）` : '';
-                    warn.innerHTML = (rows.length === 0 && enableImport)
-                        ? '还没有条目：点右上角「选择 JSON 文件」，或把 .json 文件直接拖进这个窗口。'
-                        : `写入预估：${picked.length} 条${filteredNote}；术语表变更后，已翻译章节将被标记为过期（涉及新增/冲突 ${willExpire} 条）。`;
+                    warn.innerHTML = mergeSummaryText();
                 } else if (mode === 'restore') {
                     warn.textContent = (stats.add + stats.conflict + stats.existing) === 0
                         ? '该版本与当前术语表没有差异，回滚不会产生任何变更。'
@@ -6700,6 +6847,7 @@
             foot.className = 'ntr-g-foot';
             const btnCancel = document.createElement('button');
             btnCancel.className = 'ntr-g-btn';
+            btnCancel.dataset.ntrOverlayClose = '1';
             btnCancel.textContent = '取消';
             btnCancel.onclick = () => { overlay.remove(); resolve(undefined); };
             foot.appendChild(btnCancel);
@@ -6835,6 +6983,7 @@
             foot.className = 'ntr-g-foot';
             const closeBtn = document.createElement('button');
             closeBtn.className = 'ntr-g-btn primary';
+            closeBtn.dataset.ntrOverlayClose = '1';
             closeBtn.textContent = '关闭';
             closeBtn.onclick = () => overlay.remove();
             foot.appendChild(closeBtn);
@@ -7008,6 +7157,7 @@
             foot.className = 'ntr-g-foot';
             const closeBtn = document.createElement('button');
             closeBtn.className = 'ntr-g-btn primary';
+            closeBtn.dataset.ntrOverlayClose = '1';
             closeBtn.textContent = '关闭';
             closeBtn.onclick = () => overlay.remove();
             foot.appendChild(closeBtn);
@@ -7926,12 +8076,17 @@
 
             // 「运行翻译器」popover：选择哪个 worker，pending 任务立刻对齐；再次点同一按钮或点外部/Esc 关闭
             let translatorPopover = null;
-            const closeTranslatorPopover = () => { if (translatorPopover) { translatorPopover.remove(); translatorPopover = null; btnTranslator.textContent = '运行翻译器 ▾'; } };
+            let translatorOutside = null;
+            const closeTranslatorPopover = () => {
+                if (translatorOutside) { document.removeEventListener('click', translatorOutside); translatorOutside = null; }
+                if (translatorPopover) { translatorPopover.remove(); translatorPopover = null; btnTranslator.textContent = '运行翻译器 ▾'; }
+            };
             const openTranslatorPopover = () => {
                 if (translatorPopover) { closeTranslatorPopover(); return; }
                 const cur = readQueueRuntime().workerId;
                 const pop = document.createElement('div');
                 pop.className = 'ntr-g-popover';
+                pop._ntrClosePopover = closeTranslatorPopover;
                 pop.style.position = 'absolute';
                 pop.style.zIndex = '999999';
                 pop.style.minWidth = '240px';
@@ -7987,8 +8142,9 @@
                 translatorPopover = pop;
                 btnTranslator.textContent = '运行翻译器 ▴';
                 setTimeout(() => {
-                    const onOutside = (ev) => { if (!pop.contains(ev.target) && ev.target !== btnTranslator) { closeTranslatorPopover(); document.removeEventListener('click', onOutside); } };
-                    document.addEventListener('click', onOutside);
+                    if (!pop.isConnected) return;
+                    translatorOutside = (ev) => { if (!pop.contains(ev.target) && ev.target !== btnTranslator) closeTranslatorPopover(); };
+                    document.addEventListener('click', translatorOutside);
                 }, 0);
             };
 
@@ -8018,8 +8174,9 @@
             };
             const btnClose = document.createElement('button');
             btnClose.className = 'ntr-g-btn';
+            btnClose.dataset.ntrOverlayClose = '1';
             btnClose.textContent = '关闭';
-            btnClose.onclick = () => { overlay.remove(); panelRefresh = null; };
+            btnClose.onclick = () => { closeTranslatorPopover(); overlay.remove(); panelRefresh = null; };
             foot.appendChild(hint);
             foot.appendChild(btnHint);
             foot.appendChild(btnClose);
@@ -8029,6 +8186,7 @@
                 pending: '待处理', running: '提取中', review: '待确认', done: '完成', failed: '失败', stopped: '已停止',
             };
 
+            let lastRowsSig = '';
             const render = async () => {
                 if (!document.body.contains(overlay)) { panelRefresh = null; return; }
                 const jobs = await list();
@@ -8080,6 +8238,13 @@
                 } else {
                     etaEl.textContent = '';
                 }
+                // 行级签名：1.5s 轮询时任务列表没变就不重建 tbody，避免点击按钮时行被换掉导致点击丢失
+                const rowsSig = JSON.stringify(jobs.map((j) => [
+                    j.id, j.state, j.title, j.resultCount, j.error, j.progress, j.everFailed,
+                    (j.entries || []).length, auditingIds.has(j.id),
+                ]));
+                if (rowsSig === lastRowsSig) return;
+                lastRowsSig = rowsSig;
                 tbody.innerHTML = '';
                 jobs.forEach((job) => {
                     const tr = document.createElement('tr');
@@ -8882,6 +9047,7 @@
         footHint.id = 'wb-foot-hint';
         const btnClose = el('button', 'ntr-g-btn', '关闭');
         btnClose.id = 'wb-close';
+        btnClose.dataset.ntrOverlayClose = '1';
         foot.appendChild(footHint);
         foot.appendChild(btnClose);
         card.appendChild(foot);
@@ -9084,14 +9250,21 @@
             document.removeEventListener('keydown', onKey);
             overlay.remove();
         };
-        const onKey = (e) => { if (e.key === 'Escape') btnClose.onclick(); };
+        const onKey = (e) => {
+            if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+            if (window._NTRToolBox && window._NTRToolBox._capturingBindKey) return;
+            if (e.key === 'Escape') {
+                e.preventDefault();
+                btnClose.onclick();
+            }
+        };
         document.addEventListener('keydown', onKey);
         overlay.addEventListener('click', (e) => { if (e.target === overlay) btnClose.onclick(); });
         renderSummary();
     }
 
     // 轻量 toast（clean-room 重写，契约见 docs/cleanroom/spec-01-config-notifications.md §2）：
-    // 单容器懒挂载；图标 + 纯文本；1s 后淡出、再 300ms 移除；各条独立计时，不排队不去重。
+    // 单容器懒挂载；图标 + 纯文本；分级停留（成功 2s / 警告 3.5s / 错误 5s）后淡出、再 300ms 移除；各条独立计时，不排队不去重。
     // DOM 结构与类名是 e2e 抓取契约，保持不变。
     class NotificationUtils {
         static _ensureTray() {
@@ -9101,11 +9274,12 @@
             document.body.appendChild(this._tray);
         }
 
-        static showSuccess(text) { this._toast(text, '✅'); }
-        static showWarning(text) { this._toast(text, '⚠️'); }
-        static showError(text) { this._toast(text, '❌'); }
+        // 第二个参数可覆盖停留时长（长汇总提示用 5000）
+        static showSuccess(text, ms) { this._toast(text, '✅', ms === undefined ? 2000 : ms); }
+        static showWarning(text, ms) { this._toast(text, '⚠️', ms === undefined ? 3500 : ms); }
+        static showError(text, ms) { this._toast(text, '❌', ms === undefined ? 5000 : ms); }
 
-        static _toast(message, icon) {
+        static _toast(message, icon, durationMs = 2000) {
             this._ensureTray();
             const item = document.createElement('div');
             item.className = 'ntr-notification-message';
@@ -9115,10 +9289,14 @@
             item.appendChild(iconEl);
             item.appendChild(document.createTextNode(message));
             this._tray.appendChild(item);
-            setTimeout(() => {
+            clearTimeout(item._fadeTimer);
+            clearTimeout(item._removeTimer);
+            const raw = Number(durationMs);
+            const stayMs = Number.isFinite(raw) ? Math.max(0, raw) : 2000;
+            item._fadeTimer = setTimeout(() => {
                 item.classList.add('fade-out');
-                setTimeout(() => item.remove(), 300);
-            }, 1000);
+                item._removeTimer = setTimeout(() => item.remove(), 300);
+            }, stayMs);
         }
     }
 
@@ -9611,9 +9789,14 @@
                                     input.className = 'ntr-bind-button';
                                     input.textContent = (setting.value === 'none') ? '(None)' : `[${setting.value.toUpperCase()}]`;
                                     input.onclick = () => {
+                                        if (input.dataset.capturing === '1') return;
+                                        input.dataset.capturing = '1';
+                                        this._capturingBindKey = true;
                                         input.textContent = '(Press any key)';
                                         const capture = (ev) => {
                                             ev.preventDefault();
+                                            delete input.dataset.capturing;
+                                            this._capturingBindKey = false;
                                             setting.value = (ev.key === 'Escape') ? 'none' : ev.key.toLowerCase();
                                             input.textContent = (setting.value === 'none') ? '(None)' : `[${ev.key.toUpperCase()}]`;
                                             this.saveConfiguration();
@@ -9645,6 +9828,31 @@
                                     setting.value = input.value;
                                     this.saveConfiguration();
                                 };
+                                break;
+                            }
+                            case 'action': {
+                                input = document.createElement('button');
+                                input.type = 'button';
+                                input.className = 'ntr-action-button';
+                                input.textContent = setting.label || setting.value || setting.name;
+                                if (setting.name === '控制台' && mod.name === 'Daemon 连接') {
+                                    input.dataset.role = 'daemon-console';
+                                    input.title = '在新标签页打开 Daemon Web 控制台';
+                                    input.onclick = (e) => {
+                                        e.stopPropagation();
+                                        const base = String(getModuleSetting(mod, 'Daemon 地址') || '').trim().replace(/\/$/, '');
+                                        if (!base || !/^https?:\/\//i.test(base)) {
+                                            NotificationUtils.showError('未配置有效的 Daemon 地址（如 http://127.0.0.1:7331）');
+                                            return;
+                                        }
+                                        window.open(base + '/ui', '_blank', 'noopener');
+                                    };
+                                } else if (typeof setting.onClick === 'function') {
+                                    input.onclick = (e) => {
+                                        e.stopPropagation();
+                                        setting.onClick(mod, setting);
+                                    };
+                                }
                                 break;
                             }
                             default: {
@@ -9701,6 +9909,33 @@
 
         attachGlobalKeyBindings() {
             document.addEventListener('keydown', (e) => {
+                if (!e.key) return;
+                if (e.key === 'Escape') {
+                    if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || this._capturingBindKey) return;
+                    const popovers = [...document.querySelectorAll('.ntr-g-popover')]
+                        .filter((p) => p.isConnected && window.getComputedStyle(p).display !== 'none');
+                    if (popovers.length > 0) {
+                        const topPop = popovers[popovers.length - 1];
+                        e.preventDefault();
+                        if (typeof topPop._ntrClosePopover === 'function') topPop._ntrClosePopover();
+                        else topPop.style.display = 'none';
+                        return;
+                    }
+                    const overlays = [...document.querySelectorAll('.ntr-g-overlay')]
+                        .filter((ov) => ov.isConnected && window.getComputedStyle(ov).display !== 'none');
+                    if (overlays.length > 0) {
+                        const topOverlay = overlays[overlays.length - 1];
+                        const closeBtn = topOverlay.querySelector('.ntr-g-foot button[data-ntr-overlay-close]')
+                            || [...topOverlay.querySelectorAll('.ntr-g-foot button')].find((b) => {
+                                const t = (b.textContent || '').trim();
+                                return t === '关闭' || t === '取消';
+                            });
+                        e.preventDefault();
+                        if (closeBtn) closeBtn.click();
+                        else topOverlay.remove();
+                    }
+                    return;
+                }
                 if (e.ctrlKey || e.altKey || e.metaKey) return;
                 const pressed = e.key.toLowerCase();
                 this.configuration.modules.forEach((mod) => {
@@ -9719,7 +9954,21 @@
             try {
                 if (mod.type === 'onclick') {
                     if (typeof mod.run === 'function') {
-                        Promise.resolve(mod.run(mod)).catch(console.error);
+                        // lockClick 模块（排队/入队类）执行中拒绝重入：连点会并发拉 API、重复入队
+                        if (mod.lockClick) {
+                            this._runningClickModules = this._runningClickModules || new Set();
+                            if (this._runningClickModules.has(mod.name)) {
+                                NotificationUtils.showWarning(`「${mod.name}」正在执行中，请稍候…`);
+                                return;
+                            }
+                            this._runningClickModules.add(mod.name);
+                            const release = () => this._runningClickModules.delete(mod.name);
+                            let running;
+                            try { running = Promise.resolve(mod.run(mod)); } catch (err) { release(); throw err; }
+                            running.catch(console.error).finally(release);
+                        } else {
+                            Promise.resolve(mod.run(mod)).catch(console.error);
+                        }
                     }
                 } else if (mod.type === 'keep') {
                     if (this.keepActiveSet.has(mod.name)) {
@@ -9799,6 +10048,7 @@
             const base = mod ? (getModuleSetting(mod, 'Daemon 地址') || '').trim().replace(/\/$/, '') : '';
             if (!base) {
                 el.textContent = '|未配置|';
+                el.title = '未配置 Daemon 地址';
                 el.classList.remove('busy');
                 el.classList.add('has');
                 return;
@@ -9807,17 +10057,32 @@
                 if (this.daemonGlanceEl !== el) return;
                 if (ping && ping.ok) {
                     el.textContent = '|在线|';
+                    const ops = Number(ping.pendingWorkspaceOps) || 0;
+                    const bridge = ping.browserBridgeActive ? '活跃' : '空闲';
+                    const wsRun = ping.workspaceRunning === true;
+                    el.title = `Daemon 在线${ping.version ? ' ' + ping.version : ''} · 待写回 ${ops} · 抓取桥 ${bridge}${wsRun ? ' · 工作区运行中' : ''}`;
+                    // 站内工作区页看不到 daemon 工作区是否在跑：同一批任务双开会双写，进工作区页时提醒一次
+                    if (wsRun && /^\/workspace\//.test(window.location.pathname) && !this._wsRunWarned) {
+                        this._wsRunWarned = true;
+                        NotificationUtils.showWarning('Daemon 工作区正在运行：不要在站内同时开始同一批任务（会双写），需要的话先在 Daemon 控制台暂停', 6000);
+                    }
                     el.classList.add('busy');
                     el.classList.remove('has');
+                    this.daemonReportBridgeHello(base);
                     if (ping.browserBridgeActive) this.daemonBridgeEnsure(base);
                     this.daemonAutoSync(mod, {
                         force: ping.pendingAuth === true,
                         forceWorkers: ping.pendingAuthWorkers === true,
                         forceWorkspace: ping.pendingWorkspace === true,
-                        pendingOps: Number(ping.pendingWorkspaceOps) || 0,
+                        pendingOps: ops,
                     });
                 } else {
                     el.textContent = '|离线|';
+                    el.title = `Daemon 离线（${base}）`;
+                    const fail = daemonProbe.lastFail;
+                    if (fail && fail.kind === 'blocked' && window.location.protocol === 'https:') {
+                        el.title += '；HTTPS 页面访问本机地址可能被 Chrome「本地网络访问」拦截：点地址栏左侧的站点设置，允许该权限后刷新（若 daemon 没开也会是同样表现）';
+                    }
                     el.classList.remove('busy');
                     el.classList.add('has');
                 }
@@ -9837,9 +10102,10 @@
             if (!base) return;
             this._daemonSyncBusy = true;
             try {
+                const wsHostOk = workspaceSyncHostAllowed();
                 // 先把 daemon 队列操作写回站点（重试/排序/完成状态），再按写回后的规范状态推快照
                 let opsResult = null;
-                if (pendingOps > 0 && (autoEnabled || forceWorkspace || force)) {
+                if (wsHostOk && pendingOps > 0 && (autoEnabled || forceWorkspace || force)) {
                     opsResult = await daemonApplyWorkspaceOps(base);
                     if (opsResult && opsResult.failed > 0) {
                         console.warn('[daemon] 工作区写回部分失败：', opsResult.failed);
@@ -9850,11 +10116,11 @@
                 let prev = null;
                 try { prev = localStorage.getItem(DAEMON_FP_KEY); } catch (e) { }
                 const authDirty = Boolean(token) && (force || prev !== fp);
-                const wsSnap = readWorkspaceGptSnapshot();
-                const wsFp = workspaceFingerprint(wsSnap);
+                const wsSnap = wsHostOk ? readWorkspaceGptSnapshot() : null;
+                const wsFp = wsSnap ? workspaceFingerprint(wsSnap) : '';
                 let wsPrev = null;
                 try { wsPrev = localStorage.getItem(DAEMON_WS_FP_KEY); } catch (e) { }
-                const wsDirty = forceWorkspace || (autoEnabled && wsPrev !== wsFp);
+                const wsDirty = wsHostOk && (forceWorkspace || (autoEnabled && wsPrev !== wsFp));
                 if (!authDirty && !wsDirty) return;
                 let r = null;
                 if (authDirty) {
@@ -9888,10 +10154,48 @@
             }
         }
 
+        // 向 daemon 汇报当前浏览器的 Addon 可用性（45s 节流；扩展稍后加载时由 auto-novel-addon-ready 立即重报）
+        async daemonReportBridgeHello(base) {
+            if (!workspaceSyncHostAllowed()) return;
+            const now = Date.now();
+            if (!this._daemonHelloHooked) {
+                this._daemonHelloHooked = true;
+                try {
+                    pageGlobal().addEventListener('auto-novel-addon-ready', () => {
+                        this._daemonHelloAt = 0;
+                        if (this._daemonHelloBase) this.daemonReportBridgeHello(this._daemonHelloBase);
+                    });
+                } catch (e) { }
+            }
+            this._daemonHelloBase = base;
+            const quickAddon = await daemonAddonReady(250);
+            const addonAvail = Boolean(quickAddon);
+            const version = quickAddon && quickAddon.version ? String(quickAddon.version) : '';
+            const changed = this._daemonHelloAvail !== addonAvail || this._daemonHelloBaseSent !== base;
+            if (!changed && (now - (this._daemonHelloAt || 0)) < 45000) return;
+            if (this._daemonHelloBusy) return;
+            this._daemonHelloBusy = true;
+            this._daemonHelloAt = now;
+            this._daemonHelloAvail = addonAvail;
+            this._daemonHelloBaseSent = base;
+            try {
+                await fetch(`${base}/browser/hello`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ version, addonAvailable: addonAvail }),
+                });
+            } catch (e) {
+                this._daemonHelloAt = 0;
+            } finally {
+                this._daemonHelloBusy = false;
+            }
+        }
+
         // addon 抓取通道：长轮询 daemon 的 /browser/next，执行后把响应回填 /browser/result。
-        // 只在 /ping 报告有排队请求时启动；连续 15 次空轮询（约 5 分钟）后退出，下次有请求再拉起。
+        // 通过 localStorage 多标签租约锁保证同一浏览器只有一个标签在轮询；关闭页面立即释放。
         daemonBridgeEnsure(base) {
             if (this._daemonBridgeRunning) return;
+            if (!tryClaimBridgeLeader(base)) return;
             this._daemonBridgeRunning = true;
             this.daemonBridgeLoop(base).catch((e) => {
                 console.warn('[daemon] 浏览器抓取通道结束：', (e && e.message) || e);
@@ -9899,49 +10203,58 @@
         }
 
         async daemonBridgeLoop(base) {
-            const addon = await daemonAddonReady(3000);
-            if (!addon) return;
+            const onUnload = () => releaseBridgeLeader();
+            try { window.addEventListener('pagehide', onUnload); window.addEventListener('beforeunload', onUnload); } catch (e) { }
             try {
-                await fetch(`${base}/browser/hello`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ version: addon.version || '' }),
-                });
-            } catch (e) { return; }
-            let idle = 0;
-            while (idle < 15) {
-                const ctrl = new AbortController();
-                const timer = setTimeout(() => ctrl.abort(), 35000);
-                let res = null;
+                const addon = await daemonAddonReady(3000);
+                if (!addon) return;
                 try {
-                    res = await fetch(`${base}/browser/next?wait=20000`, { signal: ctrl.signal });
-                } catch (e) {
-                    break;
-                } finally {
-                    clearTimeout(timer);
-                }
-                if (res.status === 204) { idle += 1; continue; }
-                if (!res.ok) break;
-                let data = null;
-                try { data = await res.json(); } catch (e) { continue; }
-                const request = data && data.request;
-                if (!request || !request.id) continue;
-                idle = 0;
-                let payload = null;
-                try {
-                    payload = { id: request.id, ...(await daemonBridgePerform(request)) };
-                } catch (e) {
-                    payload = { id: request.id, error: String((e && e.message) || e).slice(0, 500) };
-                }
-                try {
-                    await fetch(`${base}/browser/result`, {
+                    await fetch(`${base}/browser/hello`, {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify(payload),
+                        body: JSON.stringify({ version: addon.version || '', addonAvailable: true }),
                     });
-                } catch (e) {
-                    break;
+                } catch (e) { return; }
+                let idle = 0;
+                while (idle < 15) {
+                    if (!tryClaimBridgeLeader(base, true)) break;
+                    const ctrl = new AbortController();
+                    const timer = setTimeout(() => ctrl.abort(), 35000);
+                    let res = null;
+                    try {
+                        res = await fetch(`${base}/browser/next?wait=20000`, { signal: ctrl.signal });
+                    } catch (e) {
+                        break;
+                    } finally {
+                        clearTimeout(timer);
+                    }
+                    if (res.status === 204) { idle += 1; continue; }
+                    if (!res.ok) break;
+                    let data = null;
+                    try { data = await res.json(); } catch (e) { continue; }
+                    const request = data && data.request;
+                    if (!request || !request.id) continue;
+                    idle = 0;
+                    tryClaimBridgeLeader(base, true);
+                    let payload = null;
+                    try {
+                        payload = { id: request.id, ...(await daemonBridgePerform(request)) };
+                    } catch (e) {
+                        payload = { id: request.id, error: String((e && e.message) || e).slice(0, 500) };
+                    }
+                    try {
+                        await fetch(`${base}/browser/result`, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify(payload),
+                        });
+                    } catch (e) {
+                        break;
+                    }
                 }
+            } finally {
+                try { window.removeEventListener('pagehide', onUnload); window.removeEventListener('beforeunload', onUnload); } catch (e) { }
+                releaseBridgeLeader();
             }
         }
 
@@ -10194,7 +10507,8 @@
       border: 1px solid #555;
       border-radius: 4px;
     }
-    .ntr-bind-button {
+    .ntr-bind-button,
+    .ntr-action-button {
       padding: 4px 8px;
       background: #2A2A2A;
       color: #FFF;
@@ -10217,7 +10531,8 @@
       position: fixed;
       top: 20px;
       left: 50%;
-      z-index: 9999;
+      z-index: 1000001;
+      pointer-events: none;
       display: flex;
       flex-direction: column;
       align-items: flex-start;
@@ -10309,6 +10624,7 @@
         GlossaryLog,
         SiteCheck,
         StorageUtils,
+        TaskUtils,
         resolveGlossaryWorkers,
         resolveGlossaryTarget,
         loadGlossarySourceText,

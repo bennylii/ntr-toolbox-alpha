@@ -473,6 +473,89 @@ await t('失败章标记 failed + 可重试；retry/置顶/置底/删除', async
   r.delete('web/p/4');
   assert.equal(store.getWorkspaceJob('web/p/4'), null);
 });
+await t('401 失败标记 progress.phase=need-auth 并置 authRequest', async () => {
+  store.clearWorkspaceJobs('pending');
+  store.clearWorkspaceJobs('failed');
+  store.setConfig('authRequest', null);
+  const pipeline = {
+    async runBook() { throw Object.assign(new Error('HTTP 401 未授权'), { code: 'unauthorized' }); },
+  };
+  const r = makeRunner(pipeline);
+  r.importSnapshot({ readable: true, jobs: [{ task: 'web/p/401', description: 'unauth', createAt: 1, progress: { finished: 0, total: 2 } }] });
+  r.start();
+  assert.equal(await waitUntil(() => !r.running, 3000), true);
+  const row = store.getWorkspaceJob('web/p/401');
+  assert.equal(row.state, 'failed');
+  assert.equal(row.progress.phase, 'need-auth');
+  assert.ok(store.getConfig('authRequest') && store.getConfig('authRequest').withWorkers === false, '工作区 401 置 authRequest');
+  store.setConfig('authRequest', null);
+  store.clearWorkspaceJobs('failed');
+});
+await t('动态 3 通道：异书 3 并发 / 同书互斥 / __pool__ 与 workerIds 透传 / addLane 与 removeLane', async () => {
+  store.db.exec('DELETE FROM workspace_jobs; DELETE FROM locks;');
+  const seenOpts = [];
+  const active = new Set();
+  let peak = 0;
+  let releaseAll;
+  const barrier = new Promise((res) => { releaseAll = res; });
+  const pipeline = {
+    async runBook(bookKey, { options }) {
+      seenOpts.push({ bookKey, workerId: options.workerId, workerIds: options.workerIds || null });
+      active.add(bookKey);
+      peak = Math.max(peak, active.size);
+      await barrier;
+      active.delete(bookKey);
+      return { stats: { uploaded: 1, skipped: 0, failed: 0, targets: 1, requests: 1 } };
+    },
+  };
+  const r = makeRunner(pipeline);
+  const addRes = r.addLane();
+  assert.equal(addRes.ok, true);
+  assert.equal(r.state().lanes.length, 3);
+  r.setConfig({
+    lanes: [
+      { workerId: '__pool__', workerIds: ['w1', 'w2'] },
+      { workerId: '__pool__' },
+      { workerId: 'w3' },
+    ],
+  });
+  // 验证双向兼容旧字段 workerId / secondaryWorkerId
+  const cfg = r.getConfig();
+  assert.equal(cfg.workerId, '__pool__');
+  assert.equal(cfg.secondaryWorkerId, '__pool__');
+  assert.equal(cfg.lanes[2].workerId, 'w3');
+
+  // 4 个任务：两本不同书 + 第 3 本异书 + 与书1同书的任务
+  r.importSnapshot({
+    readable: true,
+    jobs: [
+      { task: 'web/d3/b1?level=normal', description: 'b1', createAt: 1, progress: { finished: 0, total: 1 } },
+      { task: 'web/d3/b2?level=normal', description: 'b2', createAt: 2, progress: { finished: 0, total: 1 } },
+      { task: 'web/d3/b3?level=normal', description: 'b3', createAt: 3, progress: { finished: 0, total: 1 } },
+      { task: 'web/d3/b1?level=all', description: 'b1b', createAt: 4, progress: { finished: 0, total: 1 } },
+    ],
+  });
+  const started = r.start();
+  assert.equal(started.ok, true, JSON.stringify(started));
+  assert.deepEqual(started.started, [0, 1, 2]);
+  assert.equal(await waitUntil(() => peak === 3, 2000), true, '3 条通道应同时跑 3 本不同书，峰值=' + peak);
+  // 运行中不允许移除正在运行的第 3 通道
+  assert.equal(r.removeLane(2).ok, false);
+  releaseAll();
+  assert.equal(await waitUntil(() => !r.running, 3000), true);
+  assert.equal(r.state().stats.done, 4);
+  const firstRun = seenOpts.find((x) => x.bookKey === 'web:d3/b1');
+  assert.equal(firstRun.workerId, '__pool__');
+  assert.deepEqual(firstRun.workerIds, ['w1', 'w2']);
+
+  // 移除第 3 通道回到默认 2 条；第 1/2 通道不可移除
+  assert.equal(r.removeLane(2).ok, true);
+  assert.equal(r.state().lanes.length, 2);
+  assert.equal(r.removeLane(0).ok, false);
+  assert.equal(r.removeLane(1).ok, false);
+  r.setConfig({ lanes: [{ workerId: '' }, { workerId: '' }] });
+  store.db.exec('DELETE FROM workspace_jobs; DELETE FROM locks;');
+});
 await t('recover：running → pending、陈旧 need-auth 清空、死进程锁清理；运行中删除被拒', () => {
   store.db.exec('DELETE FROM workspace_jobs');
   store.db.exec('DELETE FROM locks');
@@ -1436,6 +1519,50 @@ await t('模式标记：可并用（同一份快照叠加两步）；过期回�
   r = runner.importSnapshot({ readable: true, origin: 'https://n.novelia.cc', jobs: [], records: [] });
   assert.deepEqual(store.getConfig('workspaceModesOnce'), {}, JSON.stringify(store.getConfig('workspaceModesOnce')));
   store.setConfig('origin', '');
+  clearWs();
+});
+
+await t('空快照守卫：auto=true 且全空（含 workersCount=0）时不墓碑现存站点任务；手动(auto=false)照旧墓碑', () => {
+  clearWs();
+  store.setConfig('origin', '');
+  const task = 'web/g/keep-alive?level=all';
+  makeTask(task, { origin: 'site', bookKey: 'web:g/keep-alive', sortOrder: 1 });
+  let r = runner.importSnapshot({
+    origin: 'https://n.novelia.cc',
+    auto: true,
+    readable: true,
+    workersCount: 0,
+    jobs: [],
+    records: [],
+  });
+  assert.equal(r.tombstoneSkipped, true, JSON.stringify(r));
+  assert.equal(r.tombstoned, 0, JSON.stringify(r));
+  assert.equal(store.getWorkspaceJob(task).state, 'pending', '新浏览器自动空快照绝不能清空待办');
+
+  // 若携带 workersCount > 0，说明是站点工作区正常清空而非全新浏览器
+  r = runner.importSnapshot({
+    origin: 'https://n.novelia.cc',
+    auto: true,
+    readable: true,
+    workersCount: 1,
+    jobs: [],
+    records: [],
+  });
+  assert.equal(r.tombstoned, 1, JSON.stringify(r));
+  assert.equal(store.getWorkspaceJob(task).state, 'ignored');
+
+  // auto=false（手动同步）即使 workersCount=0 也允许墓碑
+  store.updateWorkspaceJob(task, { state: 'pending', error: '' });
+  r = runner.importSnapshot({
+    origin: 'https://n.novelia.cc',
+    auto: false,
+    readable: true,
+    workersCount: 0,
+    jobs: [],
+    records: [],
+  });
+  assert.equal(r.tombstoned, 1, JSON.stringify(r));
+  assert.equal(store.getWorkspaceJob(task).state, 'ignored');
   clearWs();
 });
 
