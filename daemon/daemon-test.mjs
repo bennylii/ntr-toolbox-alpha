@@ -1,9 +1,11 @@
 // daemon/daemon-test.mjs —— 翻译 worker 冒烟（对 mock：需 PORT=8790 node mock-llm/server.mjs）
 // 覆盖：全管线上传/站点跳过/断点续跑/段缓存复用/控制面
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const MOCK = process.env.MOCK_ORIGIN || 'http://127.0.0.1:8790';
@@ -26,8 +28,10 @@ const { createWriteTools } = await imp('agent-tools-write.mjs');
 const { createSkillCatalog } = await imp('agent-skills.mjs');
 const { createAgentEvents } = await imp('agent-events.mjs');
 const { createJobQueue } = await imp('job-queue.mjs');
+const { WorkspaceRunner } = await imp('workspace-runner.mjs');
 const { parseLgGlossary, planImport, applyImport, toLgGlossary } = await imp('glossary-io.mjs');
 const { collectChapters, buildSourceExport, manifestOf, splitResultLines, verifyImport, createLgImportRunner, createLgReadbackRunner } = await imp('lg-align.mjs');
+const { parseEpub, prepareEpubImport } = await imp('epub-import.mjs');
 const { effectivePreserveRules, presetRules } = await imp('preserve.mjs');
 const { processorFromStore } = await imp('processors.mjs');
 const { checkAligned } = await imp('quality.mjs');
@@ -97,6 +101,40 @@ await t('重跑：toc 已标记当前术语表 → 无目标、零请求', async
   assert.equal(run2.stats.uploaded, 0);
   assert.equal(run2.stats.targets, 0);
   assert.equal(run2.stats.requests, 0);
+});
+await t('Sakura 式分段（真实 mock 线格式）：第 2 段起带前段原文 user + 译文 assistant', async () => {
+  const book = `mock-trans-sak-${RUN}`;
+  const key = `web:mock/${book}`;
+  store.upsertBook({ key, kind: 'web', providerId: 'mock', novelId: book, origin: MOCK, title: '' });
+  const r = await mkPipeline({
+    segmentMode: 'sakura', segLength: 40, prevSegLength: 1000,
+    level: 'all', startIndex: 0, endIndex: 1, concurrency: 4,
+  }).runBook(key);
+  assert.equal(r.stats.uploaded, 1, JSON.stringify(r.stats));
+  const stats = await fetch(`${MOCK}/__stats`).then((res) => res.json());
+  // translateLog 是全局最近 5 条；sakura 串行追加，最后 3 条就是本轮 t1 的三段
+  const log = (stats.translateLog || []).slice(-3);
+  assert.equal(log.length, 3, 't1 六行按 40 字切成 3 段：' + log.length);
+  assert.deepEqual(log[0].messages.map((m) => m.role), ['system', 'user'], '首段无前文');
+  assert.deepEqual(log[1].messages.map((m) => m.role), ['system', 'user', 'assistant', 'user']);
+  assert.equal(log[1].assistantCount, 1);
+  assert.ok(log[1].messages[1].content.includes('第1行'), '前文 user = 上一段原文');
+  assert.ok(log[1].messages[2].content.includes('模拟译'), '前文 assistant = 上一段译文');
+  assert.ok(log[1].messages[3].content.includes('#1:第3行'), '当前段仍是 #编号 协议');
+  assert.ok(log[2].messages[2].content.includes('模拟译'));
+  assert.equal(stats.lastChapterUpload.count, 6, '上传段数仍为原段落数');
+});
+
+console.log('== 术语表进翻译请求（chapter-task.glossary 非空） ==');
+await t('runBook：命中正文的术语以「词 => 译」进入 LLM 请求', async () => {
+  const book = `mock-trans-gloss-${RUN}`;
+  const key = `web:mock/${book}`;
+  store.upsertBook({ key, kind: 'web', providerId: 'mock', novelId: book, origin: MOCK, title: '' });
+  const r = await mkPipeline({ level: 'all', startIndex: 0, endIndex: 1 }).runBook(key);
+  assert.equal(r.stats.uploaded, 1, JSON.stringify(r.stats));
+  const stats = await fetch(`${MOCK}/__stats`).then((res) => res.json());
+  const rec = (stats.translateLog || []).slice(-1)[0];
+  assert.equal(rec.glossaryLines, 1, '术语表行进入请求：' + JSON.stringify(rec));
 });
 
 console.log('== 断点续跑：maxChapters 中途停止 → 再跑只补剩余 ==');
@@ -275,6 +313,20 @@ await t('调度器：用量按 run 落库（usage 表）', async () => {
   assert.ok(rows.length >= 1 && rows[0].requests > 0 && rows[0].promptTokens > 0, JSON.stringify(rows));
   const totals = store.usageTotals(bookKey);
   assert.ok(totals.rows >= 1 && totals.requests > 0, JSON.stringify(totals));
+});
+await t('调度器：用量按端点分账（takeUsage(workerId) 各取各的桶）', async () => {
+  await resetMock();
+  const sch = new LlmScheduler({ engine, store, log: quiet, options: { workers: [mkW('ua', 'uak'), mkW('ub', 'ubk')], maxInFlight: 2, transportRetries: 0 } });
+  await Promise.all([
+    sch.call(HELLO, { workerId: 'ua' }),
+    sch.call(HELLO, { workerId: 'ub' }),
+  ]);
+  const a = sch.takeUsage('ua');
+  const b = sch.takeUsage('ub');
+  assert.equal(a.requests, 1, JSON.stringify(a));
+  assert.equal(b.requests, 1, JSON.stringify(b));
+  assert.ok(a.promptTokens > 0 && b.promptTokens > 0, JSON.stringify({ a, b }));
+  assert.equal(sch.takeUsage().requests, 0, '分账取完后全局余额为 0');
 });
 await t('调度器：auto 档（maxInFlight=0）429 后许可减半（起步 4 → 2）', async () => {
   await resetMock();
@@ -803,6 +855,58 @@ await t('list_books：返回已登记书目（含 key/进度）', async () => {
   const parsed = await runToolOnce('list_books', {}, { books: true });
   assert.ok(parsed.result.count >= 1, JSON.stringify(parsed));
   assert.ok(parsed.result.books.some((b) => b.key === `web:mock/${TRANS_BOOK}`), JSON.stringify(parsed.result.books.map((b) => b.key)));
+});
+await t('list_chapters：web 目录（章数/chapterId/标题/原文时间/书籍同步时间）', async () => {
+  const catBook = `mock-trans-cat-${RUN}`;
+  store.upsertBook({ key: `web:mock/${catBook}`, kind: 'web', providerId: 'mock', novelId: catBook, origin: MOCK, title: '' });
+  const parsed = await runToolOnce('list_chapters', { book: `web:mock/${catBook}`, limit: 10 }, { books: true });
+  assert.equal(parsed.result.totalChapters, 3, JSON.stringify(parsed.result));
+  assert.equal(parsed.result.count, 3);
+  assert.equal(parsed.result.truncated, false);
+  assert.equal(parsed.result.bookUpdatedAt, 1700000000, JSON.stringify(parsed.result));
+  const first = parsed.result.chapters[0];
+  assert.equal(first.chapterId, 't1', JSON.stringify(first));
+  assert.ok(first.titleJp.includes('章 t1'), JSON.stringify(first));
+  assert.ok(Number.isFinite(Number(first.sourceCreateAt)), JSON.stringify(first));
+});
+await t('list_chapters：分页与截断标记', async () => {
+  const catBook = `mock-trans-cat-${RUN}`;
+  const parsed = await runToolOnce('list_chapters', { book: `web:mock/${catBook}`, offset: 1, limit: 1 }, { books: true });
+  assert.equal(parsed.result.totalChapters, 3);
+  assert.equal(parsed.result.count, 1);
+  assert.equal(parsed.result.truncated, true);
+  assert.equal(parsed.result.chapters[0].chapterId, 't2', JSON.stringify(parsed.result.chapters));
+});
+await t('list_chapters：文库卷过滤（volumeId）', async () => {
+  store.upsertBook({ key: 'wenku:mock-src', kind: 'wenku', providerId: '', novelId: 'mock-src', origin: MOCK, title: '' });
+  const parsed = await runToolOnce('list_chapters', { book: 'wenku:mock-src' }, { books: true });
+  assert.equal(parsed.result.totalChapters, 2, JSON.stringify(parsed.result));
+  assert.ok(parsed.result.chapters.every((c) => c.volumeId === 'v1'), '文库目录带卷归属');
+  const one = await runToolOnce('list_chapters', { book: 'wenku:mock-src', volumeId: 'v1' }, { books: true });
+  assert.equal(one.result.totalChapters, 2, JSON.stringify(one.result));
+  const other = await runToolOnce('list_chapters', { book: 'wenku:mock-src', volumeId: 'v9' }, { books: true });
+  assert.equal(other.result.totalChapters, 0);
+  assert.equal(other.result.count, 0);
+});
+await t('read_chapter：单章原文+译文（按段对齐）', async () => {
+  const catBook = `mock-trans-cat-${RUN}`;
+  store.upsertBook({ key: `web:mock/${catBook}`, kind: 'web', providerId: 'mock', novelId: catBook, origin: MOCK, title: '' });
+  const parsed = await runToolOnce('read_chapter', { book: `web:mock/${catBook}`, chapterId: 't1', limit: 10 }, { books: true });
+  assert.equal(parsed.result.totalParagraphs, 6, JSON.stringify(parsed.result));
+  assert.equal(parsed.result.count, 6);
+  assert.equal(parsed.result.paragraphs[0].n, 1);
+  assert.ok(parsed.result.paragraphs[0].jp.includes('アリス'), JSON.stringify(parsed.result.paragraphs[0]));
+  assert.equal(parsed.result.paragraphs[0].zh, '', '未译章译文为空串');
+  assert.equal(parsed.result.glossaryId, 'g-current');
+  assert.equal(parsed.result.translationCurrent, false, '未译章不是当前术语表译文');
+});
+await t('read_chapter：已译章回读提交内容并判定 translationCurrent', async () => {
+  const catBook = `mock-trans-cat-${RUN}`;
+  store.upsertBook({ key: `web:mock/${catBook}`, kind: 'web', providerId: 'mock', novelId: catBook, origin: MOCK, title: '' });
+  await mkPipeline({}).runBook(`web:mock/${catBook}`);
+  const parsed = await runToolOnce('read_chapter', { book: `web:mock/${catBook}`, chapterId: 't1', limit: 10 }, { books: true });
+  assert.ok(parsed.result.paragraphs[0].zh.includes('模拟译'), JSON.stringify(parsed.result.paragraphs[0]));
+  assert.equal(parsed.result.translationCurrent, true, '已用当前术语表 → translationCurrent=true');
 });
 await t('read_book：文库逐章取文并按行窗口返回（带总行数/截断标记）', async () => {
   store.upsertBook({ key: 'wenku:mock-src', kind: 'wenku', providerId: '', novelId: 'mock-src', origin: MOCK, title: '' });
@@ -1482,45 +1586,218 @@ await t('清理：exports 测试文件', () => {
   assert.ok(!fs.existsSync(LG_TXT));
 });
 
-console.log('== 设置页 v2：worker 管理 / 分角色模型池 / 助手参数 ==');
-const setSched = new LlmScheduler({ engine, store, log: quiet, options: { workers: [{ id: 'tl0', model: 'mock-glossary-1', endpoint: `${MOCK}/v1`, key: 'key-AAAA1111' }] } });
-const setAgSched = new LlmScheduler({ engine, store, log: quiet, options: { workers: [{ id: 'tl0', model: 'mock-glossary-1', endpoint: `${MOCK}/v1`, key: 'key-AAAA1111' }] } });
+console.log('== 设置页 v3：端点池 / 翻译与 Agent 端点选择 / 接口格式 / 助手参数 ==');
+const setSched = new LlmScheduler({ engine, store, log: quiet, options: { workers: [] } });
+const setAgSched = new LlmScheduler({ engine, store, log: quiet, options: { workers: [] } });
 const setServer = await startServer({ store, pipeline: mkPipeline({}), glossaryPipeline, scheduler: setSched, agentScheduler: setAgSched, makeClient, engine, port: 7367, log: quiet });
 const sGet = async (p) => fetch(`http://127.0.0.1:7367${p}`).then((r) => r.json());
 const sPost = async (p, body) => fetch(`http://127.0.0.1:7367${p}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then((r) => r.json());
-const TLW = (id, key) => ({ id, model: 'mock-glossary-1', endpoint: `${MOCK}/v1`, key });
+// 从零开始：先清空整池，避免受前面用例的遗留配置影响
+await sPost('/settings', { workers: [], workerOff: {} });
+const TLW = (id, key, extra = {}) => ({ id, model: 'mock-glossary-1', endpoint: `${MOCK}/v1`, key, concurrency: 1, profile: { id: '', values: {} }, ...extra });
 await t('key 合并：/auth 推送 → GUI 编辑（同 id 留空保 key、新行写新 key）→ 掩码回显、明文不漏', async () => {
-  await sPost('/auth', { workers: [TLW('tl0', 'key-AAAA1111')] });
-  await sPost('/settings', { workers: [TLW('tl0', ''), TLW('tl1', 'key-CCCC3333')] });
+  await sPost('/auth', { workers: [TLW('tl0', 'key-AAAA1111', { profile: { id: 'deepseek', values: { reasoning_effort: 'low' } }, concurrency: 4 })] });
+  await sPost('/settings', { workers: [TLW('tl0', '', { profile: { id: 'deepseek', values: { reasoning_effort: 'low' } }, concurrency: 4 }), TLW('tl1', 'key-CCCC3333')] });
   const s = await sGet('/settings');
   assert.equal(s.settings.workers.length, 2, JSON.stringify(s.settings.workers));
   assert.equal(s.settings.workers[0].key, 'key-…11', 'tl0 留空 → 沿用原 key 的掩码');
   assert.equal(s.settings.workers[1].key, 'key-…33', 'tl1 新 key 的掩码');
+  assert.equal(s.settings.workers[0].profile.id, 'deepseek', '接口格式跟着保存走');
+  assert.equal(s.settings.workers[0].concurrency, 4, '并发数跟着保存走（只存不生效）');
+  assert.equal(s.settings.selection.translate, 'tl0', '未指定时翻译默认第一个启用端点');
+  assert.equal(s.settings.selection.agent, 'tl0', '未指定时 Agent 默认第一个启用端点');
+  assert.ok(Array.isArray(s.settings.workerProfiles) && s.settings.workerProfiles.length >= 6, '接口格式表随 /settings 下发');
+  const defProfile = s.settings.workerProfiles.find((p) => p.id === '');
+  assert.ok(defProfile.fields.some((f) => f.key === 'thinking_format'), '默认档带思考参数格式：' + JSON.stringify(defProfile));
+  assert.ok(defProfile.fields.some((f) => f.key === 'reasoning_effort'), '默认档带思考强度');
   const raw = JSON.stringify(s);
   assert.ok(!raw.includes('key-AAAA1111') && !raw.includes('key-CCCC3333'), '明文 key 不得出现在 GET /settings');
 });
-await t('显式助手池：/auth 再推送不覆盖；agent 调用路由到助手池（mock key 计数）', async () => {
-  const r1 = await sPost('/settings', { agent: { workers: [TLW('ag0', 'key-BBBB2222')] } });
-  assert.equal(r1.ok, true, JSON.stringify(r1));
-  await sPost('/auth', { workers: [TLW('tl0', 'key-AAAA1111')] });
+await t('翻译 / Agent 端点选择：各选一个，Agent 请求带它自己的 key', async () => {
+  await sPost('/auth', { workers: [TLW('tl0', 'key-AAAA1111'), TLW('ag0', 'key-BBBB2222')] });
+  await sPost('/settings', { llm: { workerId: 'tl0' }, agent: { llm: { workerId: 'ag0' } } });
   const s = await sGet('/settings');
-  assert.equal(s.settings.agent.workers.length, 1, '显式助手池不被 /auth 覆盖');
-  assert.equal(s.settings.agent.workers[0].key, 'key-…22');
-  assert.equal(s.settings.workers[0].key, 'key-…11', '翻译池被 /auth 覆盖（油猴语义）');
-  const agLlm = createAgentLlm({ scheduler: setAgSched, log: quiet });
+  assert.equal(s.settings.selection.translate, 'tl0', JSON.stringify(s.settings.selection));
+  assert.equal(s.settings.selection.agent, 'ag0', JSON.stringify(s.settings.selection));
+  assert.equal(store.getConfig('llm').workerId, 'tl0');
+  assert.equal((store.getConfig('agent') || {}).llm.workerId, 'ag0');
+  const agLlm = createAgentLlm({
+    scheduler: setAgSched,
+    log: quiet,
+    getWorkerId: () => ((store.getConfig('agent') || {}).llm || {}).workerId,
+  });
   const chat = await agLlm.chat({ messages: [{ role: 'user', content: 'ping' }] });
   assert.equal(chat.ok, true, JSON.stringify(chat));
+  assert.equal(chat.workerId, 'ag0', 'Agent 应点名 ag0：' + JSON.stringify(chat));
   const stats = await fetch(`${MOCK}/__stats`).then((r) => r.json());
-  assert.ok((stats.keys['key-BBBB2222'] || 0) >= 1, '助手池请求应带 ag0 的 key：' + JSON.stringify(stats.keys));
+  assert.ok((stats.keys['key-BBBB2222'] || 0) >= 1, 'Agent 请求应带 ag0 的 key：' + JSON.stringify(stats.keys));
 });
-await t('跟随模式：助手池清空 → 回到镜像，/auth 推送同步 llmAgent', async () => {
-  await sPost('/settings', { agent: { workers: [] } });
-  const st0 = await sGet('/status');
-  assert.equal(st0.llmAgent.workers, 1, '清空后跟随翻译池（1 个）');
-  await sPost('/auth', { workers: [TLW('tl9', 'key-DDDD4444'), TLW('tl10', 'key-EEEE5555')] });
-  const st1 = await sGet('/status');
-  assert.equal(st1.llm.workers, 2);
-  assert.equal(st1.llmAgent.workers, 2, '跟随模式下 /auth 推送镜像到助手池');
+await t('/auth 覆盖端点清单，但按 id 沿用停用与选择；选中的 id 消失后落到第一个启用端点', async () => {
+  // 先把翻译/Agent 都指到 ag0，再停用 tl0（选择仍有效）
+  await sPost('/settings', { llm: { workerId: 'ag0' }, agent: { llm: { workerId: 'ag0' } }, workerOff: { tl0: true } });
+  let s = await sGet('/settings');
+  assert.equal(s.settings.selection.translate, 'ag0');
+  assert.equal(s.settings.selection.agent, 'ag0');
+  // 站点清单里仍有 ag0 → 选择保留；tl0 的停用按 id 沿用；新 id zz 默认启用
+  await sPost('/auth', { workers: [TLW('tl0', 'key-AAAA1111'), TLW('ag0', 'key-BBBB2222'), TLW('zz', 'key-9999aaaa')] });
+  s = await sGet('/settings');
+  const byId = Object.fromEntries(s.settings.workers.map((w) => [w.id, w]));
+  assert.equal(byId.tl0.off, true, '停用按 id 沿用：' + JSON.stringify(s.settings.workers));
+  assert.equal(byId.zz.off, false, '新 id 默认启用');
+  assert.equal(s.settings.selection.translate, 'ag0', '站点同步后选择仍保留');
+  assert.equal(s.settings.selection.agent, 'ag0');
+  // 站点删掉 ag0 → 选择失效，落到第一个启用端点（tl0 仍停用 → zz）
+  await sPost('/auth', { workers: [TLW('tl0', 'key-AAAA1111'), TLW('zz', 'key-9999aaaa')] });
+  s = await sGet('/settings');
+  assert.equal(s.settings.selection.translate, 'zz', JSON.stringify(s.settings.selection));
+  assert.equal(s.settings.selection.agent, 'zz');
+  await sPost('/settings', { workerOff: { tl0: false } });
+});
+await t('/auth 不带 workers 只刷新凭据，端点池原样保留（自动同步不覆盖设置页）', async () => {
+  const before = await sGet('/settings');
+  const ids = before.settings.workers.map((w) => w.id);
+  assert.ok(ids.length >= 2, JSON.stringify(ids));
+  const orig = before.settings.workers.map((w) => ({
+    id: w.id, model: w.model, endpoint: w.endpoint, concurrency: w.concurrency, profile: w.profile || { id: '', values: {} },
+  }));
+  // 模拟设置页把模型改掉（key 留空 = 保持原值）
+  await sPost('/settings', {
+    workers: before.settings.workers.map((w) => ({
+      id: w.id, model: 'mock-glossary-2', endpoint: `${MOCK}/v1`, key: '',
+      concurrency: 1, profile: w.profile || { id: '', values: {} },
+    })),
+  });
+  // 油猴自动同步只推 token / origin（不带 workers）
+  const prevSync = (await sGet('/settings')).settings.lastSync || {};
+  await sPost('/auth', { token: 'tok-auto-only', origin: 'https://n.novelia.cc', auto: true });
+  const s = await sGet('/settings');
+  assert.equal(s.settings.workers.length, ids.length, '端点数量不变：' + JSON.stringify(s.settings.workers));
+  assert.ok(s.settings.workers.every((w) => w.model === 'mock-glossary-2'), '不带 workers 的 /auth 不得改动端点池：' + JSON.stringify(s.settings.workers));
+  assert.equal(s.settings.lastSync.workersCount, null, 'lastSync.workersCount=null 表示仅凭据');
+  assert.equal(s.settings.lastSync.lastWorkersAt == null ? null : s.settings.lastSync.lastWorkersAt,
+    prevSync.lastWorkersAt == null ? null : prevSync.lastWorkersAt, '仅凭据推送不推进 lastWorkersAt（控制台导入判据）');
+  assert.equal(s.settings.lastSync.mode, 'auto');
+  assert.equal(store.getConfig('token'), 'tok-auto-only', '凭据仍要更新');
+  // 还原端点池（不依赖下一条用例的 /auth 全量覆盖）：后续用例单独跑也要看到干净池
+  await sPost('/settings', { workers: orig.map((w) => ({ ...w, key: '' })) });
+  const back = await sGet('/settings');
+  assert.deepEqual(back.settings.workers.map((w) => w.model), orig.map((w) => w.model), '端点池已还原');
+});
+await t('停用的端点不进调度池；单 id 开关与整池保存都能重新启用', async () => {
+  await sPost('/auth', { workers: [TLW('tl0', 'key-AAAA1111'), TLW('ag0', 'key-BBBB2222'), TLW('zz', 'key-9999aaaa')] });
+  await sPost('/settings', { workerOff: { zz: true } });
+  const off = await sGet('/status');
+  assert.equal(off.llm.workers, 2, '停用的 zz 退出调度池：' + JSON.stringify(off.llm));
+  assert.equal(off.llmAgent.workers, 2, '两个调度器共享启用池：' + JSON.stringify(off.llmAgent));
+  await sPost('/settings', { workerOff: { zz: false } });
+  const on = await sGet('/status');
+  assert.equal(on.llm.workers, 3, '单 id 开关启用后回到池里');
+  // 整池保存：同时提交 true/false，重新勾选的端点要能清掉旧停用状态
+  await sPost('/settings', { workerOff: { tl0: true, ag0: true } });
+  await sPost('/settings', {
+    workers: [TLW('tl0', ''), TLW('ag0', ''), TLW('zz', '')],
+    workerOff: { tl0: false, ag0: false, zz: false },
+  });
+  const back = await sGet('/settings');
+  assert.deepEqual(back.settings.workers.map((w) => [w.id, w.off]), [['tl0', false], ['ag0', false], ['zz', false]], JSON.stringify(back.settings.workers));
+  assert.equal(back.settings.selection.translate, 'zz', '选择 zz 仍然有效，不应被整池保存重置');
+});
+await t('翻译管线按「翻译端点」点名：只打中选中的 key', async () => {
+  await sPost('/settings', { llm: { workerId: 'ag0' } });
+  const bookId = `mock-trans-sel-${RUN}`;
+  store.upsertBook({ key: `web:mock/${bookId}`, kind: 'web', providerId: 'mock', novelId: bookId, origin: MOCK, title: '' });
+  const before = await fetch(`${MOCK}/__stats`).then((r) => r.json());
+  const selPipe = new TranslationPipeline({
+    store, engine, workers: [], scheduler: setSched, makeClient, log: quiet,
+    options: { level: 'expire', concurrency: 1 },
+  });
+  const r = await selPipe.runBook(`web:mock/${bookId}`);
+  assert.ok(r.stats.requests > 0, JSON.stringify(r.stats));
+  const after = await fetch(`${MOCK}/__stats`).then((x) => x.json());
+  assert.ok((after.keys['key-BBBB2222'] || 0) > (before.keys['key-BBBB2222'] || 0), '应使用 ag0 的 key：' + JSON.stringify(after.keys));
+  assert.equal(after.keys['key-AAAA1111'] || 0, before.keys['key-AAAA1111'] || 0, '不应打 tl0 的 key');
+  assert.equal(after.keys['key-9999aaaa'] || 0, before.keys['key-9999aaaa'] || 0, '不应打 zz 的 key');
+});
+await t('三协议：同一个翻译请求按接口格式分别走 chat/completions、responses、messages', async () => {
+  const want = [['deepseek', 'openai-completions'], ['openai-responses', 'openai-responses'], ['anthropic', 'anthropic-messages']];
+  for (const [pid, proto] of want) {
+    const sch = new LlmScheduler({ engine, store, log: quiet, options: { maxInFlight: 1, workers: [{ id: 'p-' + pid, model: 'mock-glossary-1', endpoint: `${MOCK}/v1`, key: 'k-proto', profile: { id: pid, values: {} } }] } });
+    const r = await sch.call([{ role: 'user', content: 'ping' }]);
+    assert.equal(r.ok, true, pid + '：' + JSON.stringify(r));
+    assert.equal(r.protocol, proto, pid + ' 走的协议');
+    const st = await fetch(`${MOCK}/__stats`).then((x) => x.json());
+    assert.equal(st.lastProtocol, proto, pid + ' mock 侧看到的协议');
+  }
+  const st = await fetch(`${MOCK}/__stats`).then((x) => x.json());
+  assert.equal(st.lastBody.anthropicVersion, '2023-06-01', 'anthropic 请求带版本头');
+});
+await t('三协议：Agent 工具往返（responses 的 function_call_output / anthropic 的 tool_result）', async () => {
+  const TOOLS = [{ type: 'function', function: { name: 'doing', description: '标记进行中', parameters: { type: 'object', properties: { text: { type: 'string' } } } } }];
+  for (const pid of ['openai-responses', 'anthropic']) {
+    const sch = new LlmScheduler({ engine, store, log: quiet, options: { maxInFlight: 1, transportRetries: 0, workers: [{ id: 't-' + pid, model: 'mock-glossary-1', endpoint: `${MOCK}/v1?toolcall=doing`, key: 'k-tool', profile: { id: pid, values: {} } }] } });
+    const llm = createAgentLlm({ scheduler: sch, log: quiet });
+    const r1 = await llm.chat({ messages: [{ role: 'user', content: '干活' }], tools: TOOLS });
+    assert.equal(r1.ok, true, pid + ' 第一轮：' + JSON.stringify(r1));
+    assert.equal(r1.toolCalls.length, 1, pid + ' 应返回 1 个工具调用：' + JSON.stringify(r1));
+    assert.equal(r1.toolCalls[0].name, 'doing');
+    const r2 = await llm.chat({
+      messages: [
+        { role: 'user', content: '干活' },
+        { role: 'assistant', content: '', toolCalls: [{ id: r1.toolCalls[0].id, name: 'doing', args: {}, argsRaw: r1.toolCalls[0].argsRaw }] },
+        { role: 'tool', toolCallId: r1.toolCalls[0].id, content: '已记录' },
+      ],
+      tools: TOOLS,
+    });
+    assert.equal(r2.ok, true, pid + ' 第二轮：' + JSON.stringify(r2));
+    assert.equal((r2.toolCalls || []).length, 0, pid + ' 回填工具结果后应给最终答复：' + JSON.stringify(r2));
+    const st = await fetch(`${MOCK}/__stats`).then((x) => x.json());
+    assert.deepEqual(st.lastTools, ['doing'], pid + ' mock 侧看到的工具名');
+  }
+});
+await t('/auth 不覆盖本地默认档思考设置（同 id 按 key 合并）', async () => {
+  const local = TLW('th0', 'key-TH000000', { profile: { id: '', values: { thinking_format: 'zai', reasoning_effort: 'high' } } });
+  await sPost('/settings', { workers: [local] });
+  await sPost('/auth', { workers: [TLW('th0', 'key-TH000000', { profile: { id: '', values: {} } })] });
+  const s = await sGet('/settings');
+  const w = s.settings.workers.find((x) => x.id === 'th0');
+  assert.deepEqual(w.profile.values, { thinking_format: 'zai', reasoning_effort: 'high' }, '站点空 values 不应抹掉本地思考设置');
+  await sPost('/settings', { workers: [], workerOff: {} });
+});
+await t('思考兼容：默认档按显式格式发出各家参数（真实 mock 请求体）', async () => {
+  const cases = [
+    ['qwen', 'high', (b) => assert.equal(b.enable_thinking, true)],
+    ['qwen-chat-template', 'high', (b) => assert.deepEqual(b.chat_template_kwargs, { enable_thinking: true, preserve_thinking: true })],
+    ['deepseek', 'low', (b) => { assert.deepEqual(b.thinking, { type: 'enabled' }); assert.equal(b.reasoning_effort, 'low'); }],
+    ['zai', 'high', (b) => { assert.deepEqual(b.thinking, { type: 'enabled', clear_thinking: false }); assert.equal(b.reasoning_effort, 'high'); }],
+    ['openrouter', 'high', (b) => assert.deepEqual(b.reasoning, { effort: 'high' })],
+    ['together', 'high', (b) => assert.deepEqual(b.reasoning, { enabled: true })],
+    ['doubao', 'none', (b) => assert.equal(b.reasoning_effort, 'minimal')],
+    ['gemini', 'minimal', (b) => assert.equal(b.reasoning_effort, 'low')],
+  ];
+  for (const [format, effort, check] of cases) {
+    const sch = new LlmScheduler({
+      engine, store, log: quiet,
+      options: { maxInFlight: 1, workers: [{ id: 'th-' + format, model: 'mock-glossary-1', endpoint: `${MOCK}/v1`, key: 'k-th', profile: { id: '', values: { thinking_format: format, reasoning_effort: effort } } }] },
+    });
+    const r = await sch.call([{ role: 'user', content: 'ping' }]);
+    assert.equal(r.ok, true, format + '：' + JSON.stringify(r));
+    const st = await fetch(`${MOCK}/__stats`).then((x) => x.json());
+    check(st.lastBody);
+  }
+});
+await t('think 框：内联多标签剥离后正文干净、reasoning 回传', async () => {
+  const sch = new LlmScheduler({ engine, store, log: quiet, options: { maxInFlight: 1, workers: [{ id: 'th-tag', model: 'mock-glossary-1', endpoint: `${MOCK}/v1?fail=thinktags`, key: 'k-th' }] } });
+  const r = await sch.call([{ role: 'user', content: 'ping' }]);
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(r.content, '前言正文一正文二');
+  assert.equal(r.reasoning, '思考A\n思考B');
+});
+await t('reasoning 字段回落：只有 message.reasoning 也能带回', async () => {
+  const sch = new LlmScheduler({ engine, store, log: quiet, options: { maxInFlight: 1, workers: [{ id: 'th-r', model: 'mock-glossary-1', endpoint: `${MOCK}/v1?fail=reasoning`, key: 'k-th' }] } });
+  const r = await sch.call([{ role: 'user', content: 'ping' }]);
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(r.reasoning, '想过了');
+  assert.ok(r.content.includes('jsonline'));
 });
 await t('助手参数：agent.llm 热更新 + maxSteps/toolResultMaxChars/approvalMode 回读', async () => {
   await sPost('/settings', { agent: { llm: { maxInFlight: 3 } } });
@@ -1719,7 +1996,42 @@ await t('清理：工作区测试目录 + 工具元数据', () => {
 });
 
 console.log('== 连接配置：/ping、lastSync、白名单、端口持久化 ==');
-const connServer = await startServer({ store, pipeline: mkPipeline({}), glossaryPipeline, scheduler: setSched, agentScheduler: setAgSched, makeClient, engine, port: 7369, log: quiet });
+const wsRunner = new WorkspaceRunner({ store, pipeline: mkPipeline({}), log: quiet });
+// 新增控制面用假实现：只验证路由/状态透传；登录/刷新算法在 auth-test，爬虫加载/回写在 crawler-test。
+const authState = { tokenExp: Date.now() + 7200 * 1000, cleared: false, pushed: [], autoRefresh: true };
+const authSession = {
+  status() {
+    return {
+      configured: true, username: 'alice', passwordSet: true, autoRefresh: authState.autoRefresh, tokenSet: true,
+      tokenExp: authState.tokenExp, tokenSource: 'login', lastRefreshAt: 0, lastError: '', baseUrl: 'https://auth.test',
+    };
+  },
+  async login({ username, password }) {
+    if (!username) throw new Error('用户名不能为空');
+    if (password === 'bad') throw new Error('登录失败 HTTP 401');
+    return { tokenExp: authState.tokenExp, auth: this.status() };
+  },
+  async refresh() { return { tokenExp: authState.tokenExp, auth: this.status() }; },
+  clear() { authState.cleared = true; return { cleared: true }; },
+  setAutoRefresh(on) { authState.autoRefresh = on === true; return this.status(); },
+  acceptPushedToken(token) { authState.pushed.push(token); return token === 'later-token'; },
+};
+const crawlerState = { loaded: false, modulePath: '', transport: 'auto', lastError: '', providers: [] };
+const crawlerService = {
+  status() { return { ...crawlerState }; },
+  async configure({ modulePath, transport }) {
+    if (transport === 'bad') throw new Error('未知抓取传输方式：bad');
+    crawlerState.transport = transport || 'auto';
+    crawlerState.modulePath = modulePath || '';
+    crawlerState.loaded = Boolean(modulePath);
+    crawlerState.providers = crawlerState.loaded ? ['syosetu', 'kakuyomu'] : [];
+    return { modulePath: crawlerState.modulePath, transport: crawlerState.transport };
+  },
+  async reload() { crawlerState.loaded = true; crawlerState.providers = ['syosetu']; return this.status(); },
+};
+const { BrowserBridge } = await imp('browser-bridge.mjs');
+const browserBridge = new BrowserBridge({ log: quiet });
+const connServer = await startServer({ store, pipeline: mkPipeline({}), glossaryPipeline, scheduler: setSched, agentScheduler: setAgSched, makeClient, engine, port: 7369, log: quiet, workspaceRunner: wsRunner, authSession, crawlerService, browserBridge });
 const C = 'http://127.0.0.1:7369';
 await t('/ping：无需凭据、带版本', async () => {
   const ping = await fetch(`${C}/ping`).then((r) => r.json());
@@ -1755,21 +2067,922 @@ await t('同步请求标志：/auth/request 置位 → /ping.pendingAuth → /au
   const req = await fetch(`${C}/auth/request`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).then((r) => r.json());
   assert.equal(req.ok, true, JSON.stringify(req));
   assert.ok(req.at > 0, JSON.stringify(req));
+  assert.equal(req.withWorkers, false, '缺省只刷凭据（不带翻译器清单）');
   let st = await fetch(`${C}/settings`).then((r) => r.json());
   assert.ok(st.settings.authRequest && st.settings.authRequest.at > 0, 'settings 暴露 authRequest：' + JSON.stringify(st.settings.authRequest));
+  assert.equal(st.settings.authRequest.withWorkers, false, 'authRequest 记录 withWorkers=false');
   let ping = await fetch(`${C}/ping`).then((r) => r.json());
   assert.equal(ping.pendingAuth, true, 'ping 报 pendingAuth');
+  assert.equal(ping.pendingAuthWorkers, false, '缺省不带清单：pendingAuthWorkers=false（401 自愈不会覆盖端点池）');
   await fetch(`${C}/auth`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: 'tok-sync-req' }) });
   ping = await fetch(`${C}/ping`).then((r) => r.json());
   assert.equal(ping.pendingAuth, false, '收到推送后清位');
   st = await fetch(`${C}/settings`).then((r) => r.json());
   assert.equal(st.settings.authRequest, null);
-  // 过期语义：5 分钟前的请求不再算数（防陈旧请求把 token 又推一遍）
-  await fetch(`${C}/auth/request`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-  store.setConfig('authRequest', { at: Date.now() - 6 * 60 * 1000 });
+  // 显式「导入翻译器」：withWorkers=true 时两个字段都为 true
+  await fetch(`${C}/auth/request`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ withWorkers: true }) });
   ping = await fetch(`${C}/ping`).then((r) => r.json());
-  assert.equal(ping.pendingAuth, false, '过期请求不算数');
+  assert.equal(ping.pendingAuth, true);
+  assert.equal(ping.pendingAuthWorkers, true, '显式请求才连带翻译器清单');
+  // 同窗口内的仅凭据写入（401 自愈 / lg-import / lg-readback）不得降级已挂起的导入请求
+  await fetch(`${C}/auth/request`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+  ping = await fetch(`${C}/ping`).then((r) => r.json());
+  assert.equal(ping.pendingAuthWorkers, true, '仅凭据请求不降级挂起的翻译器导入：' + JSON.stringify(ping));
+  // 只带 token 的推送不满足「要清单」的请求 → 保留标志，等下一次带 workers 的推送
+  await fetch(`${C}/auth`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: 'tok-sync-req-2' }) });
+  ping = await fetch(`${C}/ping`).then((r) => r.json());
+  assert.equal(ping.pendingAuth, true, '仅凭据推送不满足导入请求，标志保留');
+  assert.equal(ping.pendingAuthWorkers, true);
+  // 带 workers 的推送才清位
+  await fetch(`${C}/auth`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: 'tok-sync-req-3', workers: [TLW('w0', 'k0')] }) });
+  ping = await fetch(`${C}/ping`).then((r) => r.json());
+  assert.equal(ping.pendingAuth, false, '清单送达后清位');
+  // 紧随其后的仅凭据推送不得抹掉「清单已到达」的证据（控制台导入按钮按它判成功）
+  st = await fetch(`${C}/settings`).then((r) => r.json());
+  assert.ok(st.settings.lastSync.lastWorkersAt > 0, '带清单推送应记 lastWorkersAt：' + JSON.stringify(st.settings.lastSync));
+  const workersAt = st.settings.lastSync.lastWorkersAt;
+  await fetch(`${C}/auth`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: 'tok-sync-req-4' }) });
+  st = await fetch(`${C}/settings`).then((r) => r.json());
+  assert.equal(st.settings.lastSync.workersCount, null, '这次是仅凭据推送');
+  assert.equal(st.settings.lastSync.lastWorkersAt, workersAt, 'lastWorkersAt 不被仅凭据推送覆盖');
+  assert.equal(st.settings.lastSync.lastWorkersCount, 1, 'lastWorkersCount 保留上次清单数量');
+  // 过期语义：5 分钟前的请求不再算数（防陈旧请求把 token 又推一遍）
+  await fetch(`${C}/auth/request`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ withWorkers: true }) });
+  store.setConfig('authRequest', { at: Date.now() - 6 * 60 * 1000, withWorkers: true });
+  ping = await fetch(`${C}/ping`).then((r) => r.json());
+  assert.equal(ping.pendingAuth, false, '过期请求不算数（带清单与不带清单都失效才能走到这里）');
+  assert.equal(ping.pendingAuthWorkers, false, '过期请求也不带清单信号');
   store.setConfig('authRequest', null);
+});
+await t('/auth/request 空 body / 坏 JSON 按仅凭据处理，不 500', async () => {
+  const r1 = await fetch(`${C}/auth/request`, { method: 'POST', headers: { 'Content-Type': 'application/json' } });
+  assert.equal(r1.status, 200, '无 body 不报错');
+  const bad = await fetch(`${C}/auth/request`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{oops' });
+  assert.equal(bad.status, 200, '坏 JSON 不 500');
+  const j = await bad.json();
+  assert.equal(j.withWorkers, false);
+  const ping = await fetch(`${C}/ping`).then((r) => r.json());
+  assert.equal(ping.pendingAuthWorkers, false);
+  store.setConfig('authRequest', null);
+});
+
+console.log('== 移植工作区：/workspace 快照 / 手动同步 / 配置 / 控制面 ==');
+const WS_TASK = 'web/mock/ws-sync-1?level=all&startIndex=0&endIndex=10';
+const wsPost = (p, body) => fetch(`${C}${p}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) }).then(async (r) => ({ status: r.status, data: await r.json().catch(() => ({})) }));
+const wsGet = () => fetch(`${C}/workspace`).then((r) => r.json());
+await t('/workspace 初始：空队列、默认分段/上下文、/ping.pendingWorkspace=false', async () => {
+  const st = await wsGet();
+  assert.equal(st.ok, true, JSON.stringify(st));
+  assert.equal(st.running, false);
+  assert.equal(st.queue.length, 0);
+  assert.equal(st.config.segLength, 1500);
+  assert.equal(st.config.segMaxLines, 20, '工作区 Sakura 默认每段最多 20 行');
+  assert.equal(st.config.prevSegLength, 3000, '前文预算按原文+译文合计，默认 3000');
+  assert.equal(st.config.prevSegCount, 2, '前文对照最多 2 段');
+  assert.equal(st.config.nextSegCount, 1, '后文参考 1 段');
+  assert.equal(st.config.secondaryWorkerId, '', '端点 2 默认关闭');
+  assert.equal(st.config.autoImport, true);
+  assert.equal(st.lanes.length, 2, '两条端点 lane');
+  assert.equal(st.currentTask, '');
+  assert.ok(st.lanes.every((l) => l.running === false && l.currentTask === ''));
+  assert.equal(st.lanes[1].configured, false, '端点 2 未配置');
+  assert.deepEqual(st.locks, [], '初始无运行锁');
+  assert.equal(typeof st.llm.maxInFlight, 'number', '返回全局并发上限');
+  const ping = await fetch(`${C}/ping`).then((r) => r.json());
+  assert.equal(ping.pendingWorkspace, false);
+  assert.equal(ping.pendingWorkspaceOps, 0);
+});
+await t('快照：未完成 web 入队；local 仅镜像；已完成不导入；记录独立镜像', async () => {
+  const r = await wsPost('/workspace/snapshot', {
+    origin: 'https://n.novelia.cc', page: '/workspace/gpt-pipeline', auto: true, readable: true,
+    workersCount: 2, uncompletedCount: 2,
+    jobs: [
+      { task: WS_TASK, description: 'web sync', createAt: 1, progress: { finished: 1, total: 4, error: 0 } },
+      { task: 'local/v1', description: '本地书架', createAt: 2, progress: {} },
+      { task: 'web/mock/ws-done', description: 'done', createAt: 3, finishAt: 4, progress: { finished: 1, total: 1 } },
+    ],
+    records: [
+      { task: 'web/mock/ws-done', description: 'done', createAt: 3, finishAt: 4, progress: { finished: 1, total: 1 } },
+      { task: 'web/mock/ws-rec', description: 'record', createAt: 6, progress: { finished: 1, total: 3 } },
+    ],
+  });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(r.data.imported, 1, JSON.stringify(r.data));
+  assert.equal(r.data.records, 2, JSON.stringify(r.data));
+  assert.equal(r.data.unsupported, 1, JSON.stringify(r.data));
+  const st = await wsGet();
+  assert.equal(st.queue.length, 3, JSON.stringify(st.queue));
+  assert.equal(st.queue.filter((x) => x.state === 'pending').length, 1);
+  assert.equal(st.queue[0].state, 'pending');
+  assert.equal(st.queue[0].kind, 'web');
+  assert.equal(st.queue[0].bookKey, 'web:mock/ws-sync-1');
+  assert.equal(st.queue[0].url, 'https://n.novelia.cc/novel/mock/ws-sync-1');
+  assert.equal(st.siteJobs.length, 3);
+  assert.equal(st.siteRecords.length, 2);
+  assert.equal(st.siteRecords.find((j) => j.task === 'web/mock/ws-rec').finished, false);
+  assert.equal(st.siteRecords.find((j) => j.task === 'web/mock/ws-rec').url, 'https://n.novelia.cc/novel/mock/ws-rec');
+  assert.equal(st.siteJobs.find((j) => j.task === 'local/v1').supported, false);
+  assert.ok(st.siteJobs.find((j) => j.task === 'local/v1').reason.includes('本地'));
+  assert.equal(st.snapshot.workersCount, 2);
+  assert.equal(st.snapshot.origin, 'https://n.novelia.cc');
+  assert.equal(st.snapshot.records, 2);
+});
+await t('手动同步：/workspace/request → /ping.pendingWorkspace=true → 快照到达清位', async () => {
+  const req = await wsPost('/workspace/request', {});
+  assert.equal(req.status, 200, JSON.stringify(req.data));
+  let ping = await fetch(`${C}/ping`).then((r) => r.json());
+  assert.equal(ping.pendingWorkspace, true);
+  await wsPost('/workspace/snapshot', { readable: false, jobs: [] });
+  ping = await fetch(`${C}/ping`).then((r) => r.json());
+  assert.equal(ping.pendingWorkspace, false, '收到快照后清位');
+});
+await t('配置：segLength 最小 100、segMaxLines 1..200、prevSegLength 可为 0、段数 0..20、autoImport 开关', async () => {
+  const r = await wsPost('/workspace/config', { segLength: 5, segMaxLines: 0, prevSegLength: -1, prevSegCount: -1, nextSegCount: 99, autoImport: false });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(r.data.config.segLength, 100);
+  assert.equal(r.data.config.segMaxLines, 1);
+  assert.equal(r.data.config.prevSegLength, 0);
+  assert.equal(r.data.config.prevSegCount, 0);
+  assert.equal(r.data.config.nextSegCount, 20);
+  assert.equal(r.data.config.autoImport, false);
+  const r2 = await wsPost('/workspace/config', { segMaxLines: 9999 });
+  assert.equal(r2.data.config.segMaxLines, 200);
+  const st = await wsGet();
+  assert.equal(st.config.segLength, 100);
+  await wsPost('/workspace/config', { segLength: 1500, segMaxLines: 20, prevSegLength: 3000, prevSegCount: 2, nextSegCount: 1, autoImport: true });
+});
+await t('控制面：重试/置顶/置底/删除；运行中删除 400', async () => {
+  store.updateWorkspaceJob(WS_TASK, { state: 'failed', error: 'mock fail' });
+  let r = await wsPost('/workspace/control', { action: 'retry', task: WS_TASK });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(store.getWorkspaceJob(WS_TASK).state, 'pending');
+  r = await wsPost('/workspace/control', { action: 'move-top', task: WS_TASK });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  r = await wsPost('/workspace/control', { action: 'move-bottom', task: WS_TASK });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  await wsPost('/workspace/snapshot', {
+    readable: true,
+    jobs: [
+      { task: WS_TASK, description: 'web sync', createAt: 1, progress: { finished: 1, total: 4, error: 0 } },
+      { task: 'web/mock/ws-move', description: 'move', createAt: 7, progress: { finished: 0, total: 2 } },
+    ],
+  });
+  r = await wsPost('/workspace/control', { action: 'move-up', task: 'web/mock/ws-move' });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.deepEqual(wsRunner.state().queue.map((x) => x.task).slice(0, 2), ['web/mock/ws-move', WS_TASK]);
+  r = await wsPost('/workspace/control', { action: 'move-down', task: 'web/mock/ws-move' });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.deepEqual(wsRunner.state().queue.map((x) => x.task).slice(0, 2), [WS_TASK, 'web/mock/ws-move']);
+  wsRunner.lanes[0].currentTask = WS_TASK;
+  r = await wsPost('/workspace/control', { action: 'delete', task: WS_TASK });
+  assert.equal(r.status, 400, JSON.stringify(r.data));
+  assert.ok(String(r.data.error).includes('正在运行'));
+  wsRunner.lanes[0].currentTask = '';
+  r = await wsPost('/workspace/control', { action: 'delete', task: WS_TASK });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(store.getWorkspaceJob(WS_TASK), null);
+  r = await wsPost('/workspace/control', { action: 'delete', task: 'web/mock/ws-move' });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  r = await wsPost('/workspace/control', { action: 'nope' });
+  assert.equal(r.status, 400);
+});
+await t('控制面：reorder / clear-queue / clear-records（对齐旧 GPT 工作区）', async () => {
+  store.db.exec('DELETE FROM workspace_ops');
+  store.clearWorkspaceJobs('pending');
+  store.clearWorkspaceJobs('failed');
+  store.clearWorkspaceJobs('done');
+  store.clearWorkspaceJobs('ignored');
+  await wsPost('/workspace/snapshot', {
+    readable: true,
+    jobs: [
+      { task: 'web/mock/ws-o1', description: 'o1', createAt: 11, progress: { finished: 0, total: 2 } },
+      { task: 'web/mock/ws-o2', description: 'o2', createAt: 12, progress: { finished: 0, total: 2 } },
+      { task: 'web/mock/ws-o3', description: 'o3', createAt: 13, progress: { finished: 0, total: 2 } },
+    ],
+  });
+  let r = await wsPost('/workspace/control', { action: 'reorder', tasks: ['web/mock/ws-o3', 'web/mock/ws-o1', 'web/mock/ws-o2'] });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.deepEqual(wsRunner.state().queue.map((x) => x.task).slice(0, 3), ['web/mock/ws-o3', 'web/mock/ws-o1', 'web/mock/ws-o2']);
+  // 未知任务被忽略
+  r = await wsPost('/workspace/control', { action: 'reorder', tasks: ['web/mock/ws-nope', 'web/mock/ws-o2', 'web/mock/ws-o3', 'web/mock/ws-o1'] });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.deepEqual(wsRunner.state().queue.map((x) => x.task).slice(0, 3), ['web/mock/ws-o2', 'web/mock/ws-o3', 'web/mock/ws-o1']);
+  // 清空队列：不含运行中
+  store.updateWorkspaceJob('web/mock/ws-o1', { state: 'running' });
+  r = await wsPost('/workspace/control', { action: 'clear-queue' });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(store.getWorkspaceJob('web/mock/ws-o1').state, 'running', '运行中保留');
+  assert.equal(store.getWorkspaceJob('web/mock/ws-o2'), null);
+  assert.equal(store.getWorkspaceJob('web/mock/ws-o3'), null);
+  store.updateWorkspaceJob('web/mock/ws-o1', { state: 'pending' });
+  // 清空完成记录
+  store.updateWorkspaceJob('web/mock/ws-o1', { state: 'done' });
+  r = await wsPost('/workspace/control', { action: 'clear-records' });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(store.getWorkspaceJob('web/mock/ws-o1'), null);
+  // 写回 op 里带上了任务列表
+  const claim = await wsPost('/workspace/ops/claim', { claimId: 'tm-clear-1', limit: 20 });
+  const kinds = claim.data.ops.map((x) => x.kind);
+  assert.ok(kinds.includes('reorder'), JSON.stringify(kinds));
+  assert.ok(kinds.includes('clear-queue'), JSON.stringify(kinds));
+  assert.ok(kinds.includes('clear-records'), JSON.stringify(kinds));
+  await wsPost('/workspace/ops/ack', { claimId: 'tm-clear-1', results: claim.data.ops.map((x) => ({ id: x.id, ok: true })) });
+});
+await t('控制面：retry-all 覆盖 ignored；top 参数置顶', async () => {
+  store.db.exec('DELETE FROM workspace_ops');
+  store.clearWorkspaceJobs('pending');
+  store.clearWorkspaceJobs('failed');
+  store.clearWorkspaceJobs('done');
+  store.clearWorkspaceJobs('ignored');
+  await wsPost('/workspace/snapshot', {
+    readable: true,
+    jobs: [{ task: 'web/mock/ws-r1', description: 'r1', createAt: 21, progress: { finished: 0, total: 2 } }],
+  });
+  store.updateWorkspaceJob('web/mock/ws-r1', { state: 'ignored', error: '不可执行' });
+  let r = await wsPost('/workspace/control', { action: 'retry-all' });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(store.getWorkspaceJob('web/mock/ws-r1').state, 'pending', 'ignored 也被重置');
+  const claim = await wsPost('/workspace/ops/claim', { claimId: 'tm-ra-1', limit: 10 });
+  const op = claim.data.ops.find((x) => x.kind === 'retry-all');
+  assert.ok(op, 'retry-all op 已入队');
+  assert.equal(op.payload.top, false);
+  await wsPost('/workspace/ops/ack', { claimId: 'tm-ra-1', results: claim.data.ops.map((x) => ({ id: x.id, ok: true })) });
+  store.updateWorkspaceJob('web/mock/ws-r1', { state: 'failed' });
+  r = await wsPost('/workspace/control', { action: 'retry-all', top: true });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  const claim2 = await wsPost('/workspace/ops/claim', { claimId: 'tm-ra-2', limit: 10 });
+  assert.equal(claim2.data.ops.find((x) => x.kind === 'retry-all').payload.top, true);
+  await wsPost('/workspace/ops/ack', { claimId: 'tm-ra-2', results: claim2.data.ops.map((x) => ({ id: x.id, ok: true })) });
+});
+await t('控制面 add：批量/对象/去重/不可执行/重复；origin=daemon', async () => {
+  store.db.exec('DELETE FROM workspace_jobs; DELETE FROM workspace_ops; DELETE FROM locks;');
+  const a = `web/mock/native-a-${RUN}?level=all`;
+  const b = `web/mock/native-b-${RUN}?level=all`;
+  let r = await wsPost('/workspace/control', {
+    action: 'add', source: 'browser',
+    tasks: [{ task: a, description: '原生 A' }, b, `${a}`, { task: 'local/nope', description: '本地' }],
+  });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(r.data.result.added, 2, JSON.stringify(r.data.result));
+  assert.equal(r.data.result.unsupported.length, 1);
+  assert.equal(r.data.result.unsupported[0].task, 'local/nope');
+  const st = await wsGet();
+  const rowA = st.queue.find((x) => x.task === a);
+  assert.equal(rowA.origin, 'daemon');
+  assert.equal(rowA.state, 'pending');
+  assert.equal(rowA.description, '原生 A');
+  assert.ok(rowA.logs.some((x) => String(x.msg).includes('n.novelia.cc')), JSON.stringify(rowA.logs));
+  r = await wsPost('/workspace/control', { action: 'add', tasks: [a] });
+  assert.equal(r.data.result.added, 0);
+  assert.equal(r.data.result.existing, 1);
+  r = await wsPost('/workspace/control', { action: 'add', tasks: ['local/only'] });
+  assert.equal(r.status, 400, JSON.stringify(r.data));
+  assert.ok(String(r.data.error).includes('不可执行'), JSON.stringify(r.data));
+});
+await t('控制面 add：top 精确顺序 / 单数 task / 空任务 400 / 混合结果', async () => {
+  store.db.exec('DELETE FROM workspace_jobs; DELETE FROM workspace_ops; DELETE FROM locks;');
+  const a = `web/mock/top-a-${RUN}?level=all`;
+  const b = `web/mock/top-b-${RUN}?level=all`;
+  const c = `web/mock/top-c-${RUN}?level=all`;
+  let r = await wsPost('/workspace/control', { action: 'add', tasks: [a, b, c], top: true, source: 'console' });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(r.data.result.added, 3, JSON.stringify(r.data.result));
+  assert.deepEqual((await wsGet()).queue.slice(0, 3).map((x) => x.task), [a, b, c]);
+
+  store.db.exec('DELETE FROM workspace_jobs; DELETE FROM workspace_ops;');
+  r = await wsPost('/workspace/control', { action: 'add', task: a });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(r.data.result.added, 1);
+
+  r = await wsPost('/workspace/control', { action: 'add', tasks: [] });
+  assert.equal(r.status, 400, JSON.stringify(r.data));
+  assert.match(String(r.data.error), /没有任务/);
+  r = await wsPost('/workspace/control', { action: 'add', tasks: null });
+  assert.equal(r.status, 400, JSON.stringify(r.data));
+  assert.equal((await wsGet()).queue.length, 1, '空请求不能改动队列');
+
+  r = await wsPost('/workspace/control', { action: 'add', tasks: [a, 'local/nope'] });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(r.data.result.added, 0);
+  assert.equal(r.data.result.existing, 1);
+  assert.equal(r.data.result.unsupported.length, 1);
+  store.db.exec('DELETE FROM workspace_jobs; DELETE FROM workspace_ops;');
+});
+await t('控制面 clear-done：site/native 都删，只写 site 的 clear-done op', async () => {
+  store.db.exec('DELETE FROM workspace_jobs; DELETE FROM workspace_ops; DELETE FROM locks;');
+  const site = `web/mock/done-site-${RUN}?level=all`;
+  const native = `web/mock/done-native-${RUN}?level=all`;
+  store.addWorkspaceJob({ task: site, bookKey: 'web:mock/done-site', kind: 'web', origin: 'site', state: 'done', sortOrder: 1 });
+  wsRunner.addTasks([native]);
+  store.updateWorkspaceJob(native, { state: 'done' });
+  const r = await wsPost('/workspace/control', { action: 'clear-done' });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(r.data.result, 2);
+  const st = await wsGet();
+  assert.equal(st.queue.some((x) => x.task === site || x.task === native), false);
+  const ops = store.db.prepare('SELECT kind, task, payloadJson FROM workspace_ops').all();
+  assert.equal(ops.length, 1, JSON.stringify(ops));
+  assert.equal(ops[0].kind, 'clear-done');
+  store.db.exec('DELETE FROM workspace_ops');
+});
+await t('原生任务：快照不覆盖/不墓碑/不产生站点写回', async () => {
+  const native = `web/mock/native-keep-${RUN}?level=all`;
+  const site = `web/mock/native-site-${RUN}?level=all`;
+  await wsPost('/workspace/control', { action: 'add', tasks: [native] });
+  await wsPost('/workspace/snapshot', {
+    readable: true,
+    jobs: [{ task: site, description: 'site', createAt: 40, progress: { finished: 0, total: 2 } }],
+    records: [{ task: native, description: 'site record', createAt: 41, finishAt: 42, progress: { finished: 1, total: 1 } }],
+  });
+  assert.equal(store.getWorkspaceJob(native).state, 'pending', '站点完成记录不能覆盖原生任务');
+  assert.notEqual(store.getWorkspaceJob(native).description, 'site record', '描述也不被快照改');
+  await wsPost('/workspace/snapshot', { readable: true, jobs: [], records: [] });
+  assert.equal(store.getWorkspaceJob(native).state, 'pending', '空快照不墓碑原生任务');
+  assert.equal(store.getWorkspaceJob(site).state, 'ignored');
+  // 站点任务删除写 op；原生任务的所有操作都不写
+  let r = await wsPost('/workspace/control', { action: 'delete', task: site });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.ok((await fetch(`${C}/ping`).then((x) => x.json())).pendingWorkspaceOps >= 1, '站点删除照常写回');
+  store.db.exec('DELETE FROM workspace_ops');
+  r = await wsPost('/workspace/control', { action: 'retry', task: native });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  r = await wsPost('/workspace/control', { action: 'reorder', tasks: [native] });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  let ping = await fetch(`${C}/ping`).then((x) => x.json());
+  assert.equal(ping.pendingWorkspaceOps, 0, '重试/重排不写站点');
+  r = await wsPost('/workspace/control', { action: 'delete', task: native });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal((await fetch(`${C}/ping`).then((x) => x.json())).pendingWorkspaceOps, 0, '删除不写站点');
+  store.db.exec('DELETE FROM workspace_ops');
+});
+await t('书锁 API：/workspace.locks 摘要；clear-lock 需 force；clear-dead-locks 只清死/过期', async () => {
+  const { makeLockHolder } = await imp('book-lock.mjs');
+  store.db.exec('DELETE FROM workspace_jobs; DELETE FROM locks;');
+  const key = `web:mock/lock-${RUN}`;
+  const holder = makeLockHolder('translate');
+  assert.equal(store.acquireLock(key, holder), true);
+  let st = await wsGet();
+  const lock = st.locks.find((x) => x.bookKey === key);
+  assert.ok(lock, JSON.stringify(st.locks));
+  assert.equal(lock.alive, true);
+  assert.equal(lock.current, false);
+  assert.equal(typeof lock.ageMs, 'number');
+  let r = await wsPost('/workspace/control', { action: 'clear-lock', task: key });
+  assert.equal(r.status, 400, '活锁必须 force');
+  assert.ok(String(r.data.error).includes('仍存活'), JSON.stringify(r.data));
+  r = await wsPost('/workspace/control', { action: 'clear-lock', task: key, force: true });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(store.getLock(key), null);
+  // 死 PID 与过期锁
+  const child = spawn(process.execPath, ['-e', 'process.exit(0)']);
+  const deadPid = child.pid;
+  await new Promise((resolve) => child.on('exit', resolve));
+  store.acquireLock(`web:mock/dead-${RUN}`, `daemon:${deadPid}:translate:x`);
+  store.db.prepare('INSERT INTO locks(bookKey, holder, at) VALUES(?, ?, ?)').run(`web:mock/stale-${RUN}`, 'legacy', Date.now() - 16 * 60 * 1000);
+  r = await wsPost('/workspace/control', { action: 'clear-dead-locks' });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.ok(r.data.result.dead >= 1, JSON.stringify(r.data.result));
+  assert.ok(r.data.result.stale >= 1, JSON.stringify(r.data.result));
+  st = await wsGet();
+  assert.equal(st.locks.filter((x) => String(x.bookKey).includes(RUN)).length, 0);
+});
+await t('/workspace.locks 填充态：alive/dead/无 PID/过期/current；clear-lock 边界', async () => {
+  store.db.exec('DELETE FROM workspace_jobs; DELETE FROM locks;');
+  const dead = spawn(process.execPath, ['-e', 'process.exit(0)']);
+  const deadPid = dead.pid;
+  await new Promise((resolve) => dead.on('exit', resolve));
+  const liveKey = `web:mock/live-lock-${RUN}`;
+  const deadKey = `web:mock/dead-lock-${RUN}`;
+  const freshKey = `web:mock/fresh-lock-${RUN}`;
+  const staleKey = `web:mock/stale-lock-${RUN}`;
+  const currentKey = `web:mock/current-lock-${RUN}`;
+  store.acquireLock(liveKey, `daemon:${process.pid}:translate:live`);
+  store.acquireLock(deadKey, `daemon:${deadPid}:translate:dead`);
+  store.db.prepare('INSERT INTO locks(bookKey, holder, at) VALUES(?, ?, ?)').run(freshKey, 'legacy-fresh', Date.now() - 1000);
+  store.db.prepare('INSERT INTO locks(bookKey, holder, at) VALUES(?, ?, ?)').run(staleKey, 'legacy-stale', Date.now() - 16 * 60 * 1000);
+  store.acquireLock(currentKey, `daemon:${process.pid}:translate:cur`);
+  wsRunner.lanes[0].running = true;
+  wsRunner.lanes[0].currentBookKey = currentKey;
+  try {
+    const st = await wsGet();
+    const byKey = new Map(st.locks.map((x) => [x.bookKey, x]));
+    assert.equal(byKey.get(liveKey).alive, true);
+    assert.equal(byKey.get(liveKey).current, false);
+    assert.equal(byKey.get(liveKey).stale, false);
+    assert.equal(byKey.get(deadKey).alive, false);
+    assert.equal(byKey.get(freshKey).alive, null);
+    assert.equal(byKey.get(freshKey).stale, false);
+    assert.equal(byKey.get(staleKey).alive, null);
+    assert.equal(byKey.get(staleKey).stale, true);
+    assert.equal(byKey.get(currentKey).current, true);
+    assert.equal(typeof byKey.get(liveKey).ageMs, 'number');
+  } finally {
+    wsRunner.lanes[0].running = false;
+    wsRunner.lanes[0].currentBookKey = '';
+  }
+
+  let r = await wsPost('/workspace/control', { action: 'clear-lock', task: `web:mock/none-${RUN}` });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(r.data.result.removed, 0);
+  r = await wsPost('/workspace/control', { action: 'clear-lock', task: deadKey });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(store.getLock(deadKey), null, '死 PID 无需 force');
+  r = await wsPost('/workspace/control', { action: 'clear-lock', task: liveKey });
+  assert.equal(r.status, 400, JSON.stringify(r.data));
+  r = await wsPost('/workspace/control', { action: 'clear-lock', task: liveKey, force: true });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(store.getLock(liveKey), null);
+
+  r = await wsPost('/workspace/control', { action: 'clear-dead-locks' });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(r.data.result.dead, 0);
+  assert.equal(r.data.result.stale, 1, JSON.stringify(r.data.result));
+  assert.notEqual(store.getLock(freshKey), null, '新鲜无 PID 锁保留');
+  r = await wsPost('/workspace/control', { action: 'clear-dead-locks' });
+  assert.equal(r.data.result.removed, 0, '干净库返回全 0');
+  store.db.exec('DELETE FROM locks');
+});
+await t('单实例锁：同库第二次获取被拒；释放后可用；死 PID 旧锁自动接管', async () => {
+  const { acquireInstanceLock, instanceLockPath } = await imp('instance-lock.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ntr-instance-'));
+  const db = path.join(dir, 'instance.db');
+  const lockPath = instanceLockPath(db);
+  const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)']);
+  const dead = spawn(process.execPath, ['-e', 'process.exit(0)']);
+  const deadPid = dead.pid;
+  await new Promise((resolve) => dead.on('exit', resolve));
+  try {
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: child.pid, at: Date.now(), dbPath: db, label: 'other' }));
+    assert.throws(() => acquireInstanceLock(db), /另一个 daemon/);
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: deadPid, at: Date.now(), dbPath: db, label: 'dead' }));
+    const taken = acquireInstanceLock(db);
+    assert.equal(JSON.parse(fs.readFileSync(lockPath, 'utf8')).pid, process.pid);
+    taken.release();
+    assert.equal(fs.existsSync(lockPath), false);
+  } finally {
+    try { child.kill(); } catch { }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+await t('/workspace 暴露 auth 摘要；/auth/config 立即保存自动续期开关', async () => {
+  const st = await wsGet();
+  assert.ok(st.auth && st.auth.configured === true, JSON.stringify(st.auth));
+  const r = await wsPost('/auth/config', { autoRefresh: false });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(r.data.auth.autoRefresh, false);
+  const r2 = await wsPost('/auth/config', { autoRefresh: true });
+  assert.equal(r2.data.auth.autoRefresh, true);
+});
+await t('/settings 的 workers 带协议与调度统计（设置页端点卡片用）', async () => {
+  const settings = await fetch(`${C}/settings`).then((r) => r.json());
+  assert.equal(settings.ok, true);
+  const w = (settings.settings.workers || [])[0];
+  assert.ok(w, '有端点');
+  assert.ok(typeof w.protocol === 'string' && w.protocol.length > 0, JSON.stringify(w));
+  assert.ok('translate' in w && 'agent' in w, '带两个调度器的观测：' + JSON.stringify(Object.keys(w)));
+});
+await t('/ui 不缓存；页面含账号块与队列工具条、不含已删的端点折叠', async () => {
+  const res = await fetch(`${C}/ui`);
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('cache-control'), 'no-store', '页面不缓存：' + res.headers.get('cache-control'));
+  const html = await res.text();
+  assert.ok(html.includes('id="auth-block"'), '账号续期块在设置页');
+  assert.ok(html.includes('id="auth-username"') && html.includes('id="auth-password"'), '用户名/密码输入框在');
+  assert.ok(html.includes('id="ws-auth-link"'), '工作区页有账号续期入口');
+  assert.ok(html.includes('id="ws-queue-filter"') && html.includes('id="ws-clear-queue"') && html.includes('id="ws-clear-records"'), '队列筛选/清空按钮在');
+  assert.ok(!html.includes('ws-pool-fold'), '工作区页不再有只读端点折叠');
+  assert.ok(html.includes('id="ws-pool-manage"'), '改为跳设置页端点池');
+  assert.ok(html.includes('id="ws-revive-tombstones"'), '恢复墓碑任务按钮在');
+});
+
+await t('墓碑 origin 守卫：mock/他站 origin 快照不墓碑；清理 API 恢复墓碑行', async () => {
+  store.db.exec('DELETE FROM workspace_jobs; DELETE FROM workspace_ops; DELETE FROM locks;');
+  const siteTask = `web/mock/tomb-site-${RUN}?level=all`;
+  // 站点 origin 快照种进一条 site 行
+  let r = await wsPost('/workspace/snapshot', {
+    origin: 'https://n.novelia.cc', readable: true,
+    jobs: [{ task: siteTask, description: 'site', createAt: 5, progress: { finished: 0, total: 2 } }],
+  });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(r.data.imported, 1, JSON.stringify(r.data));
+  let st = await wsGet();
+  const rowIn = (s) => s.queue.find((x) => x.task === siteTask);
+  assert.equal((rowIn(st) || {}).state, 'pending', JSON.stringify(st.queue));
+  assert.equal(st.tombstones, 0);
+  // mock origin 的空可读快照：只镜像，不打墓碑（2026-10-23 生产事故的形态）
+  r = await wsPost('/workspace/snapshot', { origin: 'http://127.0.0.1:8788', readable: true, jobs: [], records: [] });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(r.data.tombstoneSkipped, true, JSON.stringify(r.data));
+  st = await wsGet();
+  assert.equal((rowIn(st) || {}).state, 'pending', 'mock origin 不墓碑');
+  assert.equal(st.tombstones, 0);
+  // 他站 origin 同样拒绝
+  r = await wsPost('/workspace/snapshot', { origin: 'https://mirror.example.com', readable: true, jobs: [], records: [] });
+  assert.equal(r.data.tombstoneSkipped, true, JSON.stringify(r.data));
+  // 空 origin（旧调用路径）保持旧行为：可以墓碑
+  await wsPost('/workspace/snapshot', { readable: true, jobs: [], records: [] });
+  st = await wsGet();
+  assert.equal((rowIn(st) || {}).state, 'ignored', JSON.stringify(st.queue));
+  assert.equal(st.tombstones, 1, '墓碑计数');
+  // 清理 API：恢复为待处理、保留进度、计数归零
+  const rv = await wsPost('/workspace/control', { action: 'revive-tombstones' });
+  assert.equal(rv.status, 200, JSON.stringify(rv.data));
+  assert.equal(rv.data.result.revived, 1, JSON.stringify(rv.data.result));
+  assert.equal(rv.data.result.tombstones, 0, JSON.stringify(rv.data.result));
+  const row = store.getWorkspaceJob(siteTask);
+  assert.equal(row.state, 'pending', '墓碑行已恢复');
+  assert.equal(row.error, '');
+  assert.equal(row.siteProgress.total, 2, '站点进度保留');
+  // 无墓碑时幂等
+  const rv2 = await wsPost('/workspace/control', { action: 'revive-tombstones' });
+  assert.equal(rv2.data.result.revived, 0, JSON.stringify(rv2.data.result));
+  store.db.exec('DELETE FROM workspace_jobs');
+});
+await t('模式化导入（HTTP）：request mode 置一次性标记；补抓一次后回落正常语义；非法 mode 400', async () => {
+  store.db.exec('DELETE FROM workspace_jobs; DELETE FROM workspace_ops; DELETE FROM locks;');
+  const t1 = `web/mock/mode-a-${RUN}?level=all`;
+  const t2 = `web/mock/mode-b-${RUN}?level=all`;
+  // 非法 mode → 400
+  let r = await wsPost('/workspace/request', { mode: 'nope' });
+  assert.equal(r.status, 400, JSON.stringify(r.data));
+  // 先种一条已有站点行（种数据的快照必须在 request 置位「之前」，否则会把一次性标记消费掉）
+  await wsPost('/workspace/snapshot', {
+    origin: 'https://n.novelia.cc', readable: true, auto: false,
+    jobs: [{ task: t1, description: '已有', createAt: 1, progress: { finished: 1, total: 3 } }],
+  });
+  // 置位补抓：request 成功 + pendingWorkspace 置位（/ping 探得到）
+  r = await wsPost('/workspace/request', { mode: 'additive' });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(r.data.mode, 'additive', JSON.stringify(r.data));
+  const ping = await fetch(`${C}/ping`).then((x) => x.json());
+  assert.equal(ping.pendingWorkspace, true, JSON.stringify(ping));
+  r = await wsPost('/workspace/snapshot', {
+    origin: 'https://n.novelia.cc', readable: true, auto: false,
+    jobs: [
+      { task: t1, description: '已有（站点侧进度变了）', createAt: 1, progress: { finished: 2, total: 3 } },
+      { task: t2, description: '新任务', createAt: 8, progress: { finished: 0, total: 2 } },
+    ],
+  });
+  assert.equal(r.data.additive, true, JSON.stringify(r.data));
+  assert.equal(r.data.imported, 1, JSON.stringify(r.data));
+  assert.equal(r.data.skippedExisting, 1, JSON.stringify(r.data));
+  const row1 = store.getWorkspaceJob(t1);
+  assert.equal(row1.state, 'pending', JSON.stringify(row1));
+  assert.equal(row1.siteProgress.finished, 1, '已有行站点进度不动');
+  assert.notEqual(row1.description, '已有（站点侧进度变了）', '描述不覆盖');
+  assert.equal(store.getWorkspaceJob(t2).state, 'pending');
+  // 一次性：第二份快照回落正常语义（会把 pending 行按站点进度标 done）
+  r = await wsPost('/workspace/snapshot', {
+    origin: 'https://n.novelia.cc', readable: true, auto: true,
+    jobs: [{ task: t1, description: '已有', createAt: 1, finishAt: 77, progress: { finished: 3, total: 3 } }],
+  });
+  assert.notEqual(r.data.additive, true, JSON.stringify(r.data));
+  assert.equal(store.getWorkspaceJob(t1).state, 'done', JSON.stringify(r.data));
+  // mock 页面应答的不可读快照不消费标记（再置位、推不可读、再推可信才消费）
+  await wsPost('/workspace/request', { mode: 'additive' });
+  r = await wsPost('/workspace/snapshot', { readable: false, jobs: [] });
+  assert.notEqual(r.data.additive, true, JSON.stringify(r.data));
+  assert.equal(Number(store.getConfig('workspaceModesOnce').additive) > 0, true, '不可读不消费');
+  r = await wsPost('/workspace/snapshot', { origin: 'https://n.novelia.cc', readable: true, jobs: [{ task: `web/mock/mode-c-${RUN}?level=all`, description: 'c', createAt: 12, progress: {} }] });
+  assert.equal(r.data.additive, true, JSON.stringify(r.data));
+  assert.deepEqual(store.getConfig('workspaceModesOnce'), {}, JSON.stringify(store.getConfig('workspaceModesOnce')));
+  store.db.exec('DELETE FROM workspace_jobs');
+});
+await t('站点已完成：daemon 待处理行标 done（不自动开跑）', async () => {
+  await wsPost('/workspace/snapshot', { readable: true, jobs: [{ task: WS_TASK, description: 'web sync', createAt: 5, progress: { finished: 0, total: 4 } }] });
+  assert.equal(store.getWorkspaceJob(WS_TASK).state, 'pending');
+  const r = await wsPost('/workspace/snapshot', { readable: true, jobs: [{ task: WS_TASK, description: 'web sync', createAt: 5, finishAt: 9, progress: { finished: 4, total: 4 } }] });
+  assert.equal(r.data.finished, 1, JSON.stringify(r.data));
+  assert.equal(store.getWorkspaceJob(WS_TASK).state, 'done');
+  assert.equal(wsRunner.running, false, '同步完成不会自动开跑');
+});
+await t('写回操作：pendingWorkspaceOps → claim → ack 失败 → ops/retry → 再 claim', async () => {
+  store.db.exec('DELETE FROM workspace_ops');
+  await wsPost('/workspace/snapshot', { readable: true, jobs: [{ task: 'web/mock/ws-ops', description: 'ops', createAt: 30, progress: { finished: 0, total: 2 } }] });
+  store.updateWorkspaceJob('web/mock/ws-ops', { state: 'failed', error: 'x' });
+  await wsPost('/workspace/control', { action: 'retry', task: 'web/mock/ws-ops' });
+  let ping = await fetch(`${C}/ping`).then((r) => r.json());
+  assert.equal(ping.pendingWorkspaceOps, 1, JSON.stringify(ping));
+  let claim = await wsPost('/workspace/ops/claim', { claimId: 'tm-test-1', limit: 10 });
+  assert.equal(claim.status, 200, JSON.stringify(claim.data));
+  assert.equal(claim.data.ops.length, 1, JSON.stringify(claim.data));
+  assert.equal(claim.data.ops[0].kind, 'retry');
+  assert.equal(claim.data.ops[0].task, 'web/mock/ws-ops');
+  ping = await fetch(`${C}/ping`).then((r) => r.json());
+  assert.equal(ping.pendingWorkspaceOps, 0, 'inflight 不再计入 pending');
+  let ack = await wsPost('/workspace/ops/ack', { claimId: 'tm-test-1', results: [{ id: claim.data.ops[0].id, ok: false, error: '站点写入失败' }] });
+  assert.equal(ack.status, 200, JSON.stringify(ack.data));
+  assert.equal(ack.data.failed, 1);
+  let st = await wsGet();
+  assert.equal(st.ops.failed, 1);
+  assert.equal(st.ops.lastError, '站点写入失败');
+  const retry = await wsPost('/workspace/ops/retry', {});
+  assert.equal(retry.status, 200, JSON.stringify(retry.data));
+  assert.equal(retry.data.retried, 1);
+  claim = await wsPost('/workspace/ops/claim', { claimId: 'tm-test-2', limit: 10 });
+  assert.equal(claim.data.ops.length, 1);
+  ack = await wsPost('/workspace/ops/ack', { claimId: 'tm-test-2', results: [{ id: claim.data.ops[0].id, ok: true }] });
+  assert.equal(ack.data.applied, 1);
+  st = await wsGet();
+  assert.equal(st.ops.pending + st.ops.inflight + st.ops.failed, 0);
+  await wsPost('/workspace/control', { action: 'delete', task: 'web/mock/ws-ops' });
+  claim = await wsPost('/workspace/ops/claim', { claimId: 'tm-test-3', limit: 10 });
+  await wsPost('/workspace/ops/ack', { claimId: 'tm-test-3', results: (claim.data.ops || []).map((x) => ({ id: x.id, ok: true })) });
+  assert.equal((await wsPost('/workspace/ops/ack', { claimId: '', results: [] })).status, 400);
+});
+await t('站点账号：/auth/status、登录成功/失败、立即刷新、清除；/auth 推送走优先级钩子', async () => {
+  let st = await fetch(`${C}/auth/status`).then((r) => r.json());
+  assert.equal(st.ok, true);
+  assert.equal(st.auth.username, 'alice');
+  assert.ok(!JSON.stringify(st).includes('passwordEnc'), '状态不含密文');
+  let r = await wsPost('/auth/login', { username: 'alice', password: 'bad' });
+  assert.equal(r.status, 400, JSON.stringify(r.data));
+  assert.match(r.data.error, /401/);
+  r = await wsPost('/auth/login', { username: 'alice', password: 'good' });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.ok(r.data.tokenExp > 0);
+  r = await wsPost('/auth/login', { username: '', password: 'x' });
+  assert.equal(r.status, 400);
+  r = await wsPost('/auth/refresh', {});
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  r = await wsPost('/auth/clear', {});
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(authState.cleared, true);
+  await wsPost('/auth', { token: 'earlier-token' });
+  await wsPost('/auth', { token: 'later-token' });
+  assert.deepEqual(authState.pushed.slice(-2), ['earlier-token', 'later-token']);
+  const settings = await fetch(`${C}/settings`).then((r) => r.json());
+  assert.equal(settings.settings.auth.username, 'alice');
+  assert.ok(settings.settings.crawler && settings.settings.crawler.transport, 'settings 暴露爬虫状态');
+});
+await t('浏览器爬虫：/crawler/status、配置/重新加载、坏传输 400', async () => {
+  let st = await fetch(`${C}/crawler/status`).then((r) => r.json());
+  assert.equal(st.ok, true);
+  assert.equal(st.crawler.loaded, false);
+  assert.ok(st.bridge && typeof st.bridge.connected === 'boolean');
+  let r = await wsPost('/crawler/config', { modulePath: 'C:/fake/crawler.js', transport: 'browser' });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(r.data.crawler.loaded, true);
+  assert.equal(r.data.crawler.transport, 'browser');
+  r = await wsPost('/crawler/config', { transport: 'bad' });
+  assert.equal(r.status, 400, JSON.stringify(r.data));
+  r = await wsPost('/crawler/reload', {});
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  r = await wsPost('/crawler/config', { modulePath: '', transport: 'direct' });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+});
+await t('Addon 桥：hello 标记在线；next 取队列 → result 回填 Response；非白名单拒绝', async () => {
+  let r = await wsPost('/browser/hello', { version: '1.9.3' });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(r.data.bridge.connected, true);
+  const ping = await fetch(`${C}/ping`).then((x) => x.json());
+  assert.equal(ping.browserBridgeActive, false);
+  const nextRes = fetch(`${C}/browser/next?wait=5000`).then((x) => x.json());
+  const pending = browserBridge.request({ url: 'https://syosetu.com/test/1', method: 'GET', headers: { 'x-test': '1' }, transport: 'fetch' });
+  const next = await nextRes;
+  assert.equal(next.ok, true, JSON.stringify(next));
+  assert.equal(next.request.url, 'https://syosetu.com/test/1');
+  const body = Buffer.from('hello bridge').toString('base64');
+  r = await wsPost('/browser/result', { id: next.request.id, status: 200, headers: { 'content-type': 'text/plain' }, bodyB64: body });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  const response = await pending;
+  assert.equal(response.status, 200);
+  assert.equal(await response.text(), 'hello bridge');
+  await assert.rejects(() => browserBridge.request({ url: 'https://evil.example/x', method: 'GET' }), /不允许/);
+  const empty = await fetch(`${C}/browser/next?wait=20`);
+  assert.equal(empty.status, 204, '无请求时长轮询返回 204');
+  r = await wsPost('/browser/result', { id: 'missing', status: 200 });
+  assert.equal(r.status, 400, JSON.stringify(r.data));
+});
+await t('Addon 桥：204/304 空响应可回填（HEAD/条件请求）', async () => {
+  for (const status of [204, 304]) {
+    const pending = browserBridge.request({ url: 'https://syosetu.com/head/1', method: 'HEAD', transport: 'fetch' });
+    const item = await browserBridge.next(1000);
+    assert.ok(item && item.method === 'HEAD', JSON.stringify(item));
+    browserBridge.resolve({ id: item.id, status, headers: {}, bodyB64: '' });
+    const res = await pending;
+    assert.equal(res.status, status);
+    assert.equal(await res.text(), '');
+  }
+});
+await t('/ui：GPT 工作区页与控制按钮存在；内嵌脚本可解析', async () => {
+  const html = await fetch(`${C}/ui`).then((r) => r.text());
+  assert.ok(html.includes('tab-workspace'));
+  assert.ok(html.includes('id="ws-lane-a"') && html.includes('id="ws-lane-b"'), '两张完整端点卡');
+  assert.ok(html.includes('id="ws-start-a"') && html.includes('id="ws-start-b"') && html.includes('id="ws-pause-a"') && html.includes('id="ws-pause-b"'), '两端点各自启停');
+  assert.ok(html.includes('id="ws-current-a"') && html.includes('id="ws-current-b"'), '两端点各自当前任务');
+  assert.ok(!html.includes('id="ws-confirm"'), '不再要求勾选停止站点 worker');
+  assert.ok(html.includes('共享 FIFO · 最多 2 个运行'), '队列说明');
+  assert.ok(html.includes('id="ws-queue"') && html.includes('id="ws-mirror"'));
+  assert.ok(html.includes('id="ws-seglines"'), '每段行数输入');
+  assert.ok(html.includes('id="ws-job-log"') && html.includes('id="ws-ops-info"') && html.includes('id="ws-crawler-info"'), '日志/写回/爬虫状态');
+  // 端点池已并入设置页：工作区页只留跳转按钮，不再有只读折叠卡
+  assert.ok(!html.includes('id="ws-pool-fold"'), '工作区页不再有只读端点折叠');
+  assert.ok(html.includes('id="ws-pool-manage"'), '工作区页保留跳设置页的入口');
+  // 队列工具条：筛选 / 清空 / 全量条数（不再分页）
+  assert.ok(html.includes('id="ws-queue-filter"') && html.includes('id="ws-queue-info"'), '队列筛选与条数');
+  assert.ok(!html.includes('id="ws-queue-prev"') && !html.includes('id="ws-queue-next"'), '不再有上一页/下一页');
+  assert.ok(html.includes('id="ws-add-tasks"') && html.includes('id="ws-add-submit"') && html.includes('id="ws-add-top"'), 'daemon 原生任务表单');
+  assert.ok(html.includes('data-force="1"') && html.includes('data-ws-act="clear-lock"'), '运行锁强制清理按钮');
+  assert.ok(html.includes("'daemon 原生'") && html.includes("'站点'"), '队列来源标签');
+  assert.ok(html.includes('从 n.novelia.cc 的 NTR ToolBox'), '页面提示浏览器入口');
+  assert.ok(html.includes('<option value="daemon">'), '队列筛选含仅 Daemon 原生');
+  assert.ok(html.includes('id="ws-locks"') && html.includes('id="ws-clear-dead-locks"'), '运行锁面板');
+  assert.ok(html.includes('id="ws-clear-queue"') && html.includes('id="ws-clear-records"'), '清空队列/完成记录');
+  assert.ok(html.includes('id="ws-mirror-fold"') && html.includes('id="ws-mirror-details"'), '站点快照默认折叠容器');
+  const mirrorDetailsTag = (html.match(/<details[^>]*id="ws-mirror-details"[^>]*>/) || [''])[0];
+  assert.ok(mirrorDetailsTag && !/\bopen\b/.test(mirrorDetailsTag), '站点快照默认收起');
+  assert.ok(!html.includes('读写双向'), '不再把快照说成读写双向');
+  assert.ok(html.includes('站点快照（workspace-gpt）'), '站点快照标题');
+  assert.ok(html.includes('id="ws-mirror-age"'), '快照推送时间占位');
+  const script = html.split('<script>')[1].split('</script>')[0];
+  new Function(script);
+});
+await t('/ui：端点池 + 翻译/Agent/工作区三个端点下拉；端点编辑与测试都在设置页', async () => {
+  const html = await fetch(`${C}/ui`).then((r) => r.text());
+  assert.ok(html.includes('id="pool-list"') && html.includes('id="bulk-models"') && html.includes('id="pool-save"'), '端点池区块');
+  assert.ok(html.includes('端点池') && !html.includes('翻译器池'), '池的标题改叫端点池');
+  assert.ok(html.includes('id="llm-worker"') && html.includes('id="ag-worker"') && html.includes('id="ws-worker"'), '三个端点下拉');
+  assert.ok(html.includes('id="ws-worker2"') && html.includes('id="ws-prevcount"') && html.includes('id="ws-nextcount"'), '工作区并行端点与前后文段数输入');
+  assert.ok(!html.includes("mkSel('role'") && !html.includes('用途：'), '端点卡片不再有用途下拉');
+  assert.ok(!html.includes('id="pool-tl"') && !html.includes('id="pool-ag"'), '旧的两个池字段集应已删除');
+  assert.ok(!html.includes('id="ag-clear"'), '「清空助手池」按钮应已删除');
+  assert.ok(html.includes('id="ws-pool"') === false, '工作区页不再有只读端点卡片容器');
+  assert.ok(html.includes('/workspace/test-worker'), '设置页端点卡片有测试能力');
+  assert.ok(html.includes('端点池（设置）'), '提供跳设置页的入口');
+  const script = html.split('<script>')[1].split('</script>')[0];
+  new Function(script);
+});
+await t('/workspace：返回端点池与当前选择；工作区端点覆盖可保存/清空；test-worker 可测停用端点', async () => {
+  const savedPool = [
+    store.getConfig('workers'), store.getConfig('workerOff'),
+    store.getConfig('llm'), store.getConfig('agent'), store.getConfig('workspace'),
+  ];
+  store.setConfig('workers', [
+    { id: 'ws-t0', model: 'mock-glossary-1', endpoint: `${MOCK}/v1`, key: 'ws-key-1111', concurrency: 1, profile: { id: 'anthropic', values: {} } },
+    { id: 'ws-t1', model: 'mock-glossary-1', endpoint: `${MOCK}/v1`, key: 'ws-key-2222', concurrency: 1, profile: { id: '', values: {} } },
+  ]);
+  store.setConfig('workerOff', { 'ws-t1': true });
+  store.setConfig('llm', { ...(store.getConfig('llm') || {}), workerId: 'ws-t0' });
+  store.setConfig('agent', { ...(store.getConfig('agent') || {}), llm: { ...((store.getConfig('agent') || {}).llm || {}), workerId: 'ws-t0' } });
+  store.setConfig('workspace', { ...(store.getConfig('workspace') || {}), workerId: '' });
+  try {
+    const st = await wsGet();
+    assert.equal(st.pool.length, 2, JSON.stringify(st.pool));
+    const byId = Object.fromEntries(st.pool.map((w) => [w.id, w]));
+    assert.equal(byId['ws-t0'].protocol, 'anthropic-messages', '卡片带接口格式');
+    assert.equal(byId['ws-t0'].off, false);
+    assert.equal(byId['ws-t1'].off, true);
+    assert.equal('role' in byId['ws-t0'], false, '不再返回 role');
+    assert.deepEqual(st.selection, { translate: 'ws-t0', agent: 'ws-t0', workspace: 'ws-t0', workspaceOverride: '' }, JSON.stringify(st.selection));
+    assert.ok(byId['ws-t1'].key.includes('…'), 'key 掩码：' + byId['ws-t1'].key);
+    assert.ok(!JSON.stringify(st.pool).includes('ws-key-1111'), '明文 key 不外泄');
+    // 工作区端点覆盖：保存 → 回读；空串 = 跟随翻译；停用/不存在 → 400
+    const set = await wsPost('/workspace/config', { workerId: 'ws-t0' });
+    assert.equal(set.data.ok, true, JSON.stringify(set.data));
+    let after = await wsGet();
+    assert.equal(after.config.workerId, 'ws-t0');
+    assert.equal(after.selection.workspaceOverride, 'ws-t0');
+    await wsPost('/workspace/config', { workerId: '' });
+    after = await wsGet();
+    assert.equal(after.config.workerId, '');
+    assert.equal(after.selection.workspaceOverride, '');
+    const bad = await wsPost('/workspace/config', { workerId: 'ws-t1' });
+    assert.equal(bad.status, 400, '停用端点不能作为工作区覆盖：' + JSON.stringify(bad));
+    const ghost = await wsPost('/workspace/config', { workerId: '不存在' });
+    assert.equal(ghost.status, 400);
+    const r = await wsPost('/workspace/test-worker', { id: 'ws-t0' });
+    assert.equal(r.data.ok, true, JSON.stringify(r.data));
+    assert.equal(r.data.protocol, 'anthropic-messages');
+    assert.equal(typeof r.data.latencyMs, 'number');
+    const off = await wsPost('/workspace/test-worker', { id: 'ws-t1' });
+    assert.equal(off.data.ok, true, '停用的端点也能测：' + JSON.stringify(off.data));
+    const miss = await wsPost('/workspace/test-worker', { id: '不存在' });
+    assert.equal(miss.status, 404, String(miss.status));
+    // 并行端点：必须在池里、不同于主端点；启用时把 maxInFlight 1→2
+    store.setConfig('workerOff', {});
+    store.setConfig('llm', { ...(store.getConfig('llm') || {}), workerId: 'ws-t0', maxInFlight: 1 });
+    await wsPost('/workspace/config', { workerId: 'ws-t0' });
+    const same = await wsPost('/workspace/config', { secondaryWorkerId: 'ws-t0' });
+    assert.equal(same.status, 400, '并行端点不能与主端点相同：' + JSON.stringify(same));
+    const ghost2 = await wsPost('/workspace/config', { secondaryWorkerId: '不存在' });
+    assert.equal(ghost2.status, 400, '并行端点必须在池里');
+    const par = await wsPost('/workspace/config', { secondaryWorkerId: 'ws-t1' });
+    assert.equal(par.data.ok, true, JSON.stringify(par.data));
+    assert.equal(par.data.config.secondaryWorkerId, 'ws-t1');
+    assert.deepEqual(par.data.llmAdjusted, { from: 1, to: 2 });
+    assert.equal(store.getConfig('llm').maxInFlight, 2, '并发上限自动提到 2');
+    const st2 = await wsGet();
+    assert.equal(st2.config.secondaryWorkerId, 'ws-t1');
+    const collide = await wsPost('/workspace/config', { workerId: 'ws-t1' });
+    assert.equal(collide.status, 400, '端点 1 也不能改成与端点 2 相同：' + JSON.stringify(collide));
+    assert.equal(wsRunner.getConfig().workerId, 'ws-t0', '冲突时保存不生效');
+    await wsPost('/workspace/config', { secondaryWorkerId: '' });
+    assert.equal(wsRunner.getConfig().secondaryWorkerId, '');
+    // 停用并行端点后由 sanitizeSelections 清空
+    await wsPost('/workspace/config', { secondaryWorkerId: 'ws-t1' });
+    store.setConfig('workerOff', { 'ws-t1': true });
+    await wsPost('/workspace/config', { autoImport: true });
+    assert.equal(wsRunner.getConfig().secondaryWorkerId, '', '端点停用后自动清空并行端点');
+    // 未显式设置 maxInFlight 时默认也是 1：同样要提到 2
+    await wsPost('/workspace/config', { secondaryWorkerId: '' });
+    store.setConfig('workerOff', {});
+    store.setConfig('llm', { workerId: 'ws-t0' });
+    const parDefault = await wsPost('/workspace/config', { secondaryWorkerId: 'ws-t1' });
+    assert.equal(parDefault.data.ok, true, JSON.stringify(parDefault.data));
+    assert.deepEqual(parDefault.data.llmAdjusted, { from: 1, to: 2 }, '默认 1 也要提到 2');
+    assert.equal(store.getConfig('llm').maxInFlight, 2);
+  } finally {
+    store.setConfig('workers', savedPool[0]);
+    store.setConfig('workerOff', savedPool[1]);
+    store.setConfig('llm', savedPool[2]);
+    store.setConfig('agent', savedPool[3]);
+    store.setConfig('workspace', savedPool[4]);
+  }
+});
+await t('/workspace/control：lane 校验；端点 2 未配置时 start lane 1 → 409', async () => {
+  await wsPost('/workspace/config', { secondaryWorkerId: '' });
+  for (const row of store.listWorkspaceJobs()) if (row.state !== 'running') store.deleteWorkspaceJob(row.task);
+  const bad = await wsPost('/workspace/control', { action: 'start', lane: 9 });
+  assert.equal(bad.status, 400, JSON.stringify(bad));
+  const badText = await wsPost('/workspace/control', { action: 'pause', lane: 'x' });
+  assert.equal(badText.status, 400, JSON.stringify(badText));
+  const laneB = await wsPost('/workspace/control', { action: 'start', lane: 1 });
+  assert.equal(laneB.status, 409, JSON.stringify(laneB));
+  const laneA = await wsPost('/workspace/control', { action: 'start', lane: 0 });
+  assert.equal(laneA.status, 200, JSON.stringify(laneA));
+  await new Promise((r) => setTimeout(r, 100));
+  const st = await wsGet();
+  assert.equal(st.lanes[0].configured, true);
+  assert.equal(st.lanes[0].running, false, '空队列启动后立即回到空闲');
+});
+await t('清理工作区测试数据', () => {
+  for (const row of store.listWorkspaceJobs()) store.deleteWorkspaceJob(row.task);
+  store.setConfig('workspace', null);
+  store.setConfig('workspaceSnapshot', null);
+  store.setConfig('workspaceRequest', null);
+  store.setConfig('workspaceLastImport', null);
+  assert.equal(store.listWorkspaceJobs().length, 0);
+});
+await t('/settings/rename-worker：选择键与停用态原子迁移；重名/缺端点拒改', async () => {
+  const saved = [
+    store.getConfig('workers'), store.getConfig('workerOff'),
+    store.getConfig('llm'), store.getConfig('agent'), store.getConfig('workspace'),
+  ];
+  store.setConfig('workers', [
+    { id: 'rn-a', model: 'mock-glossary-1', endpoint: `${MOCK}/v1`, key: 'rn-key-a', concurrency: 1, profile: { id: '', values: {} } },
+    { id: 'rn-b', model: 'mock-glossary-1', endpoint: `${MOCK}/v1`, key: 'rn-key-b', concurrency: 1, profile: { id: '', values: {} } },
+  ]);
+  store.setConfig('workerOff', { 'rn-b': true });
+  store.setConfig('llm', { ...(store.getConfig('llm') || {}), workerId: 'rn-a' });
+  store.setConfig('agent', { ...(store.getConfig('agent') || {}), llm: { ...((store.getConfig('agent') || {}).llm || {}), workerId: 'rn-a' } });
+  store.setConfig('workspace', { ...(store.getConfig('workspace') || {}), workerId: 'rn-a', secondaryWorkerId: '' });
+  try {
+    const dup = await wsPost('/settings/rename-worker', { from: 'rn-a', to: 'rn-b' });
+    assert.equal(dup.status, 409, JSON.stringify(dup));
+    const miss = await wsPost('/settings/rename-worker', { from: '不存在', to: 'x' });
+    assert.equal(miss.status, 404, String(miss.status));
+    const empty = await wsPost('/settings/rename-worker', { from: 'rn-a', to: '' });
+    assert.equal(empty.status, 400, JSON.stringify(empty));
+    const same = await wsPost('/settings/rename-worker', { from: 'rn-a', to: 'rn-a' });
+    assert.equal(same.status, 200, JSON.stringify(same));
+    assert.equal(store.getConfig('workers')[0].id, 'rn-a', '同名改名不写库');
+    const ok = await wsPost('/settings/rename-worker', { from: 'rn-b', to: 'rn-b2' });
+    assert.equal(ok.status, 200, JSON.stringify(ok));
+    assert.deepEqual(store.getConfig('workers').map((w) => w.id), ['rn-a', 'rn-b2']);
+    assert.equal(store.getConfig('workerOff')['rn-b'], undefined, '旧停用键已移除');
+    assert.equal(store.getConfig('workerOff')['rn-b2'], true, '停用态跟到新名');
+    assert.equal(store.getConfig('llm').workerId, 'rn-a', '无关选择不动');
+    assert.equal(((store.getConfig('agent') || {}).llm || {}).workerId, 'rn-a', 'Agent 选择仍是 rn-a（rn-b 已停用、未指向它）');
+    const ok2 = await wsPost('/settings/rename-worker', { from: 'rn-a', to: 'rn-main' });
+    assert.equal(ok2.status, 200, JSON.stringify(ok2));
+    assert.equal(store.getConfig('llm').workerId, 'rn-main', '翻译选择迁移');
+    assert.equal(((store.getConfig('agent') || {}).llm || {}).workerId, 'rn-main', 'Agent 选择迁移');
+    assert.equal((store.getConfig('workspace') || {}).workerId, 'rn-main', '工作区覆盖迁移');
+    assert.deepEqual(ok2.data.selection, { translate: 'rn-main', agent: 'rn-main', workspace: 'rn-main', workspaceOverride: 'rn-main' }, JSON.stringify(ok2.data.selection));
+  } finally {
+    store.setConfig('workers', saved[0]);
+    store.setConfig('workerOff', saved[1]);
+    store.setConfig('llm', saved[2]);
+    store.setConfig('agent', saved[3]);
+    store.setConfig('workspace', saved[4]);
+  }
+});
+await t('/workspace/test-worker：内联 worker（未保存端点）可直测；缺端点 404', async () => {
+  const inline = await wsPost('/workspace/test-worker', {
+    worker: { id: '', model: 'mock-glossary-1', endpoint: `${MOCK}/v1`, key: 'inline-key', profile: { id: '', values: {} } },
+  });
+  assert.equal(inline.status, 200, JSON.stringify(inline));
+  assert.equal(inline.data.ok, true, JSON.stringify(inline.data));
+  assert.equal(inline.data.unsaved, true);
+  const bad = await wsPost('/workspace/test-worker', { worker: { id: '', model: 'm', endpoint: '' } });
+  assert.equal(bad.status, 404, JSON.stringify(bad));
+});
+await t('/workspace/control stop-after-book：未运行 409；lane 校验沿用', async () => {
+  const none = await wsPost('/workspace/control', { action: 'stop-after-book', lane: 0 });
+  assert.equal(none.status, 409, JSON.stringify(none));
+  const badLane = await wsPost('/workspace/control', { action: 'stop-after-book', lane: 5 });
+  assert.equal(badLane.status, 400, JSON.stringify(badLane));
 });
 await t('跨域白名单：内置默认保留 + serve.origins 附加生效', async () => {
   // 未配置附加条目：其它 origin 的 POST 403
@@ -1813,7 +3026,7 @@ await t('serve 端口持久化：config.serve.port + .serve-port 落盘（子进
   assert.ok(ready, 'daemon 应起在 config.serve.port=7371');
   assert.equal(portOnDisk, 7371, '.serve-port 已写实际端口');
 });
-await t('清理：连接配置服务器', () => { connServer.close(); });
+await t('清理：连接配置服务器', () => { browserBridge.close(); connServer.close(); });
 
 const { UI_HTML, renderMarkdown } = await imp('ui.mjs');
 console.log('== LG 导入 GUI：/lg/export、/lg/upload、/lg/verify、/run lg-import ==');
@@ -2038,6 +3251,203 @@ await t('/run lg-readback：本地某章被改 → 只报该章不一致（带�
   assert.equal(item.stats.mismatches[0].chapterId, 't1');
   assert.ok(item.stats.mismatches[0].first && /走样/.test(item.stats.mismatches[0].first.local), JSON.stringify(item.stats.mismatches[0]));
 });
+
+// ---- EPUB 译文导入（GUI）：/lg/upload(.epub base64) → /lg/verify 自动生成契约 txt+manifest → /run lg-import ----
+// mock 书 t1=6 段 / t2=4 段 / t3=2 段；EPUB 译文与 mock 原文同主题、行文不同（模拟「人翻/别的引擎出的 EPUB」）
+const epubChapterXhtml = (title, paras) => `<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml"><head><title>${title}</title></head>
+<body><h1>${title}</h1>${paras.map((p) => `<p>${p}</p>`).join('')}</body></html>`;
+const buildTestEpub = (chapters) => {
+  const crcTable = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1); t[n] = c >>> 0; } return t; })();
+  const crc32 = (buf) => { let c = 0xffffffff; for (const b of buf) c = crcTable[(c ^ b) & 0xff] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
+  const entries = [];
+  const container = `<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`;
+  const manifest = chapters.map((_, i) => `<item id="c${i + 1}" href="Text/ch${String(i + 1).padStart(3, '0')}.xhtml" media-type="application/xhtml+xml"/>`).join('');
+  const spine = chapters.map((_, i) => `<itemref idref="c${i + 1}"/>`).join('');
+  const opf = `<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>EPUB 测试书</dc:title></metadata><manifest>${manifest}</manifest><spine>${spine}</spine></package>`;
+  entries.push({ name: 'mimetype', data: Buffer.from('application/epub+zip') });
+  chapters.forEach((ch, i) => entries.push({ name: `OEBPS/Text/ch${String(i + 1).padStart(3, '0')}.xhtml`, data: Buffer.from(epubChapterXhtml(ch.title, ch.paragraphs), 'utf8') }));
+  entries.push({ name: 'OEBPS/content.opf', data: Buffer.from(opf, 'utf8') });
+  entries.push({ name: 'META-INF/container.xml', data: Buffer.from(container, 'utf8') });
+  const locals = []; const central = []; let off = 0;
+  for (const e of entries) {
+    const nameBuf = Buffer.from(e.name, 'utf8');
+    const crc = crc32(e.data);
+    const lfh = Buffer.alloc(30); lfh.writeUInt32LE(0x04034b50, 0); lfh.writeUInt16LE(20, 4); lfh.writeUInt32LE(crc, 14); lfh.writeUInt32LE(e.data.length, 18); lfh.writeUInt32LE(e.data.length, 22); lfh.writeUInt16LE(nameBuf.length, 26);
+    locals.push(lfh, nameBuf, e.data);
+    const cen = Buffer.alloc(46); cen.writeUInt32LE(0x02014b50, 0); cen.writeUInt16LE(20, 4); cen.writeUInt16LE(20, 6); cen.writeUInt32LE(crc, 16); cen.writeUInt32LE(e.data.length, 20); cen.writeUInt32LE(e.data.length, 24); cen.writeUInt16LE(nameBuf.length, 28); cen.writeUInt32LE(off, 42);
+    central.push(cen, nameBuf);
+    off += 30 + nameBuf.length + e.data.length;
+  }
+  const cenBuf = Buffer.concat(central);
+  const eocd = Buffer.alloc(22); eocd.writeUInt32LE(0x06054b50, 0); eocd.writeUInt16LE(entries.length, 8); eocd.writeUInt16LE(entries.length, 10); eocd.writeUInt32LE(cenBuf.length, 12); eocd.writeUInt32LE(off, 16);
+  return Buffer.concat([...locals, cenBuf, eocd]);
+};
+const EPUB_BOOK = `mock-trans-epub-${RUN}`;
+store.upsertBook({ key: `web:mock/${EPUB_BOOK}`, kind: 'web', providerId: 'mock', novelId: EPUB_BOOK, origin: MOCK, title: 'EPUB 导入测试' });
+// 桥接夹具：mock 的 chapter-task 只有「已提交过译文」才回 oldParagraphZh——先直接上传一版旧译
+// （行文与 EPUB 译文相近但不相同，模拟「站点上已有别的引擎的译文」）
+await t('种桥接：给 mock 书逐章上传一版旧译（供 EPUB 对齐当桥）', async () => {
+  const book = store.getBook(`web:mock/${EPUB_BOOK}`);
+  const client = makeClient(book);
+  for (const [ch, n] of [['t1', 6], ['t2', 4], ['t3', 2]]) {
+    await client.uploadChapter(book, ch, {
+      glossaryId: 'seed-gloss',
+      paragraphsZh: Array.from({ length: n }, (_, i) => `旧译第${i + 1}行：爱丽丝正在阅读魔导书。`),
+    }, 'gpt', '');
+  }
+});
+await t('prepareEpubImport：合成 EPUB 对齐 mock 站点（直接调管线，作 /lg/verify 的预期基线）', async () => {
+  const epub = buildTestEpub([
+    { title: '章 t1', paragraphs: Array.from({ length: 6 }, (_, i) => `EPUB译第${i + 1}行：爱丽丝正在阅读魔导书。`) },
+    { title: '章 t2', paragraphs: Array.from({ length: 4 }, (_, i) => `EPUB译第${i + 1}行：爱丽丝正在阅读魔导书。`) },
+    { title: '章 t3', paragraphs: Array.from({ length: 2 }, (_, i) => `EPUB译第${i + 1}行：爱丽丝正在阅读魔导书。`) },
+  ]);
+  const book = store.getBook(`web:mock/${EPUB_BOOK}`);
+  const prep = await prepareEpubImport({ client: makeClient(book), book, buffer: epub });
+  assert.equal(prep.diagnostics.usable, 3, JSON.stringify(prep.diagnostics));
+  assert.equal(prep.manifest.linesTotal, 12, JSON.stringify(prep.manifest));
+  assert.ok(prep.diagnostics.keptSiteTotal === 0 && prep.diagnostics.mergedTotal === 0, JSON.stringify(prep.diagnostics));
+  globalThis.__epubBuffer = epub;
+});
+await t('/lg/upload：.epub base64 落盘；解码超限被拒', async () => {
+  const up = await lgPost('/lg/upload', { filename: 'test.epub', content: globalThis.__epubBuffer.toString('base64') });
+  assert.equal(up.status, 200, JSON.stringify(up.body));
+  assert.ok(/\.epub$/.test(up.body.path) && fs.existsSync(up.body.path), up.body.path);
+  globalThis.__epubPath = up.body.path;
+  const fake = Buffer.alloc(21 * 1024 * 1024, 7).toString('base64');
+  const over = await lgPost('/lg/upload', { filename: 'big.epub', content: fake });
+  assert.equal(over.status, 400, JSON.stringify(over.body));
+  assert.ok(/20MB/.test(over.body.error), over.body.error);
+  const evil = await lgPost('/lg/verify', { bookKey: `web:mock/${EPUB_BOOK}`, txtPath: 'C:/Windows/win.ini' });
+  assert.equal(evil.status, 400, JSON.stringify(evil.body));
+  const noMf = await lgPost('/lg/verify', { bookKey: `web:mock/${EPUB_BOOK}`, txtPath: globalThis.__epubPath, manifestPath: 'x.json' });
+  assert.equal(noMf.status, 400, JSON.stringify(noMf.body));
+});
+await t('/lg/verify：EPUB → 自动生成契约 txt+manifest → 校验 3/3（缓存命中）', async () => {
+  const r1 = await lgPost('/lg/verify', { bookKey: `web:mock/${EPUB_BOOK}`, txtPath: globalThis.__epubPath });
+  assert.equal(r1.status, 200, JSON.stringify(r1.body));
+  assert.ok(!r1.body.globalError, r1.body.globalError);
+  assert.equal(r1.body.convertMode, 'epub', JSON.stringify(r1.body));
+  assert.equal(r1.body.okCount, 3, JSON.stringify(r1.body));
+  assert.ok(r1.body.txtPath && fs.existsSync(r1.body.txtPath), r1.body.txtPath);
+  assert.ok(r1.body.manifestPath && fs.existsSync(r1.body.manifestPath), r1.body.manifestPath);
+  assert.equal(r1.body.linesTotal, 12, JSON.stringify(r1.body));
+  globalThis.__epubTxt = r1.body.txtPath;
+  globalThis.__epubManifest = r1.body.manifestPath;
+  const r2 = await lgPost('/lg/verify', { bookKey: `web:mock/${EPUB_BOOK}`, txtPath: globalThis.__epubPath });
+  assert.equal(r2.status, 200, JSON.stringify(r2.body));
+  assert.equal(r2.body.cached, true, JSON.stringify(r2.body));
+  assert.equal(r2.body.okCount, 3);
+  assert.equal(r2.body.txtPath, r1.body.txtPath, '缓存命中应返回同一份契约文件');
+});
+await t('/run lg-import：EPUB 生成的契约文件可提交（limit=1 → 只传 t1）', async () => {
+  const run = await lgPost('/run', { bookKey: `web:mock/${EPUB_BOOK}`, job: 'lg-import', options: { txtPath: globalThis.__epubTxt, manifestPath: globalThis.__epubManifest, limit: 1 } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  const item = await lgWait(run.body.id);
+  assert.equal(item && item.state, 'done', JSON.stringify(item && item.stats));
+  assert.equal(item.stats.uploaded, 1, JSON.stringify(item.stats));
+  const stats = await fetch(`${MOCK}/__stats`).then((r) => r.json());
+  assert.equal(stats.lastChapterUpload.chapterId, 't1', JSON.stringify(stats.lastChapterUpload));
+  assert.ok((stats.lastChapterUpload.preview || []).every((l) => /EPUB译/.test(l)), JSON.stringify(stats.lastChapterUpload));
+});
+// ---- .lg 工程直接导入（GUI）：/lg/upload?raw=1 直传 → /lg/verify 解析 SQLite 并对齐 → /run lg-import ----
+const lgProjSite = (pre) => {
+  const lines = [`书名 ${LGG_BOOK}`, '', '作者[mock]', '', '标签 / 测试 /', '总计: 3 / GPT: 3', '', '############', '简介。', '', '', ''];
+  const count = (id) => (id.endsWith('1') ? 6 : id.endsWith('2') ? 4 : 2);
+  for (const id of ['t1', 't2', 't3']) {
+    lines.push(`# 章 ${id}`, '');
+    for (let i = 0; i < count(id); i += 1) lines.push(`${pre}第${i + 1}行：アリスが魔導書を読む。`);
+    lines.push('', '', '');
+  }
+  return lines;
+};
+const buildLgProject = (file, srcLines, dstLines, remote) => {
+  const db = new DatabaseSync(file);
+  db.exec('CREATE TABLE items (id INTEGER PRIMARY KEY, data TEXT NOT NULL)');
+  db.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
+  const insItem = db.prepare('INSERT INTO items (id, data) VALUES (?, ?)');
+  srcLines.forEach((src, row) => {
+    insItem.run(row + 1, JSON.stringify({
+      src, dst: dstLines[row] == null ? src : dstLines[row], name_src: [], name_dst: [], extra_field: {}, tag: '',
+      file_path: 'lg-project.txt', status: src.trim() === '' ? 'RULE_SKIPPED' : 'PROCESSED', skip_internal_filter: false, row,
+    }));
+  });
+  const insMeta = db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)');
+  insMeta.run('name', 'lg-project.txt');
+  insMeta.run('source_language', 'JA');
+  if (remote) insMeta.run('remote_source', JSON.stringify(remote));
+  db.close();
+  return file;
+};
+const lgProjSrc = lgProjSite('');
+const lgProjDst = lgProjSite('【工程】');
+const lgProjFile = path.join(lgTmp.uploadsDir, 'lg-project.lg');
+const lgProjRemote = { origin: MOCK, kind: 'web', provider_id: 'mock', novel_id: LGG_BOOK, url: `${MOCK}/novel/mock/${LGG_BOOK}`, title: 'LG 工程测试', chapter_count: 3 };
+await t('/lg/upload?raw=1：.lg 二进制直传落盘；非 .lg/.epub 被拒', async () => {
+  fs.mkdirSync(lgTmp.uploadsDir, { recursive: true });
+  buildLgProject(lgProjFile, lgProjSrc, lgProjDst, lgProjRemote);
+  const buf = fs.readFileSync(lgProjFile);
+  const up = await fetch(`${LG}/lg/upload?raw=1&filename=${encodeURIComponent('lg-project.lg')}`, {
+    method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: buf,
+  }).then(async (r) => ({ status: r.status, body: await r.json() }));
+  assert.equal(up.status, 200, JSON.stringify(up.body));
+  assert.ok(/\.lg$/.test(up.body.path) && fs.existsSync(up.body.path), up.body.path);
+  assert.equal(up.body.bytes, buf.length, JSON.stringify(up.body));
+  globalThis.__lgProjPath = up.body.path;
+  const bad = await fetch(`${LG}/lg/upload?raw=1&filename=evil.txt`, {
+    method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: Buffer.from('x'),
+  }).then(async (r) => ({ status: r.status, body: await r.json() }));
+  assert.equal(bad.status, 400, JSON.stringify(bad.body));
+});
+await t('/lg/verify：.lg → 解析 SQLite、按工程原文对齐 → 3/3（缓存命中）；清单参数与坏文件被拒', async () => {
+  const r1 = await lgPost('/lg/verify', { bookKey: `web:mock/${LGG_BOOK}`, txtPath: globalThis.__lgProjPath });
+  assert.equal(r1.status, 200, JSON.stringify(r1.body));
+  assert.ok(!r1.body.globalError, r1.body.globalError);
+  assert.equal(r1.body.convertMode, 'lg', JSON.stringify(r1.body));
+  assert.equal(r1.body.okCount, 3, JSON.stringify(r1.body));
+  assert.equal(r1.body.linesTotal, 12, JSON.stringify(r1.body));
+  assert.equal(r1.body.diagnostics.projectItems, lgProjSrc.length, JSON.stringify(r1.body.diagnostics));
+  assert.equal(r1.body.diagnostics.projectRawChapters, 0, JSON.stringify(r1.body.diagnostics));
+  assert.ok(r1.body.diagnostics.remote && /mock/.test(r1.body.diagnostics.remote.key), JSON.stringify(r1.body.diagnostics));
+  assert.ok(r1.body.txtPath && fs.existsSync(r1.body.txtPath), r1.body.txtPath);
+  assert.ok(r1.body.manifestPath && fs.existsSync(r1.body.manifestPath), r1.body.manifestPath);
+  assert.ok(r1.body.readbackTxtPath && fs.existsSync(r1.body.readbackTxtPath), r1.body.readbackTxtPath);
+  globalThis.__lgProjTxt = r1.body.txtPath;
+  globalThis.__lgProjManifest = r1.body.manifestPath;
+  globalThis.__lgProjReadback = r1.body.readbackTxtPath;
+  const r2 = await lgPost('/lg/verify', { bookKey: `web:mock/${LGG_BOOK}`, txtPath: globalThis.__lgProjPath });
+  assert.equal(r2.status, 200, JSON.stringify(r2.body));
+  assert.equal(r2.body.cached, true, JSON.stringify(r2.body));
+  assert.equal(r2.body.txtPath, r1.body.txtPath, '缓存命中应返回同一份契约文件');
+  const noMf = await lgPost('/lg/verify', { bookKey: `web:mock/${LGG_BOOK}`, txtPath: globalThis.__lgProjPath, manifestPath: lgExport.manifestFile });
+  assert.equal(noMf.status, 400, JSON.stringify(noMf.body));
+  const fake = await lgPost('/lg/upload', { filename: 'not-a-db.lg', content: 'plain text' });
+  const bad = await lgPost('/lg/verify', { bookKey: `web:mock/${LGG_BOOK}`, txtPath: fake.body.path });
+  assert.equal(bad.status, 400, JSON.stringify(bad.body));
+  assert.ok(/不是 LinguaGacha 工程文件/.test(bad.body.error), bad.body.error);
+  const other = path.join(lgTmp.uploadsDir, 'lg-other.lg');
+  buildLgProject(other, lgProjSrc, lgProjDst, { ...lgProjRemote, novel_id: 'someone-else' });
+  const upOther = await lgPost('/lg/upload', { filename: 'lg-other.lg', content: fs.readFileSync(other).toString('base64') });
+  const mismatch = await lgPost('/lg/verify', { bookKey: `web:mock/${LGG_BOOK}`, txtPath: upOther.body.path });
+  assert.equal(mismatch.status, 400, JSON.stringify(mismatch.body));
+  assert.ok(/属于 web:mock\/someone-else/.test(mismatch.body.error), mismatch.body.error);
+});
+await t('/run lg-import：.lg 生成的契约文件可提交 3 章；回读 3/3 一致', async () => {
+  const run = await lgPost('/run', { bookKey: `web:mock/${LGG_BOOK}`, job: 'lg-import', options: { txtPath: globalThis.__lgProjTxt, manifestPath: globalThis.__lgProjManifest, limit: 0 } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  const item = await lgWait(run.body.id);
+  assert.equal(item && item.state, 'done', JSON.stringify(item && item.stats));
+  assert.equal(item.stats.uploaded, 3, JSON.stringify(item.stats));
+  assert.equal(item.stats.failed, 0, JSON.stringify(item.stats));
+  const stats = await fetch(`${MOCK}/__stats`).then((r) => r.json());
+  assert.ok((stats.lastChapterUpload.preview || []).every((l) => /【工程】/.test(l)), JSON.stringify(stats.lastChapterUpload));
+  const rb = await lgPost('/run', { bookKey: `web:mock/${LGG_BOOK}`, job: 'lg-readback', options: { txtPath: globalThis.__lgProjReadback, manifestPath: globalThis.__lgProjManifest } });
+  assert.equal(rb.status, 202, JSON.stringify(rb.body));
+  const rbItem = await lgWait(rb.body.id);
+  assert.equal(rbItem && rbItem.state, 'done', JSON.stringify(rbItem && rbItem.stats));
+  assert.equal(rbItem.stats.ok, 3, JSON.stringify(rbItem.stats));
+});
 await t('GET /warnings：质检警告端点（摘要 + 明细）', async () => {
   const r = await fetch(`${LG}/warnings?book=${encodeURIComponent(CHECK_KEY)}&limit=10`).then((x) => x.json());
   assert.equal(r.ok, true, JSON.stringify(r));
@@ -2132,6 +3542,39 @@ await t('SiteClient：401 裸 Bearer 挑战（缺 Authorization 头的变体）�
   await assert.rejects(() => c.getNovel('s', 'n1'), (e) => e.code === 'unauthorized' && /重新同步凭据/.test(e.message));
 });
 
+await t('SiteClient：401 自动刷新后重发一次（用新 token，只重试一次）', async () => {
+  const calls = [];
+  let n = 0;
+  const c = new SiteClient({
+    origin: 'https://example.test', token: 'old-token', engine, retries: 0,
+    onUnauthorized: async () => 'new-token',
+    fetchImpl: async (url, init = {}) => {
+      calls.push(String((init.headers && (init.headers.authorization || init.headers.Authorization)) || ''));
+      n += 1;
+      if (n === 1) return new Response('Token不合法或者过期', { status: 401, headers: { 'www-authenticate': 'Bearer error="invalid_token"' } });
+      return okJson({ titleJp: 'x' });
+    },
+  });
+  const dto = await c.getNovel('syosetu', 'n1');
+  assert.equal(dto.titleJp, 'x');
+  assert.equal(n, 2, '原请求 + 刷新后重发一次');
+  assert.deepEqual(calls, ['Bearer old-token', 'Bearer new-token']);
+});
+
+await t('SiteClient：刷新拿不到新 token 时保留原 401（不无限重发）', async () => {
+  let n = 0;
+  const c = new SiteClient({
+    origin: 'https://example.test', token: 'old-token', engine, retries: 0,
+    onUnauthorized: async () => '',
+    fetchImpl: async () => {
+      n += 1;
+      return new Response('Token不合法或者过期', { status: 401, headers: { 'www-authenticate': 'Bearer error="invalid_token"' } });
+    },
+  });
+  await assert.rejects(() => c.getNovel('s', 'n1'), (e) => e.code === 'unauthorized');
+  assert.equal(n, 1);
+});
+
 await t('mock 保真：两条 401 车道经真实 HTTP 分流（mock-token-bad → unauthorized / mock-forbidden → forbidden）', async () => {
   const bad = new SiteClient({ origin: MOCK, token: 'x', engine, retries: 0 });
   await assert.rejects(() => bad.getNovel('mock', 'mock-token-bad'), (e) => e.code === 'unauthorized' && /重新同步凭据/.test(e.message));
@@ -2149,6 +3592,126 @@ await t('mock 保真：术语表 PUT 内容未变 → 400，客户端按成功�
   const put = await fetch(`${MOCK}/__stats`).then((r) => r.json());
   assert.deepEqual(put.lastGlossaryPut.body, glossary);
 });
+
+// ---- 审校队列 HTTP 全链路（/reviews*；真 SiteClient → 8790 mock，回读 oldParagraphZh 验证落行） ----
+console.log('== 审校队列：/reviews API（edit → decide → apply → 回读） ==');
+{
+  const { createReviewService } = await imp('review-service.mjs');
+  const RV_BOOK = `mock-trans-review-${RUN}`;   // uploadsOf 回读只在这个家族生效
+  const rvKey = `web:mock/${RV_BOOK}`;
+  store.upsertBook({ key: rvKey, kind: 'web', providerId: 'mock', novelId: RV_BOOK, origin: MOCK, title: '审校 HTTP 测试' });
+  store.db.prepare('DELETE FROM chapter_edits WHERE bookKey = ?').run(rvKey);
+  const rvBook = store.getBook(rvKey);
+  const rvClient = makeClient(rvBook);
+  // 先铺一版旧译，让 chapter-task 回读 oldParagraphZh（mock 只在上传过之后给）
+  await t('审校夹具：给 mock 书铺一版旧译（chapter-task 才会回读）', async () => {
+    await rvClient.uploadChapter(rvBook, 'c1', {
+      glossaryId: 'g-current',   // 与 mock 的 TRANS_GLOSSARY_ID 一致，避免 glossary_mismatch 门槛
+      paragraphsZh: Array.from({ length: 6 }, (_, i) => `旧译第${i + 1}行：爱丽丝在读魔导书。`),
+    }, 'gpt', '');
+    const dto = await rvClient.getChapterTask(rvBook, 'c1', 'gpt', '', { sync: false });
+    assert.equal(dto.paragraphJp.length, 6);
+    assert.equal(dto.oldParagraphZh.length, 6, JSON.stringify(dto.oldParagraphZh));
+  });
+  const rvService = createReviewService({ store, makeClient, log: quiet });
+  const rvServer = await startServer({ store, pipeline: null, glossaryPipeline: null, scheduler: null, queue: createJobQueue({ resolveRunner: () => null, log: quiet }), makeClient, engine, port: 7373, log: quiet, reviewService: rvService });
+  const RV = 'http://127.0.0.1:7373';
+  const rvGet = async (p) => fetch(RV + p).then(async (r) => ({ status: r.status, body: await r.json() }));
+  const rvPost = async (p, body) => fetch(RV + p, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then(async (r) => ({ status: r.status, body: await r.json() }));
+
+  let rvIds = [];
+  await t('/reviews propose（经同款服务）→ GET /reviews 列表 + summary + 排序', async () => {
+    const p = await rvService.propose({ book: rvKey, chapterId: 'c1', edits: [
+      { n: 2, text: '新译第2行：修订过的译文。' },
+      { n: 4, text: '新译第4行：修订过的译文。' },
+    ], note: '质检修句' });
+    rvIds = p.ids;
+    assert.equal(p.count, 2);
+    const list = await rvGet('/reviews?book=' + encodeURIComponent(rvKey) + '&state=all');
+    assert.equal(list.status, 200, JSON.stringify(list.body));
+    assert.equal(list.body.rows.length, 2);
+    assert.equal(list.body.rows[0].lineNo, 2, '按行号升序');
+    assert.equal(list.body.rows[1].lineNo, 4);
+    assert.equal(list.body.summary.pending, 2);
+    assert.equal(list.body.total, 2);
+    assert.equal(list.body.hasMore, false);
+    const pendingOnly = await rvGet('/reviews?book=' + encodeURIComponent(rvKey));
+    assert.equal(pendingOnly.body.rows.length, 2, '默认只列 pending');
+  });
+
+  await t('/reviews/context：拉第 2 行前后 3 行，当前行高亮', async () => {
+    const c = await rvGet('/reviews/context?id=' + rvIds[0] + '&radius=2');
+    assert.equal(c.status, 200, JSON.stringify(c.body));
+    assert.equal(c.body.from, 1);
+    assert.equal(c.body.to, 4);
+    assert.equal(c.body.rows.find((r) => r.current).n, 2);
+    assert.ok(c.body.rows.every((r) => r.jp.includes('アリス')), '原文按段返回');
+  });
+
+  await t('/reviews/edit → 行内改新译；校验基准不动', async () => {
+    const e = await rvPost('/reviews/edit', { id: rvIds[0], text: '新译第2行：人审后再改一版。' });
+    assert.equal(e.status, 200, JSON.stringify(e.body));
+    const row = store.getChapterEdit(rvIds[0]);
+    assert.equal(row.newText, '新译第2行：人审后再改一版。');
+    assert.equal(row.oldText, '旧译第2行：爱丽丝在读魔导书。', '编辑不动校验基准');
+  });
+
+  await t('/reviews/decide：reject → rejected；reopen → pending', async () => {
+    const rj = await rvPost('/reviews/decide', { ids: [rvIds[1]], decision: 'reject' });
+    assert.equal(rj.body.changed, 1);
+    assert.equal(store.getChapterEdit(rvIds[1]).state, 'rejected');
+    const ro = await rvPost('/reviews/decide', { ids: [rvIds[1]], decision: 'reopen' });
+    assert.equal(ro.body.changed, 1);
+    assert.equal(store.getChapterEdit(rvIds[1]).state, 'pending');
+    const bad = await rvPost('/reviews/decide', { ids: [rvIds[1]], decision: 'nope' });
+    assert.equal(bad.status, 400);
+  });
+
+  await t('/reviews/apply：回读站点落行，未涉及行保持旧译；/status 带 reviews.pending', async () => {
+    const ap = await rvPost('/reviews/apply', { ids: rvIds });
+    assert.equal(ap.status, 200, JSON.stringify(ap.body));
+    assert.equal(ap.body.results.length, 1);
+    assert.equal(ap.body.results[0].applied, 2, JSON.stringify(ap.body.results[0]));
+    const dto = await rvClient.getChapterTask(rvBook, 'c1', 'gpt', '', { sync: false });
+    assert.equal(dto.oldParagraphZh[1], '新译第2行：人审后再改一版。', '第 2 行已落站点');
+    assert.equal(dto.oldParagraphZh[3], '新译第4行：修订过的译文。', '第 4 行已落站点');
+    assert.equal(dto.oldParagraphZh[0], '旧译第1行：爱丽丝在读魔导书。', '未涉及行保持站点旧译');
+    assert.equal(dto.oldParagraphZh.length, 6, '上传完整 6 段');
+    const st = await rvGet('/status');
+    const b = st.body.books.find((x) => x.key === rvKey);
+    assert.equal(b.reviews.pending, 0, '应用后无待审');
+    assert.equal(st.body.reviewSummary.applied, 2);
+  });
+
+  await t('/reviews/apply：站点旧译已变 → stale=1 且不上传该行', async () => {
+    // c3 在 mock 里是 2 段（c2 是 4 段），按 paragraphJp 长度铺旧译
+    await rvClient.uploadChapter(rvBook, 'c3', { glossaryId: 'g-current', paragraphsZh: ['旧译1', '旧译2'] }, 'gpt', '');
+    const p = await rvService.propose({ book: rvKey, chapterId: 'c3', edits: [{ n: 2, text: '新译2' }] });
+    const cur = await rvClient.getChapterTask(rvBook, 'c3', 'gpt', '', { sync: false });
+    const changed = cur.oldParagraphZh.slice();
+    changed[1] = '站点中途改过的第2行';
+    await rvClient.uploadChapter(rvBook, 'c3', { glossaryId: cur.glossaryId, paragraphsZh: changed }, 'gpt', '');
+    const ap = await rvPost('/reviews/apply', { ids: p.ids });
+    assert.equal(ap.status, 200, JSON.stringify(ap.body));
+    assert.equal(ap.body.results[0].applied, 0);
+    assert.equal(ap.body.results[0].stale, 1, JSON.stringify(ap.body.results[0]));
+    assert.equal(store.getChapterEdit(p.ids[0]).state, 'stale');
+  });
+
+  await t('/reviews 参数守卫：缺 ids → 400；未装配服务 → 500', async () => {
+    const noIds = await rvPost('/reviews/apply', {});
+    assert.equal(noIds.status, 400, JSON.stringify(noIds.body));
+    const noSvc = await startServer({ store, pipeline: null, glossaryPipeline: null, scheduler: null, queue: createJobQueue({ resolveRunner: () => null, log: quiet }), makeClient, engine, port: 7374, log: quiet });
+    try {
+      const r = await fetch('http://127.0.0.1:7374/reviews?book=x').then(async (x) => ({ status: x.status, body: await x.json() }));
+      assert.equal(r.status, 500, JSON.stringify(r.body));
+      assert.ok(r.body.error.includes('未装配'));
+    } finally { noSvc.close(); }
+  });
+
+  await t('清理：审校测试服务器', () => { rvServer.close(); });
+  store.db.prepare('DELETE FROM chapter_edits WHERE bookKey = ?').run(rvKey);
+}
 
 console.log(`\n通过 ${pass}，失败 ${fail}`);
 store.close();

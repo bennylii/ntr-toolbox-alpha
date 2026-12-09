@@ -1,6 +1,8 @@
-// 填充术语表：自动翻页 / 翻页上限 / 末页停 / 单页不翻 / 点了没反应(stuck) / 旧 button 结构回落
+// 填充术语表：自动翻页 / 翻页上限 / 末页停 / 单页不翻 / 点了没反应(stuck) / 旧 button 结构回落 / XPagination 新结构
 // 分页组件默认按真站（naive-ui）结构造：div.n-pagination-item--button（首个=上一页、末个=下一页，
-// 只有图标无文字，禁用=class --disabled，不是 disabled 属性）；另有 'button' 形态覆盖回落选择器。
+// 只有图标无文字，禁用=class --disabled，不是 disabled 属性）；'button' 形态覆盖回落选择器；
+// 'xpag' 形态 = 2026-10 起真站列表页的 @novelia/web-kit XPagination（nav[aria-label="分页"] + 原生
+// <button> 上一页/下一页，禁用=原生 disabled 属性，当前页 data-selected/aria-current）——见 docs/upstream-sync.md。
 // 跑法：cdp open http://127.0.0.1:8788/novel/mock/mock-src + cdp inject 后 node tools/cdp.mjs evalf tools/.e2e-fill-paginate.js
 // 依赖：mock 在 8788；本测试以 mock 页 + 注入 n-pagination + 拦截 PUT/GET 的方式跑
 const out = { checks: [], notes: [], errors: [] };
@@ -38,8 +40,6 @@ const renderCurrentPage = () => {
         root.appendChild(item);
     });
     if (fillPatches.hideButton) return;  // 模拟页面没有分页组件
-    const pag = document.createElement('div');
-    pag.className = 'n-pagination';
     const advance = () => {
         if (fillPatches.clickNoop) return;  // 模拟"点了没反应"
         fillPatches.page += 1;
@@ -48,6 +48,40 @@ const renderCurrentPage = () => {
         if (fillPatches.nextHandler) fillPatches.nextHandler();
         renderCurrentPage();
     };
+    if (fillPatches.paginStyle === 'xpag') {
+        // 新结构（XPagination）：nav[aria-label="分页"] + 原生 <button>；上一页/下一页带文案与英文 aria-label，
+        // 禁用态是原生 disabled 属性；页码按钮 data-type="page"，当前页 data-selected/aria-current
+        const nav = document.createElement('nav');
+        nav.setAttribute('aria-label', '分页');
+        const prev = document.createElement('button');
+        prev.type = 'button';
+        prev.textContent = '上一页';
+        prev.setAttribute('aria-label', 'Previous Page');
+        prev.disabled = fillPatches.page <= 1;
+        const list = document.createElement('div');
+        for (let i = 1; i <= fillPatches.maxPage; i += 1) {
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.textContent = String(i);
+            b.setAttribute('data-type', 'page');
+            b.setAttribute('aria-label', `Page ${i}`);
+            if (i === fillPatches.page) { b.setAttribute('data-selected', 'true'); b.setAttribute('aria-current', 'page'); }
+            list.appendChild(b);
+        }
+        const next = document.createElement('button');
+        next.type = 'button';
+        next.textContent = '下一页';
+        next.setAttribute('aria-label', 'Next Page');
+        next.disabled = fillPatches.page >= fillPatches.maxPage;
+        next.addEventListener('click', () => { if (!next.disabled) advance(); });
+        nav.appendChild(prev);
+        nav.appendChild(list);
+        nav.appendChild(next);
+        root.appendChild(nav);
+        return;
+    }
+    const pag = document.createElement('div');
+    pag.className = 'n-pagination';
     if (fillPatches.paginStyle === 'button') {
         // 旧结构：真实 <button>，文案含「下」，用 disabled 属性
         const btn = document.createElement('button');
@@ -202,6 +236,19 @@ try {
   confirmAnswer = true;
   r = await runWithOpts(true, 3);
   check('旧 button 结构（回落）→ 翻到第 2/3 页', r.finalPage === 3 && r.fetchedKeys.some(k => k.includes('B3')), { finalPage: r.finalPage, fetchedKeys: r.fetchedKeys });
+
+  // ---------- J. 新分页结构（XPagination，2026-10 起真站列表页）→ 双结构支持 ----------
+  reset(3, false, { paginStyle: 'xpag' });
+  confirmAnswer = true;
+  r = await runWithOpts(true, 3);
+  check('XPagination 结构 → 翻到末页第 3 页', r.finalPage === 3, { finalPage: r.finalPage, fetchedKeys: r.fetchedKeys });
+  check('XPagination 结构 → 三页都填到（≥6 本）', r.fetchedCount >= 6, { fetchedCount: r.fetchedCount });
+  reset(2, false, { paginStyle: 'xpag' });
+  r = await runWithOpts(true, 5);
+  check('XPagination 结构 → 末页原生 disabled 停止且不填第 3 页', r.finalPage === 2 && !r.fetchedKeys.some(k => k.includes('B3')), { finalPage: r.finalPage });
+  reset(1, false, { paginStyle: 'xpag' });
+  r = await runWithOpts(true, 5);
+  check('XPagination 结构 → 单页（下一页初始 disabled）只填当前页', r.finalPage === 1 && r.fetchedCount === 2, { finalPage: r.finalPage, fetchedCount: r.fetchedCount });
 
   // ---------- I. 下一页可点但点了没反应（列表不翻动）→ 停住且不重复填同一页 ----------
   reset(5, false, { clickNoop: true });

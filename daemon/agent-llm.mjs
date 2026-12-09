@@ -1,6 +1,7 @@
-// daemon/agent-llm.mjs —— Agent 的模型调用层（OpenAI 兼容 tool calling；经 LlmScheduler 统一限流/记账）
+// daemon/agent-llm.mjs —— Agent 的模型调用层（中立 tool calling 形状；经 LlmScheduler 统一限流/记账）
 // 职责：把调度器的原始结果规范化为 { ok, content, toolCalls:[{id,name,args,argsRaw}], finishReason, error? }；
-//       工具参数 JSON 宽容解析；历史裁剪辅助。协议细节（tools 请求体）在 scheduler.mjs 的 _callToolChat。
+//       工具参数 JSON 宽容解析；历史裁剪辅助。
+//       这里只见 OpenAI 中立形状——三协议（completions/responses/anthropic）的转换在 llm-protocol.mjs 边界做。
 import { estimateTokens } from './scheduler.mjs';
 
 export { estimateTokens };
@@ -25,24 +26,31 @@ export function parseToolArguments(raw) {
   try { return JSON.parse(repaired); } catch { return null; }
 }
 
-export function createAgentLlm({ scheduler, log = console }) {
+export function createAgentLlm({ scheduler, log = console, getWorkerId = null }) {
   return {
     // 取走本进程累计用量（agent loop 在每次模型调用后落库到消息）
     takeUsage: () => scheduler.takeUsage(),
     // chat({ messages, tools, toolChoice, signal }) → 规范化结果
     async chat({ messages, tools, toolChoice, signal } = {}) {
-      const result = await scheduler.call(messages, { signal, tools, toolChoice });
+      const selected = typeof getWorkerId === 'function' ? getWorkerId() : '';
+      const pool = Array.isArray(scheduler.workers) ? scheduler.workers : [];
+      // 选择项必须存在于该调度器的池里；否则退回池内第一个（空池交给 scheduler 报错）
+      const workerId = selected && pool.some((w) => w.id === selected) ? selected : (pool[0] ? pool[0].id : '');
+      const result = await scheduler.call(messages, { signal, tools, toolChoice, workerId });
       if (!result || !result.ok) {
         return { ok: false, error: (result && result.error) || '请求失败', status: result && result.status, retryAfterMs: result && result.retryAfterMs };
       }
       const rawCalls = Array.isArray(result.toolCalls) ? result.toolCalls : [];
       const toolCalls = [];
       for (const tc of rawCalls) {
-        const args = parseToolArguments(tc.arguments);
+        // 调度器（llm-protocol.parseResponse）给的是 argsRaw（原始 JSON 串）；这里再做一次宽容解析，
+        // 模型给代码围栏/单引号/尾逗号也能救回来
+        const rawArgs = tc.argsRaw == null ? (tc.arguments == null ? '' : tc.arguments) : tc.argsRaw;
+        const args = parseToolArguments(rawArgs);
         if (args === null) {
-          toolCalls.push({ id: tc.id, name: tc.name, args: null, argsRaw: tc.arguments, parseError: true });
+          toolCalls.push({ id: tc.id, name: tc.name, args: null, argsRaw: rawArgs, parseError: true });
         } else {
-          toolCalls.push({ id: tc.id, name: tc.name, args, argsRaw: tc.arguments });
+          toolCalls.push({ id: tc.id, name: tc.name, args, argsRaw: rawArgs });
         }
       }
       return {

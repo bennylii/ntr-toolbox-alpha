@@ -1,0 +1,36 @@
+{
+ "total": 451,
+ "ok": 449,
+ "mode": "contract",
+ "kanaLines": 2699,
+ "mismatches": [
+  {
+   "chapterId": "450",
+   "title": "对，成为墙壁吧",
+   "ok": false,
+   "localLines": 1,
+   "siteLines": 1,
+   "hits": 0,
+   "kanaLines": 0,
+   "first": {
+    "line": 1,
+    "local": "GPT翻译缺失。",
+    "site": "Gpt翻译缺失。"
+   }
+  },
+  {
+   "chapterId": "451",
+   "title": "诛杀恶魔的长枪",
+   "ok": false,
+   "localLines": 1,
+   "siteLines": 1,
+   "hits": 0,
+   "kanaLines": 0,
+   "first": {
+    "line": 1,
+    "local": "GPT翻译缺失。",
+    "site": "Gpt翻译缺失。"
+   }
+  }
+ ]
+}

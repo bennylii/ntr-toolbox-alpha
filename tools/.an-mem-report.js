@@ -2,7 +2,9 @@
 // 只改 localStorage['workspace-gpt']（本地假数据，不联网、不碰服务端），用 __anMem.restore() 还原。
 // 用法：粘贴 → __anMem.print() 看现状 → __anMem.fill(300) → F5 刷新 → __anMem.print()
 //       → __anMem.download() 导出 → __anMem.restore() → F5 刷新
-// 提醒：造数据期间别点「重试未完成任务」「启动翻译器」，否则会把假任务真的排进队列。
+// 提醒：造数据期间别点「重试未完成任务」/「重试失败」/「启动翻译器」，否则会把假任务真的排进队列。
+// 注：2026-10-30 上游重写工作区后，新页（*-pipeline）不再渲染 records 列表，本探针的价值主要在
+//     老记录数据本身（localStorage 体积/解析开销）；DOM 行数同时数 .task-item 与 .n-list-item。
 (() => {
   const KEY = 'workspace-gpt';
   const S = (window.__anMem = window.__anMem || {});
@@ -60,7 +62,10 @@
       // 粗估「Chrome 任务管理器」里这一栏的内存：≈ 堆 ×1.35 + 40（0/300/1000 行实测拟合，仅供参考）
       estTaskMgrMB: used == null ? null : Math.round(used * 1.35 + 40),
       domNodes: document.getElementsByTagName('*').length,
-      listItems: document.querySelectorAll('.n-list-item').length,
+      // 2026-10-30 上游重写工作区：新页任务卡是 .task-item（不再渲染 records 列表），
+      // 旧结构 .n-list-item 只剩 /workspace/sakura legacy 页；两个都数。
+      listItems: document.querySelectorAll('.n-list-item, .task-item').length,
+      taskCards: document.querySelectorAll('.task-item').length,
       vueInstances: inst.length,
       vueTop: Object.entries(byType).sort((a, b) => b[1] - a[1]).slice(0, 14),
       lsWorkspaceBytes: raw.length,
@@ -124,7 +129,7 @@
         heapMB: MB(m.usedJSHeapSize),
         totalMB: MB(m.totalJSHeapSize),
         dom: document.getElementsByTagName('*').length,
-        rows: document.querySelectorAll('.n-list-item').length,
+        rows: document.querySelectorAll('.n-list-item, .task-item').length,
       });
     };
     tick();

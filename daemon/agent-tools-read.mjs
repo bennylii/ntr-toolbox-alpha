@@ -4,6 +4,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { checkAligned } from './quality.mjs';
 import { effectivePreserveRules } from './preserve.mjs';
+import { createReviewService } from './review-service.mjs';
 
 const cut = (text, n) => {
   const s = String(text == null ? '' : text);
@@ -121,6 +122,117 @@ export function createReadTools({ store, engine, makeClient, log = console, text
       },
     },
     {
+      name: 'list_chapters',
+      description: '列出一本书的章节目录（章数、chapterId、标题、原文时间、卷归属）。只读，不抓整本正文。'
+        + '文库可传 volumeId 只看某卷；页码用 offset/limit。想知道「这本书有多少章 / 某章在哪」时先调它。',
+      parameters: {
+        type: 'object',
+        properties: {
+          book: BOOK_PARAM,
+          volumeId: { type: 'string', description: '可选：只看某一卷（文库用；web 忽略）' },
+          offset: { type: 'number', description: '起始条（0 基），默认 0' },
+          limit: { type: 'number', description: '最多返回章数（默认 100，上限 500）' },
+        },
+        required: ['book'],
+      },
+      async execute(args) {
+        const book = getBook(args.book);
+        const volumeId = String(args.volumeId || '');
+        const offset = Math.max(0, Math.floor(Number(args.offset) || 0));
+        const limit = Math.min(500, Math.max(1, Math.floor(Number(args.limit) || 100)));
+        const catalog = await makeClient(book).getChapterCatalog(book, 'gpt');
+        const all = Array.isArray(catalog.chapters) ? catalog.chapters : [];
+        const filtered = volumeId ? all.filter((c) => String(c.volumeId || '') === volumeId) : all;
+        const window = filtered.slice(offset, offset + limit);
+        return {
+          book: book.key,
+          kind: book.kind,
+          totalChapters: filtered.length,
+          allChapters: all.length,
+          offset,
+          count: window.length,
+          truncated: offset + window.length < filtered.length,
+          bookUpdatedAt: catalog.bookUpdatedAt === undefined ? null : catalog.bookUpdatedAt,
+          volumeId: volumeId || '',
+          chapters: window.map((c) => ({
+            chapterId: c.chapterId,
+            volumeId: c.volumeId || '',
+            titleJp: c.titleJp || '',
+            titleZh: c.titleZh || '',
+            glossaryUuid: c.glossaryUuid === undefined ? null : c.glossaryUuid,
+            sourceCreateAt: c.sourceCreateAt === undefined ? null : c.sourceCreateAt,
+          })),
+        };
+      },
+    },
+    {
+      name: 'read_chapter',
+      description: '读取某一章的原文与译文（按段落对齐：jp = 日文原文，zh = 该译者的译文，未译处为空串）。'
+        + '只读单章，不抓整本；用 offset/limit/maxChars 控制返回体积。段号 n 从 1 开始，可直接引用。'
+        + '原文为空（sourceEmpty=true）且是 web 六源站时，可调 sync_source(scope=chapter) 同步原文后再读。',
+      parameters: {
+        type: 'object',
+        properties: {
+          book: BOOK_PARAM,
+          chapterId: { type: 'string', description: '章节 id（先用 list_chapters 拿到）' },
+          volumeId: { type: 'string', description: '文库必填：所属卷 id；web 忽略' },
+          translator: { type: 'string', description: '译者，默认 gpt' },
+          offset: { type: 'number', description: '起始段（0 基），默认 0' },
+          limit: { type: 'number', description: '最多返回段数（默认 100，上限 500）' },
+          maxChars: { type: 'number', description: '返回文本上限（默认 12000 字符，上限 40000）' },
+        },
+        required: ['book', 'chapterId'],
+      },
+      async execute(args) {
+        const book = getBook(args.book);
+        const chapterId = String(args.chapterId || '').trim();
+        if (!chapterId) throw Object.assign(new Error('缺少 chapterId（先用 list_chapters 拿到章节 id）'), { code: 'bad_arguments' });
+        const volumeId = String(args.volumeId || '');
+        const translator = String(args.translator || 'gpt').trim() || 'gpt';
+        const offset = Math.max(0, Math.floor(Number(args.offset) || 0));
+        const limit = Math.min(500, Math.max(1, Math.floor(Number(args.limit) || 100)));
+        const maxChars = Math.min(40000, Math.max(500, Math.floor(Number(args.maxChars) || 12000)));
+        // 只读：不触发原文同步（sync 固定 false），不写库、不写站点
+        const dto = await makeClient(book).getChapterTask(book, chapterId, translator, volumeId, { sync: false });
+        const jp = Array.isArray(dto.paragraphJp) ? dto.paragraphJp : [];
+        const zhList = Array.isArray(dto.oldParagraphZh) ? dto.oldParagraphZh : [];
+        const total = jp.length;
+        const window = [];
+        let used = 0;
+        let truncated = false;
+        for (let i = offset; i < Math.min(total, offset + limit); i += 1) {
+          const jpText = String(jp[i] == null ? '' : jp[i]);
+          const zhText = String(zhList[i] == null ? '' : zhList[i]);
+          const cost = jpText.length + zhText.length;
+          if (used + cost > maxChars) { truncated = true; break; }
+          used += cost;
+          window.push({ n: i + 1, jp: jpText, zh: zhText });
+        }
+        const glossaryId = dto.glossaryId == null ? '' : String(dto.glossaryId);
+        const oldGlossaryId = dto.oldGlossaryId == null ? '' : String(dto.oldGlossaryId);
+        // 空原文判据：段数为 0，或所有段落都是空白（站点未同步源文的典型表现）
+        const sourceEmpty = jp.length === 0 || jp.every((p) => String(p == null ? '' : p).trim() === '');
+        return {
+          book: book.key,
+          chapterId,
+          volumeId,
+          translator,
+          totalParagraphs: total,
+          offset,
+          count: window.length,
+          truncated,
+          glossaryId,
+          oldGlossaryId,
+          // 站点同款判据：旧译文用的是当前术语表 = 已是最新译文
+          translationCurrent: Boolean(oldGlossaryId) && oldGlossaryId === glossaryId,
+          translatedParagraphs: zhList.filter((z) => typeof z === 'string' && z !== '').length,
+          sourceEmpty,
+          ...(sourceEmpty ? { hint: '站点原文为空；web 六源站可调 sync_source(scope=chapter) 同步原文后重读' } : {}),
+          paragraphs: window,
+        };
+      },
+    },
+    {
       name: 'list_proposals',
       description: '列出待审提案（glossary/quality/import 等）：默认只看 open。',
       parameters: {
@@ -141,6 +253,41 @@ export function createReadTools({ store, engine, makeClient, log = console, text
             id: p.id, bookKey: p.bookKey, kind: p.kind, status: p.status, at: p.at, note: p.note,
             entries: (p.entries || []).slice(0, 20),
             entriesTotal: (p.entries || []).length,
+          })),
+        };
+      },
+    },
+    {
+      name: 'list_reviews',
+      description: '列出审校队列（chapter_edits）：待审/已应用/已驳回/失效的逐行修句提案。只读，不写站点。'
+        + '用来回答「还有多少条待审 / 哪些已应用 / 哪些因原文变化失效」；应用请让用户在控制台「审校」页操作。',
+      parameters: {
+        type: 'object',
+        properties: {
+          book: { type: 'string', description: '可选：只看某本书（不填=全部）' },
+          state: { type: 'string', description: "pending（默认）/ applied / rejected / stale / failed / superseded / all" },
+          source: { type: 'string', description: '可选：agent / check / manual' },
+          q: { type: 'string', description: '可选：在旧译/新译/章节 id 里搜关键词' },
+          limit: { type: 'number', description: '默认 20，上限 50' },
+        },
+      },
+      async execute(args, ctx) {
+        const limit = Math.min(50, Math.max(1, Math.floor(Number(args.limit) || 20)));
+        const deps = (ctx && ctx.deps) || {};
+        const svc = deps.review || createReviewService({
+          store, makeClient: deps.makeClient || makeClient, log: (ctx && ctx.log) || console,
+        });
+        const out = svc.list({
+          book: args.book, state: args.state || 'pending', source: args.source, q: args.q, limit,
+        });
+        return {
+          count: out.rows.length,
+          total: out.total,
+          summary: out.summary,
+          reviews: out.rows.map((r) => ({
+            id: r.id, bookKey: r.bookKey, chapterId: r.chapterId, lineNo: r.lineNo,
+            source: r.source, state: r.state, at: r.createdAt, error: r.error,
+            oldText: cut(r.oldText, 200), newText: cut(r.newText, 200),
           })),
         };
       },

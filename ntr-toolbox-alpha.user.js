@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NTR Toolbox Alpha
 // @namespace    https://github.com/bennylii
-// @version      v0.8.0-alpha.2
+// @version      v0.8.0-alpha.25
 // @author       bennylii
 // @description  ToolBox for novel translation sites, with an AI glossary pipeline (alpha)
 // @match        https://books.fishhawk.top/*
@@ -21,7 +21,7 @@
     window._NTRToolBoxInstance = true;
 
     const CONFIG_VERSION = 23;
-    const VERSION = 'v0.8.0-alpha.1';
+    const VERSION = 'v0.8.0-alpha.16';
     const CONFIG_STORAGE_KEY = 'NTR_ToolBox_Config';
     const IS_MOBILE = /Mobi|Android/i.test(navigator.userAgent);
     const domainAllowed = (location.hostname === 'books.fishhawk.top' || location.hostname === 'books1.fishhawk.top' || location.hostname === 'n.novelia.cc');
@@ -52,27 +52,33 @@
         return setting ? setting.value : undefined;
     }
 
-    // 站点工作区里配置的 GPT 翻译器：老工作区存 workspace-gpt，
-    // 新版「GPT工作区BETA」(/workspace/gpt-pipeline) 另存一份 workspace-gpt-pipeline —— 两处都要读，否则新工作区里加的翻译器在设置里看不到
-    const WORKSPACE_GPT_KEYS = ['workspace-gpt-pipeline', 'workspace-gpt'];
+    // 站点工作区里配置的 GPT 翻译器：2026-10-20 上游删除了旧 GPT 工作区（/workspace/gpt 重定向到
+    // /workspace/gpt-pipeline），pipeline 是唯一活跃的翻译器仓；旧 workspace-gpt 只剩共享任务队列。
+    // 旧仓里的 workers 只在「合并旧工作区翻译器」模块里按需读取，普通链路不再合并。
+    const WORKSPACE_GPT_KEY = 'workspace-gpt-pipeline';
     const readWorkspaceGptWorkers = () => {
+        let workers = [];
+        try {
+            const raw = localStorage.getItem(WORKSPACE_GPT_KEY);
+            workers = raw ? ((JSON.parse(raw) || {}).workers || []) : [];
+        } catch (e) { workers = []; }
         const seen = new Set();
-        const out = [];
-        for (const key of WORKSPACE_GPT_KEYS) {
-            let workers = [];
-            try {
-                const raw = localStorage.getItem(key);
-                workers = raw ? ((JSON.parse(raw) || {}).workers || []) : [];
-            } catch (e) { workers = []; }
-            for (const w of workers) {
-                if (!w || !w.id || !w.endpoint) continue;
-                const sig = `${w.id}|${w.endpoint}|${w.model || ''}`;
-                if (seen.has(sig)) continue;
-                seen.add(sig);
-                out.push(w);
-            }
-        }
-        return out;
+        return workers.filter((w) => {
+            if (!w || !w.id || !w.endpoint) return false;
+            const id = String(w.id);
+            if (seen.has(id)) return false;
+            seen.add(id);
+            return true;
+        // concurrency / profile 一并透传给 daemon：站点配好的接口格式与思考参数不该在同步时丢掉
+        // （daemon 的 /auth 以这份清单为准；profile 形状 { id, values }，缺省补空档）
+        }).map((w) => ({
+            id: String(w.id),
+            model: w.model || '',
+            endpoint: w.endpoint,
+            key: w.key || '',
+            concurrency: Math.max(1, Math.min(100, Math.floor(Number(w.concurrency)) || 1)),
+            profile: (w.profile && typeof w.profile === 'object') ? w.profile : { id: '', values: {} },
+        }));
     };
 
     // 站点会话 token 的存放位置（按新→旧回落）：
@@ -96,6 +102,45 @@
             } catch (e) { /* 键在但内容不是 JSON：继续回落下一个 */ }
         }
         return { token: null, key: '' };
+    };
+
+    // 站点列表页分页的两种 DOM（出处见 docs/upstream-sync.md 2026-10-25 ③）：
+    //   naive-ui      —— 旧结构（评论区仍在用）：.n-pagination，翻页按钮 .n-pagination-item--button
+    //                    （首个=上一页、末个=下一页，图标无文案），禁用态在 class（--disabled）而非 disabled 属性
+    //   XPagination   —— 2026-10 起列表页换用 @novelia/web-kit（reka-ui）：根是 nav[aria-label="分页"]，
+    //                    上一页/下一页是原生 <button>（文案即「上一页/下一页」），禁用态是原生 disabled 属性
+    // 「填充术语表·自动翻页」与「站点自检」共用这一份，两种结构都要认，别删任一回落
+    const SitePagination = {
+        findRoot() {
+            const naive = [...document.querySelectorAll('.n-pagination')].find((p) => p.offsetWidth || p.offsetHeight);
+            if (naive) return { el: naive, flavor: 'naive-ui' };
+            const xpag = [...document.querySelectorAll('nav[aria-label="分页"]')].find((p) => p.offsetWidth || p.offsetHeight);
+            if (xpag) return { el: xpag, flavor: 'XPagination' };
+            return null;
+        },
+        findNextButton() {
+            const root = SitePagination.findRoot();
+            if (!root) return null;
+            if (root.flavor === 'naive-ui') {
+                const btns = root.el.querySelectorAll('.n-pagination-item--button');
+                if (btns.length) return btns[btns.length - 1];
+                // 回落：按钮只剩图标/文案时按文本 下/› 或 aria next 找
+                return [...root.el.querySelectorAll('button')].find((btn) => {
+                    const text = (btn.textContent || '').trim();
+                    const aria = (btn.getAttribute('aria-label') || '').toLowerCase();
+                    return text.includes('下') || text.includes('›') || aria.includes('next');
+                }) || null;
+            }
+            // XPagination：文案「下一页」（reka-ui 的 aria-label 是英文 "Next Page"；「上一页」不会误中）
+            return [...root.el.querySelectorAll('button')].find((btn) => {
+                const text = (btn.textContent || '').trim();
+                const aria = (btn.getAttribute('aria-label') || '').toLowerCase();
+                return text.includes('下一页') || aria.includes('next');
+            }) || null;
+        },
+        isDisabled(el) {
+            return !!el && (el.disabled === true || el.getAttribute('disabled') !== null || el.classList.contains('n-pagination-item--disabled'));
+        },
     };
 
     // 「翻译器」选择框的选项（id 就是添加时填的名字）
@@ -193,7 +238,7 @@
             newStringSetting('bind', 'none'),
         ],
         run: async function (cfg) {
-            // 工作区键按当前页面判定（BETA 页的 worker 在 workspace-gpt-pipeline）；都不是就无事可做
+            // 工作区键按当前页面判定（gpt-pipeline 的 worker 在 workspace-gpt-pipeline）；都不是就无事可做
             const key = (StorageUtils.keysForPath(location.pathname) || {}).workers;
             if (!key) return;
 
@@ -231,7 +276,8 @@
 
             const targets = [...document.querySelectorAll('button')].filter((btn) => {
                 if (!auto && noEmptyLaunch) return true;
-                const listItem = btn.closest('.n-list-item');
+                // 2026-10-30 工作区重写：任务卡从 naive-ui 的 .n-list-item 换成 .task-item，两个都认
+                const listItem = btn.closest('.n-list-item') || btn.closest('.task-item');
                 if (listItem) {
                     // 自动模式跳过已报网络错误的条目
                     return ![...listItem.querySelectorAll('div')]
@@ -268,6 +314,7 @@
             newNumberSetting('单次撷取web数量(可破限)', 20),
             newNumberSetting('撷取单页wenku数量(deving)', 20),
             newSelectSetting('模式', ['常规', '过期', '重翻'], '常规'),
+            newBooleanSetting('浏览器爬虫', false),
             newSelectSetting('分段', ['智能', '固定'], '智能'),
             newNumberSetting('智能均分任务上限', 1000),
             newNumberSetting('智能均分章节下限', 5),
@@ -282,6 +329,8 @@
             const smartChapterLimit = getModuleSetting(cfg, '智能均分章节下限') || 5;
             const pageType = TaskUtils.getTypeString(window.location.pathname);
             const mode = getModuleSetting(cfg, '模式') || '常规';
+            // 面板设置（不读站点 DOM）：勾上后 web 任务串带 useBrowserCrawler=true（仅六个源站生效）
+            const useBrowserCrawler = getModuleSetting(cfg, '浏览器爬虫') === true;
             const sepMode = getModuleSetting(cfg, '分段') || '智能';
             const r18Bypass = getModuleSetting(cfg, 'R18(需登入)');
             const level = SettingUtils.getTranslateMode(mode);
@@ -293,10 +342,11 @@
                 await TaskUtils.clickButtons('排队Sakura');
             };
             const split = (novels) => (sepMode === '智能')
-                ? TaskUtils.assignTasksSmart(novels, smartJobLimit, smartChapterLimit, level)
-                : TaskUtils.assignTasksStatic(novels, pair, level);
+                ? TaskUtils.assignTasksSmart(novels, smartJobLimit, smartChapterLimit, level, useBrowserCrawler)
+                : TaskUtils.assignTasksStatic(novels, pair, level, useBrowserCrawler);
             const toJobs = (novels) => novels.map((item) => ({
                 url: `/${item.providerId}/${item.novelId}`,
+                bookKey: `${item.providerId}/${item.novelId}`,
                 description: item.titleZh ?? item.titleJp,
                 total: item.total,
                 sakura: item.sakura,
@@ -320,20 +370,30 @@
 
             const jobs = [];
             let failed = false;
+            // 落库统计：新增 / 同 task 未完成被跳过（站点语义）；常规档跳过已翻完/无章节只做提示
+            const queueStats = { added: 0, existing: 0, completed: 0, empty: 0 };
+            const enqueue = async (tasks) => {
+                if (!Array.isArray(tasks) || tasks.length === 0) return;
+                const result = await StorageUtils.addJobs(storeKey, tasks);
+                queueStats.added += result.added;
+                queueStats.existing += result.skipped;
+                jobs.push(...tasks);
+            };
 
             switch (pageType) {
                 case 'wenkus': {
                     // 列表页：每个 /wenku/{id} 链接 → 拉卷目录 → 每卷一个 wenku 任务
+                    const tasks = [];
                     await Promise.all(
                         TaskUtils.wenkuIds().map(async (id) => {
                             const volumes = await wenkuVolumes(id);
-                            volumes.forEach((volumeId) => jobs.push({
+                            volumes.forEach((volumeId) => tasks.push({
                                 task: TaskUtils.wenkuLinkBuilder(id, volumeId, level),
                                 description: volumeId,
                             }));
                         })
                     );
-                    await StorageUtils.addJobs(storeKey, jobs);
+                    await enqueue(tasks);
                     break;
                 }
                 case 'wenku': {
@@ -342,12 +402,12 @@
                 }
                 case 'novels': {
                     try {
-                        const res = await script.fetch(`${window.location.origin}${TaskUtils.webSearchApi(webLimit)}`, r18Bypass);
-                        if (!res.ok) throw new Error('Network response was not ok');
-                        const data = await res.json();
-                        const splitJobs = await split(toJobs(data.items));
-                        await StorageUtils.addJobs(storeKey, splitJobs);
-                        jobs.push(...splitJobs);
+                        const items = await TaskUtils.fetchWebList(webLimit, r18Bypass);
+                        const books = toJobs(items);
+                        const skip = TaskUtils.bookQueueSkip(books, level);
+                        queueStats.completed += skip.completed;
+                        queueStats.empty += skip.empty;
+                        await enqueue(await split(books));
                     } catch (error) {
                         failed = true;
                         NotificationUtils.showError('Failed to fetch web search results.');
@@ -356,20 +416,24 @@
                 }
                 case 'novel': {
                     try {
-                        const statsRe = /总计 (\d+) \/ 百度 (\d+) \/ 有道 (\d+) \/ GPT (\d+) \/ Sakura (\d+)/;
+                        // 站点 2026-05 起统计文案没有「百度」段（上游 d5f259b2 移除百度翻译入口），百度设为可选组后
+                        // matched[1]=总计、matched[5]=Sakura 在两种格式下索引不变
+                        const statsRe = /总计 (\d+)(?: \/ 百度 (\d+))? \/ 有道 (\d+) \/ GPT (\d+) \/ Sakura (\d+)/;
                         const statSpan = [...document.querySelectorAll('span.n-text')].find((span) => statsRe.test(span.textContent));
                         if (!statSpan) throw new Error('无法找到统计信息');
                         if (document.title.includes('轻小说机翻机器人')) throw new Error('小说页尚未载入');
                         const matched = statSpan.textContent.match(statsRe);
                         const novel = {
                             url: window.location.pathname.split('/novel')[1],
+                            bookKey: window.location.pathname.split('/novel')[1].replace(/^\//, ''),
                             description: document.title,
                             total: matched[1],
                             sakura: matched[5],
                         };
-                        const splitJobs = await split([novel]);
-                        await StorageUtils.addJobs(storeKey, splitJobs);
-                        jobs.push(...splitJobs);
+                        const skip = TaskUtils.bookQueueSkip([novel], level);
+                        queueStats.completed += skip.completed;
+                        queueStats.empty += skip.empty;
+                        await enqueue(await split([novel]));
                     } catch (error) {
                         failed = true;
                         NotificationUtils.showError(`Failed to fetch data for ${document.title}.`);
@@ -388,9 +452,11 @@
                             const data = await res.json();
                             const novels = toJobs(data.items);
                             novelCount = novels.length;
+                            const skip = TaskUtils.bookQueueSkip(novels, level);
+                            queueStats.completed += skip.completed;
+                            queueStats.empty += skip.empty;
                             const tasks = await split(novels);
-                            await StorageUtils.addJobs(storeKey, tasks);
-                            jobs.push(...tasks);
+                            await enqueue(tasks);
                             // 页码文案的 3*page+1/-3 是上游原文（与 pageSize=90 并不一致），钉住
                             NotificationUtils.showSuccess(`成功排队 ${3 * page + 1}-${3 * page + 3}页, 共${tasks.length}个任务`);
                         } catch (error) {
@@ -424,8 +490,7 @@
                                     description: volumeId,
                                 }));
                             }));
-                            await StorageUtils.addJobs(storeKey, tasks);
-                            jobs.push(...tasks);
+                            await enqueue(tasks);
                             NotificationUtils.showSuccess(`成功排队 ${3 * page + 1}-${3 * page + 3}页, 共${tasks.length}本小说`);
                         } catch (error) {
                             console.log(error);
@@ -442,8 +507,8 @@
                 default: { }
             }
             if (failed) return;
-            const uniqueBooks = new Set(jobs.map((j) => j.description));
-            NotificationUtils.showSuccess(`排队成功 : 共 ${uniqueBooks.size} 本小说, 均分 ${jobs.length} 分段.`);
+            const uniqueBooks = new Set(jobs.map((j) => j.bookKey || j.url || j.description));
+            NotificationUtils.showSuccess(`排队成功 : 共 ${uniqueBooks.size} 本小说, 均分 ${jobs.length} 分段.${TaskUtils.queueSuffix(queueStats)}`);
         },
     };
 
@@ -456,6 +521,8 @@
             newNumberSetting('单次撷取web数量(可破限)', 20),
             newNumberSetting('撷取单页wenku数量(deving)', 20),
             newSelectSetting('模式', ['常规', '过期', '重翻'], '常规'),
+            newSelectSetting('队列目标', ['站点', 'Daemon'], '站点'),
+            newBooleanSetting('浏览器爬虫', false),
             newSelectSetting('分段', ['智能', '固定'], '智能'),
             newNumberSetting('智能均分任务上限', 1000),
             newNumberSetting('智能均分章节下限', 5),
@@ -470,6 +537,10 @@
             const smartChapterLimit = getModuleSetting(cfg, '智能均分章节下限') || 5;
             const pageType = TaskUtils.getTypeString(window.location.pathname);
             const mode = getModuleSetting(cfg, '模式') || '常规';
+            const target = getModuleSetting(cfg, '队列目标') || '站点';
+            const daemonTarget = target === 'Daemon';
+            // 面板设置（不读站点 DOM）：勾上后 web 任务串带 useBrowserCrawler=true（仅六个源站生效）
+            const useBrowserCrawler = getModuleSetting(cfg, '浏览器爬虫') === true;
             const sepMode = getModuleSetting(cfg, '分段') || '智能';
             const r18Bypass = getModuleSetting(cfg, 'R18(需登入)');
             const level = SettingUtils.getTranslateMode(mode);
@@ -481,61 +552,70 @@
                 await TaskUtils.clickButtons('排队GPT');
             };
             const split = (novels) => (sepMode === '智能')
-                ? TaskUtils.assignTasksSmart(novels, smartJobLimit, smartChapterLimit, level)
-                : TaskUtils.assignTasksStatic(novels, pair, level);
+                ? TaskUtils.assignTasksSmart(novels, smartJobLimit, smartChapterLimit, level, useBrowserCrawler)
+                : TaskUtils.assignTasksStatic(novels, pair, level, useBrowserCrawler);
             const toJobs = (novels) => novels.map((item) => ({
                 url: `/${item.providerId}/${item.novelId}`,
+                bookKey: `${item.providerId}/${item.novelId}`,
                 description: item.titleZh ?? item.titleJp,
                 total: item.total,
                 gpt: item.gpt,
             }));
 
-            // 卷目录：失败重试 3 次（间隔 1s）；GPT 模块的错误文案按上游原文统一冒号收尾
-            const wenkuVolumes = async (novelId) => {
-                for (let attempts = 0; attempts < 3; attempts++) {
-                    try {
-                        const res = await script.fetch(`${window.location.origin}/api/wenku/${novelId}`, r18Bypass);
-                        if (!res.ok) throw new Error('Network response was not ok');
-                        const data = await res.json();
-                        return data.volumeJp.map((v) => v.volumeId);
-                    } catch (error) {
-                        NotificationUtils.showError(`Failed to fetch data for ID ${novelId}, attempt ${attempts + 1}:`);
-                        if (attempts < 2) await new Promise((r) => setTimeout(r, 1000));
-                    }
-                }
-                return [];
-            };
-
             const jobs = [];
+            const daemonBuffer = [];
             let failed = false;
+            // 落库统计：新增 / 同 task 未完成被跳过（站点语义）；常规档跳过已翻完/无章节只做提示
+            const queueStats = { added: 0, existing: 0, completed: 0, empty: 0 };
+            // 站点目标：保持旧路径（写 workspace-gpt）；Daemon 目标：只缓冲，末尾一次提交
+            const enqueue = async (tasks) => {
+                if (!Array.isArray(tasks) || tasks.length === 0) return;
+                jobs.push(...tasks);
+                if (daemonTarget) {
+                    daemonBuffer.push(...tasks);
+                    return;
+                }
+                const result = await StorageUtils.addJobs(storeKey, tasks);
+                queueStats.added += result.added;
+                queueStats.existing += result.skipped;
+            };
 
             switch (pageType) {
                 case 'wenkus': {
                     // 列表页：每个 /wenku/{id} 链接 → 拉卷目录 → 每卷一个 wenku 任务
-                    await Promise.all(
+                    const batches = await Promise.all(
                         TaskUtils.wenkuIds().map(async (id) => {
-                            const volumes = await wenkuVolumes(id);
-                            volumes.forEach((volumeId) => jobs.push({
+                            const volumes = await fetchWenkuVolumes(id, r18Bypass);
+                            return volumes.map((volumeId) => ({
                                 task: TaskUtils.wenkuLinkBuilder(id, volumeId, level),
                                 description: volumeId,
                             }));
                         })
                     );
-                    await StorageUtils.addJobs(storeKey, jobs);
+                    await enqueue(batches.flat());
                     break;
                 }
                 case 'wenku': {
-                    await clickSiteQueueButtons();
+                    if (!daemonTarget) {
+                        await clickSiteQueueButtons();
+                        break;
+                    }
+                    const novelId = (window.location.pathname.split('/wenku/')[1] || '').split(/[/?#]/)[0];
+                    const volumes = novelId ? await fetchWenkuVolumes(novelId, r18Bypass) : [];
+                    await enqueue(volumes.map((volumeId) => ({
+                        task: TaskUtils.wenkuLinkBuilder(novelId, volumeId, level),
+                        description: volumeId,
+                    })));
                     break;
                 }
                 case 'novels': {
                     try {
-                        const res = await script.fetch(`${window.location.origin}${TaskUtils.webSearchApi(webLimit)}`, r18Bypass);
-                        if (!res.ok) throw new Error('Network response was not ok');
-                        const data = await res.json();
-                        const splitJobs = await split(toJobs(data.items));
-                        await StorageUtils.addJobs(storeKey, splitJobs);
-                        jobs.push(...splitJobs);
+                        const items = await TaskUtils.fetchWebList(webLimit, r18Bypass);
+                        const books = toJobs(items);
+                        const skip = TaskUtils.bookQueueSkip(books, level);
+                        queueStats.completed += skip.completed;
+                        queueStats.empty += skip.empty;
+                        await enqueue(await split(books));
                     } catch (error) {
                         failed = true;
                         NotificationUtils.showError('Failed to fetch web search results.');
@@ -543,25 +623,44 @@
                     break;
                 }
                 case 'novel': {
+                    let novel = null;
                     try {
-                        const statsRe = /总计 (\d+) \/ 百度 (\d+) \/ 有道 (\d+) \/ GPT (\d+) \/ Sakura (\d+)/;
+                        // 站点 2026-05 起统计文案没有「百度」段（上游 d5f259b2 移除百度翻译入口），百度设为可选组后
+                        // matched[1]=总计、matched[4]=GPT 在两种格式下索引不变
+                        const statsRe = /总计 (\d+)(?: \/ 百度 (\d+))? \/ 有道 (\d+) \/ GPT (\d+) \/ Sakura (\d+)/;
                         const statSpan = [...document.querySelectorAll('span.n-text')].find((span) => statsRe.test(span.textContent));
                         if (!statSpan) throw new Error('无法找到统计信息');
                         if (document.title.includes('轻小说机翻机器人')) throw new Error('小说页尚未载入');
                         const matched = statSpan.textContent.match(statsRe);
-                        const novel = {
+                        novel = {
                             url: window.location.pathname.split('/novel')[1],
+                            bookKey: window.location.pathname.split('/novel')[1].replace(/^\//, ''),
                             description: document.title,
                             total: matched[1],
                             gpt: matched[4],
                         };
-                        const splitJobs = await split([novel]);
-                        await StorageUtils.addJobs(storeKey, splitJobs);
-                        jobs.push(...splitJobs);
+                        const skip = TaskUtils.bookQueueSkip([novel], level);
+                        queueStats.completed += skip.completed;
+                        queueStats.empty += skip.empty;
                     } catch (error) {
-                        failed = true;
-                        NotificationUtils.showError(`Failed to fetch data for ${document.title}.`);
+                        // Daemon 目标不依赖详情页统计：拿不到就按整本全区间加入，由 daemon 自己选章
+                        if (!daemonTarget) {
+                            failed = true;
+                            NotificationUtils.showError(`Failed to fetch data for ${document.title}.`);
+                            break;
+                        }
+                        const path = window.location.pathname.split('/novel')[1] || '';
+                        if (!path) {
+                            failed = true;
+                            NotificationUtils.showError(`Failed to fetch data for ${document.title}.`);
+                            break;
+                        }
+                        novel = { url: path, description: document.title, total: 0, gpt: 0 };
                     }
+                    const splitJobs = novel.total
+                        ? await split([novel])
+                        : [{ task: TaskUtils.webLinkBuilder(novel.url, 0, 65536, level, useBrowserCrawler), description: novel.description }];
+                    await enqueue(splitJobs);
                     break;
                 }
                 case 'favorite-web': {
@@ -576,9 +675,11 @@
                             const data = await res.json();
                             const novels = toJobs(data.items);
                             novelCount = novels.length;
+                            const skip = TaskUtils.bookQueueSkip(novels, level);
+                            queueStats.completed += skip.completed;
+                            queueStats.empty += skip.empty;
                             const tasks = await split(novels);
-                            await StorageUtils.addJobs(storeKey, tasks);
-                            jobs.push(...tasks);
+                            await enqueue(tasks);
                             // 页码文案的 3*page+1/-3 是上游原文（与 pageSize=90 并不一致），钉住
                             NotificationUtils.showSuccess(`成功排队 ${3 * page + 1}-${3 * page + 3}页, 共${novelCount}本小说`);
                         } catch (error) {
@@ -606,14 +707,13 @@
                             novelCount = ids.length;
                             const tasks = [];
                             await Promise.all(ids.map(async (id) => {
-                                const volumes = await wenkuVolumes(id);
+                                const volumes = await fetchWenkuVolumes(id, r18Bypass);
                                 volumes.forEach((volumeId) => tasks.push({
                                     task: TaskUtils.wenkuLinkBuilder(id, volumeId, level),
                                     description: volumeId,
                                 }));
                             }));
-                            await StorageUtils.addJobs(storeKey, tasks);
-                            jobs.push(...tasks);
+                            await enqueue(tasks);
                             NotificationUtils.showSuccess(`成功排队 ${3 * page + 1}-${3 * page + 3}页, 共${tasks.length}本小说`);
                         } catch (error) {
                             console.log(error);
@@ -630,8 +730,100 @@
                 default: { }
             }
             if (failed) return;
-            const uniqueBooks = new Set(jobs.map((j) => j.description));
-            NotificationUtils.showSuccess(`排队成功 : 共 ${uniqueBooks.size} 本小说, 均分 ${jobs.length} 分段.`);
+            if (daemonTarget) {
+                if (daemonBuffer.length === 0) {
+                    NotificationUtils.showWarning('没有可加入 Daemon 的任务。');
+                    return;
+                }
+                const base = daemonBase();
+                if (!base) {
+                    NotificationUtils.showError('未配置 Daemon 地址（Daemon 连接模块）');
+                    return;
+                }
+                try {
+                    const r = await daemonAddTasks(base, daemonBuffer, { top: false, source: 'userscript' });
+                    const skipped = r.unsupported.length;
+                    NotificationUtils.showSuccess(`已加入 Daemon 队列：新增 ${r.added} 个，已存在 ${r.existing} 个${skipped ? `，跳过 ${skipped} 个` : ''}。`);
+                    if (skipped > 0) {
+                        NotificationUtils.showWarning(`Daemon 跳过：${r.unsupported.slice(0, 3).map((x) => `${x.task}（${x.reason}）`).join('；')}`);
+                    }
+                } catch (e) {
+                    NotificationUtils.showError(`加入 Daemon 队列失败：${(e && e.message) || e}`);
+                }
+                return;
+            }
+            const uniqueBooks = new Set(jobs.map((j) => j.bookKey || j.url || j.description));
+            NotificationUtils.showSuccess(`排队成功 : 共 ${uniqueBooks.size} 本小说, 均分 ${jobs.length} 分段.${TaskUtils.queueSuffix(queueStats)}`);
+        },
+    };
+
+    const moduleDaemonQueueAdd = {
+        name: '加入 Daemon 队列',
+        type: 'onclick',
+        whitelist: ['/novel', '/wenku', '/workspace'],
+        settings: [
+            newTextareaSetting('任务串（留空=当前页）', ''),
+            newStringSetting('说明', ''),
+            newSelectSetting('档位', ['常规', '过期', '重翻'], '常规'),
+            newBooleanSetting('置顶', false),
+            newStringSetting('bind', 'none'),
+        ],
+        run: async function (cfg) {
+            const base = daemonBase();
+            if (!base) {
+                NotificationUtils.showError('未配置 Daemon 地址（Daemon 连接模块）');
+                return;
+            }
+            const level = SettingUtils.getTranslateMode(getModuleSetting(cfg, '档位') || '常规');
+            const common = String(getModuleSetting(cfg, '说明') || '').trim();
+            const raw = String(getModuleSetting(cfg, '任务串（留空=当前页）') || '').trim();
+            const tasks = [];
+            if (raw) {
+                for (const line of raw.split(/\r?\n/)) {
+                    const text = line.trim();
+                    if (!text) continue;
+                    const at = text.indexOf(' | ');
+                    const task = at >= 0 ? text.slice(0, at).trim() : text;
+                    const description = at >= 0 ? text.slice(at + 3).trim() : common;
+                    if (task) tasks.push({ task, description });
+                }
+            } else {
+                const pageType = TaskUtils.getTypeString(window.location.pathname);
+                if (pageType === 'novel') {
+                    const path = window.location.pathname.split('/novel')[1] || '';
+                    if (path) {
+                        tasks.push({
+                            task: TaskUtils.webLinkBuilder(path, 0, 65536, level),
+                            description: common || document.title,
+                        });
+                    }
+                } else if (pageType === 'wenku' || pageType === 'wenkus') {
+                    const ids = pageType === 'wenku'
+                        ? [(window.location.pathname.split('/wenku/')[1] || '').split(/[/?#]/)[0]].filter(Boolean)
+                        : TaskUtils.wenkuIds();
+                    for (const id of ids) {
+                        const volumes = await fetchWenkuVolumes(id, true);
+                        volumes.forEach((volumeId) => tasks.push({
+                            task: TaskUtils.wenkuLinkBuilder(id, volumeId, level),
+                            description: common || volumeId,
+                        }));
+                    }
+                }
+                if (tasks.length === 0) {
+                    NotificationUtils.showError('当前页没有可加入的任务；请填任务串（每行一个）。');
+                    return;
+                }
+            }
+            try {
+                const r = await daemonAddTasks(base, tasks, { top: getModuleSetting(cfg, '置顶') === true, source: 'userscript' });
+                const skipped = r.unsupported.length;
+                NotificationUtils.showSuccess(`已加入 Daemon 队列：新增 ${r.added} 个，已存在 ${r.existing} 个${skipped ? `，跳过 ${skipped} 个` : ''}。`);
+                if (skipped > 0) {
+                    NotificationUtils.showWarning(`Daemon 跳过：${r.unsupported.slice(0, 3).map((x) => `${x.task}（${x.reason}）`).join('；')}`);
+                }
+            } catch (e) {
+                NotificationUtils.showError(`加入 Daemon 队列失败：${(e && e.message) || e}`);
+            }
         },
     };
 
@@ -667,28 +859,37 @@
                 document.addEventListener('click', this._boundClickHandler);
             }
 
-            const listItems = document.querySelectorAll('.n-list-item');
-            const unfinished = [...listItems].filter((item) => {
-                const desc = item.querySelector('.n-thing-main__description');
-                return desc && desc.textContent.includes('未完成');
-            });
+            const flavor = TaskUtils.workspaceFlavor();
+            const unfinishedCount = TaskUtils.workspaceUnfinishedCount();
 
             const retryTasks = async (attempts) => {
-                // 有任务在跑（页面存在文案全等『停止』的按钮）时不插手
-                const hasStop = [...document.querySelectorAll('button')].some((b) => b.textContent === '停止');
+                // 有任务在跑（页面存在『停止』按钮）时不插手。文案取 textContent 或 aria-label——
+                // 新工作区的 WorkspaceActionButton 带 loading-auto，加载态只渲图标、文案只在 aria-label 上。
+                // 别把「全部停止」算进来（它一直渲染，没在跑时只是 disabled）。
+                const hasStop = [...document.querySelectorAll('button')].some((b) => {
+                    const text = (b.textContent || '').trim();
+                    return text === '停止' || b.getAttribute('aria-label') === '停止';
+                });
                 if (hasStop) return attempts;
-                const retryBtn = [...document.querySelectorAll('button')].find((b) => b.textContent.includes('重试未完成任务'));
-                if (!retryBtn) return attempts;
-                for (let i = 0; i < Math.min(unfinished.length, listItems.length); i++) {
+                const retryBtn = TaskUtils.findWorkspaceRetryButton();
+                if (!retryBtn || retryBtn.disabled) return attempts;
+                if (flavor === 'pipeline') {
+                    // 新工作区：区段级「重试失败」一次就把所有失败章节重新排上，点一下即可
                     retryBtn.click();
+                } else {
+                    // 旧工作区（/workspace/sakura legacy）：按未完成条目数连点
+                    const listItems = document.querySelectorAll('.n-list-item');
+                    for (let i = 0; i < Math.min(unfinishedCount, listItems.length); i++) {
+                        retryBtn.click();
+                    }
                 }
                 if (moveToTop) {
-                    TaskUtils.clickTaskMoveToTop(unfinished.length);
+                    TaskUtils.clickTaskMoveToTop(unfinishedCount);
                 }
                 return attempts + 1;
             };
 
-            if (unfinished.length > 0 && this._attempts < maxAttempts) {
+            if (unfinishedCount > 0 && this._attempts < maxAttempts) {
                 this._attempts = await retryTasks(this._attempts);
                 script.delay(10);
                 // 即使 retry 按钮不存在，只要页上有未完成条目，每轮也会触发一次「启动翻译器」
@@ -708,7 +909,7 @@
             newBooleanSetting('仅清空已完成', false),
         ],
         run: async function (cfg) {
-            // 队列键：sakura 仓自用；GPT 两个页面（老工作区与 BETA）共用 workspace-gpt 的 jobs
+            // 队列键：sakura 仓自用；GPT 工作区（gpt-pipeline）与旧工作区共用 workspace-gpt 的 jobs
             const key = (StorageUtils.keysForPath(window.location.pathname) || {}).jobs;
             if (!key) {
                 NotificationUtils.showError('无法确定工作区类型');
@@ -859,21 +1060,9 @@
                 badge.textContent = { success: '✅', fail: '❌', pending: '⏳' }[status] || '⏳';
             };
 
-            // 下一页按钮：真站（naive-ui）的按钮只有图标，首个是「上一页」、末个是「下一页」，
-            // 禁用态在 class（--disabled）上而非 disabled 属性；回落找文本含 下/› 或 aria next 的按钮
-            const findNextButton = () => {
-                const pag = [...document.querySelectorAll('.n-pagination')].find((p) => p.offsetWidth || p.offsetHeight);
-                if (pag) {
-                    const btns = [...pag.querySelectorAll('.n-pagination-item--button')];
-                    if (btns.length) return btns[btns.length - 1];
-                }
-                return [...document.querySelectorAll('.n-pagination button')].find((btn) => {
-                    const text = (btn.textContent || '').trim();
-                    const aria = (btn.getAttribute('aria-label') || '').toLowerCase();
-                    return text.includes('下') || text.includes('›') || aria.includes('next');
-                }) || null;
-            };
-            const nextDisabled = (el) => el.disabled === true || el.getAttribute('disabled') !== null || el.classList.contains('n-pagination-item--disabled');
+            // 下一页按钮：两种站点分页结构共用 SitePagination（naive-ui 图标按钮 / XPagination 原生按钮）
+            const findNextButton = () => SitePagination.findNextButton();
+            const nextDisabled = (el) => SitePagination.isDisabled(el);
             const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
             // 当前页「签名」：条目数 + 首末条目 id —— 用来确认列表真的翻过去了
@@ -1914,6 +2103,66 @@
             return await res.json();
         } catch (e) { return null; } finally { clearTimeout(timer); }
     };
+    // Daemon 地址：统一取「Daemon 连接」模块；旧配置/单测里没有该模块时回落到默认端口
+    const daemonBase = () => {
+        const box = window._NTRToolBox;
+        const mod = box && box.configuration && Array.isArray(box.configuration.modules)
+            ? box.configuration.modules.find((m) => m && m.name === 'Daemon 连接')
+            : null;
+        return String(getModuleSetting(mod, 'Daemon 地址') || 'http://127.0.0.1:7331').trim().replace(/\/$/, '');
+    };
+    const daemonLnaHint = (e) => (e instanceof TypeError && window.location.protocol === 'https:')
+        ? '；HTTPS 页面若被浏览器拦（Failed to fetch），在地址栏允许本站的本地网络访问权限'
+        : '';
+    // 浏览器 → daemon 原生队列：不写站点 localStorage；按 500 条分批，避免单请求过大
+    const daemonAddTasks = async (base, jobs, { top = false, source = 'userscript' } = {}) => {
+        const list = (Array.isArray(jobs) ? jobs : [])
+            .map((job) => (typeof job === 'string'
+                ? { task: job, description: '' }
+                : { task: String((job && job.task) || ''), description: String((job && job.description) || '') }))
+            .filter((job) => job.task);
+        const result = { ok: true, added: 0, existing: 0, unsupported: [] };
+        if (list.length === 0) return result;
+        const ping = await daemonProbe(base);
+        if (!ping || !ping.ok) {
+            const err = new Error(`daemon 不可达（${base}）：是否在跑？node daemon/index.mjs serve${daemonLnaHint(new TypeError())}`);
+            err.code = 'offline';
+            throw err;
+        }
+        const chunks = [];
+        for (let offset = 0; offset < list.length; offset += 500) chunks.push(list.slice(offset, offset + 500));
+        // 置顶按批提交时后一批会插到前一批之前；倒序提交才能保持整批的输入顺序
+        if (top === true) chunks.reverse();
+        for (const chunk of chunks) {
+            const ctrl = new AbortController();
+            const timer = setTimeout(() => ctrl.abort(), 15000);
+            try {
+                const res = await fetch(`${base}/workspace/control`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ action: 'add', tasks: chunk, top: top === true, source }),
+                    signal: ctrl.signal,
+                });
+                const text = await res.text();
+                let data = null;
+                if (text) { try { data = JSON.parse(text); } catch { data = null; } }
+                if (!res.ok) throw new Error((data && data.error) || `daemon 返回异常（HTTP ${res.status}）`);
+                if (!data || data.ok !== true) throw new Error((data && data.error) || 'daemon 返回无法解析的响应');
+                if (!data.result || typeof data.result !== 'object') throw new Error('daemon 返回缺少 result');
+                const r = data.result;
+                result.added += Number(r.added) || 0;
+                result.existing += Number(r.existing) || 0;
+                if (Array.isArray(r.unsupported)) result.unsupported.push(...r.unsupported);
+            } catch (e) {
+                if (e && e.name === 'AbortError') throw new Error('daemon 入队超时（15s）');
+                if (e instanceof TypeError) e.message += daemonLnaHint(e);
+                throw e;
+            } finally {
+                clearTimeout(timer);
+            }
+        }
+        return result;
+    };
     const daemonSetStatus = (cfg, text) => {
         const s = ((cfg && cfg.settings) || []).find((x) => x && x.name === '连接状态');
         if (s) s.value = text;
@@ -1932,13 +2181,448 @@
         } catch (e) { }
         try { return readSiteToken().token || ''; } catch (e) { return ''; }
     };
-    const daemonFingerprint = (token, workers) => JSON.stringify({ token, workers, origin: window.location.origin });
-    // 共用推送：manual（手动点）/ auto（30s tick 自动）同一条路径；silent 时不弹成功/失败通知
-    const daemonPushCredentials = async (cfg, { silent = false, auto = false } = {}) => {
+    // 自动同步指纹只看站点登录态（token + origin）。翻译器清单只在手动「Daemon 连接」或
+    // 控制台「从站点同步」时推送：否则站内 token 定期刷新会顺带推一份站点侧旧清单，
+    // 把 daemon 设置页里改过的端点/模型整表覆盖回去（2026-11 用户反馈）。
+    const daemonFingerprint = (token) => JSON.stringify({ token, origin: window.location.origin });
+
+    // ---- 移植的串行 GPT 工作区：把站点 workspace-gpt 的任务/进度单向推给 daemon ----
+    // 只读原始 JSON（StorageUtils._getData 会做加载期迁移并写回，不能用于旁路读取）。
+    // daemon 侧永不同步回写；这边只发 task/description/进度，不发 workers 的 key/endpoint。
+    const DAEMON_WS_FP_KEY = 'ntr-daemon-workspace-fp';
+    const WORKSPACE_GPT_JOBS_KEY = 'workspace-gpt';
+    // 站点域才推；本机 mock（e2e/离线开发）也放行，其它 fishhawk 镜像域不推（键语义不同）
+    const workspaceSyncHostAllowed = () => ['n.novelia.cc', '127.0.0.1', 'localhost'].includes(location.hostname);
+    const readWorkspaceGptSnapshot = () => {
+        const empty = { readable: false, jobs: [], records: [], workersCount: 0, uncompletedCount: 0, reason: '' };
+        if (!workspaceSyncHostAllowed()) return { ...empty, reason: 'not_site' };
+        let raw = null;
+        try { raw = localStorage.getItem(WORKSPACE_GPT_JOBS_KEY); } catch (e) { return { ...empty, reason: 'storage_error' }; }
+        if (raw === null) return { ...empty, reason: 'missing' };
+        let data;
+        try { data = JSON.parse(raw) || {}; } catch (e) { return { ...empty, reason: 'bad_json' }; }
+        const normalize = (list) => {
+            const out = [];
+            const seen = new Set();
+            for (const job of Array.isArray(list) ? list : []) {
+                if (out.length >= 500) break;
+                if (!job || typeof job !== 'object') continue;
+                const task = String(job.task == null ? '' : job.task).trim();
+                if (!task || seen.has(task)) continue;
+                seen.add(task);
+                const p = job.progress && typeof job.progress === 'object' ? job.progress : {};
+                out.push({
+                    task: task.slice(0, 2000),
+                    description: String(job.description == null ? '' : job.description).slice(0, 300),
+                    createAt: Number(job.createAt) || 0,
+                    finishAt: Number(job.finishAt) || 0,
+                    progress: { finished: Number(p.finished) || 0, error: Number(p.error) || 0, total: Number(p.total) || 0 },
+                });
+            }
+            return out;
+        };
+        const sourceJobs = Array.isArray(data.jobs) ? data.jobs : [];
+        const sourceRecords = Array.isArray(data.uncompletedJobs) ? data.uncompletedJobs : [];
+        const jobs = normalize(sourceJobs);
+        const records = normalize(sourceRecords);
+        return {
+            readable: true,
+            jobs,
+            records,
+            // 翻译器数要读 pipeline 仓（WORKSPACE_GPT_KEY），旧 workspace-gpt 早就只剩任务队列，
+            // 从那里取 workers 永远是 0（2026-10 修正）
+            workersCount: readWorkspaceGptWorkers().length,
+            uncompletedCount: sourceRecords.length,
+            truncated: sourceJobs.length > jobs.length || sourceRecords.length > records.length,
+            reason: '',
+        };
+    };
+    const workspaceFingerprint = (snap) => JSON.stringify({
+        readable: !!snap.readable,
+        jobs: snap.jobs || [],
+        records: snap.records || [],
+        workersCount: snap.workersCount || 0,
+        uncompletedCount: snap.uncompletedCount || 0,
+    });
+    const daemonPushWorkspace = async (base, { silent = true, auto = false, force = false } = {}) => {
+        if (!workspaceSyncHostAllowed()) return { ok: false, error: 'not_site' };
+        const snap = readWorkspaceGptSnapshot();
+        const fp = workspaceFingerprint(snap);
+        let prev = null;
+        try { prev = localStorage.getItem(DAEMON_WS_FP_KEY); } catch (e) { }
+        if (!force && prev === fp) return { ok: true, skipped: true, jobs: snap.jobs.length, readable: snap.readable };
+        try {
+            const res = await fetch(`${base}/workspace/snapshot`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    origin: window.location.origin,
+                    page: window.location.pathname,
+                    auto: !!auto,
+                    readable: snap.readable,
+                    jobs: snap.jobs,
+                    records: snap.records,
+                    workersCount: snap.workersCount,
+                    uncompletedCount: snap.uncompletedCount,
+                    truncated: snap.truncated === true,
+                }),
+            });
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            const data = await res.json().catch(() => ({}));
+            try { localStorage.setItem(DAEMON_WS_FP_KEY, fp); } catch (e) { }
+            return {
+                ok: true, jobs: snap.jobs.length, readable: snap.readable,
+                imported: Number(data.imported) || 0, revived: Number(data.revived) || 0,
+            };
+        } catch (e) {
+            if (!silent) NotificationUtils.showError(`工作区同步失败：${(e && e.message) || e}`);
+            return { ok: false, error: String((e && e.message) || e) };
+        }
+    };
+
+    // ---- daemon → 站点：把队列操作应用到 workspace-gpt（语义与站点 workspaceJob store 一致） ----
+    // 全部操作幂等；ack 丢失时 daemon 会重新 claim，重复应用不会产生重复任务。
+    const workspaceRecordFinished = (record) => {
+        const p = record && record.progress;
+        return Boolean(p) && Number(p.finished) >= Number(p.total);
+    };
+    const workspaceLocalTask = (task) => /^(local|personal|personal2)\//.test(String(task || ''));
+    const workspaceAddJob = (jobs, job) => {
+        const index = jobs.findIndex((x) => x && x.task === job.task);
+        if (index < 0) { jobs.push(job); return true; }
+        // 与站点 addWorkspaceJob 一致：只有已完成的旧条目允许被新任务替换
+        if (jobs[index] && jobs[index].finishAt !== undefined) { jobs[index] = job; return true; }
+        return false;
+    };
+    const readWorkspaceGptDataForOps = () => {
+        let raw = null;
+        try { raw = localStorage.getItem(WORKSPACE_GPT_JOBS_KEY); } catch (e) { return null; }
+        if (raw === null) return { workers: [], jobs: [], uncompletedJobs: [] };
+        let data = null;
+        try { data = JSON.parse(raw); } catch (e) { return null; }
+        if (!data || typeof data !== 'object') return null;
+        data.workers = Array.isArray(data.workers) ? data.workers : [];
+        data.jobs = Array.isArray(data.jobs) ? data.jobs : [];
+        data.uncompletedJobs = Array.isArray(data.uncompletedJobs) ? data.uncompletedJobs : [];
+        return data;
+    };
+    const applyWorkspaceOp = (data, op) => {
+        const kind = String((op && op.kind) || '');
+        const task = String((op && op.task) || '');
+        const payload = op && op.payload && typeof op.payload === 'object' ? op.payload : {};
+        const progress = payload.progress && typeof payload.progress === 'object' ? {
+            finished: Number(payload.progress.finished) || 0,
+            error: Number(payload.progress.error) || 0,
+            total: Number(payload.progress.total) || 0,
+        } : null;
+        let changed = false;
+        if (kind === 'retry') {
+            const rec = data.uncompletedJobs.find((x) => x && x.task === task);
+            const description = String(payload.description || (rec && rec.description) || '').slice(0, 300);
+            const job = { task, description, createAt: Date.now() };
+            if (workspaceAddJob(data.jobs, job) && payload.top) {
+                data.jobs = [job].concat(data.jobs.filter((x) => !x || x.task !== task));
+            }
+            const before = data.uncompletedJobs.length;
+            data.uncompletedJobs = data.uncompletedJobs.filter((x) => !x || x.task !== task);
+            changed = before !== data.uncompletedJobs.length || data.jobs.some((x) => x && x.task === task);
+            return changed;
+        }
+        if (kind === 'retry-all') {
+            const keep = [];
+            const wanted = Array.isArray(payload.tasks)
+                ? new Set(payload.tasks.map((x) => String(x == null ? '' : x)).filter(Boolean))
+                : null;
+            const added = [];
+            for (const rec of data.uncompletedJobs) {
+                if (!rec || typeof rec !== 'object' || !rec.task) { keep.push(rec); continue; }
+                if (workspaceRecordFinished(rec) || workspaceLocalTask(rec.task)) { keep.push(rec); continue; }
+                if (wanted && !wanted.has(String(rec.task))) { keep.push(rec); continue; }
+                workspaceAddJob(data.jobs, { task: rec.task, description: rec.description || '', createAt: Date.now() });
+                added.push(String(rec.task));
+                changed = true;
+            }
+            data.uncompletedJobs = keep;
+            // 置顶重试：把本次重试的任务整体挪到队首（保持相互顺序）
+            if (payload.top && added.length > 0) {
+                const set = new Set(added);
+                const head = data.jobs.filter((x) => x && set.has(String(x.task)));
+                if (head.length > 0) {
+                    const rest = data.jobs.filter((x) => !x || !set.has(String(x.task)));
+                    data.jobs = head.concat(rest);
+                }
+            }
+            return changed;
+        }
+        if (kind === 'reorder') {
+            const tasks = Array.isArray(payload.tasks)
+                ? payload.tasks.map((x) => String(x == null ? '' : x)).filter(Boolean)
+                : [];
+            if (tasks.length === 0) return false;
+            const byTask = new Map();
+            for (const job of data.jobs) if (job && job.task) byTask.set(String(job.task), job);
+            const next = [];
+            const seen = new Set();
+            for (const t of tasks) {
+                const job = byTask.get(t);
+                if (!job || seen.has(t)) continue;
+                seen.add(t);
+                next.push(job);
+            }
+            // 不在提交列表里的任务保持原相对顺序，排在后面
+            for (const job of data.jobs) {
+                const t = job && job.task ? String(job.task) : '';
+                if (!t || seen.has(t)) continue;
+                seen.add(t);
+                next.push(job);
+            }
+            if (next.length === 0) return false;
+            const before = data.jobs.map((x) => (x && x.task) || '').join('|');
+            const after = next.map((x) => (x && x.task) || '').join('|');
+            if (before === after) return false;
+            data.jobs = next;
+            return true;
+        }
+        if (kind === 'clear-queue' || kind === 'clear-records') {
+            const tasks = new Set((Array.isArray(payload.tasks) ? payload.tasks : [])
+                .map((x) => String(x == null ? '' : x)).filter(Boolean));
+            if (tasks.size === 0) return false;
+            const jobBefore = data.jobs.length;
+            data.jobs = data.jobs.filter((x) => !x || !tasks.has(String(x.task)));
+            const recBefore = data.uncompletedJobs.length;
+            data.uncompletedJobs = data.uncompletedJobs.filter((x) => !x || !tasks.has(String(x.task)));
+            return jobBefore !== data.jobs.length || recBefore !== data.uncompletedJobs.length;
+        }
+        if (kind === 'move') {
+            const index = data.jobs.findIndex((x) => x && x.task === task);
+            if (index < 0) return false;
+            const direction = String(payload.direction || '');
+            if (direction === 'top' && index > 0) {
+                const [job] = data.jobs.splice(index, 1);
+                data.jobs.unshift(job);
+                return true;
+            }
+            if (direction === 'bottom' && index < data.jobs.length - 1) {
+                const [job] = data.jobs.splice(index, 1);
+                data.jobs.push(job);
+                return true;
+            }
+            if (direction === 'up' && index > 0) {
+                [data.jobs[index - 1], data.jobs[index]] = [data.jobs[index], data.jobs[index - 1]];
+                return true;
+            }
+            if (direction === 'down' && index < data.jobs.length - 1) {
+                [data.jobs[index + 1], data.jobs[index]] = [data.jobs[index], data.jobs[index + 1]];
+                return true;
+            }
+            return false;
+        }
+        if (kind === 'delete') {
+            const before = data.jobs.length;
+            data.jobs = data.jobs.filter((x) => !x || x.task !== task);
+            changed = before !== data.jobs.length;
+            if (payload.scope === 'all') {
+                const recBefore = data.uncompletedJobs.length;
+                data.uncompletedJobs = data.uncompletedJobs.filter((x) => !x || x.task !== task);
+                changed = changed || recBefore !== data.uncompletedJobs.length;
+            }
+            return changed;
+        }
+        if (kind === 'clear-done') {
+            const jobBefore = data.jobs.length;
+            data.jobs = data.jobs.filter((x) => !x || !(Number(x.finishAt) > 0 || workspaceRecordFinished(x)));
+            const recBefore = data.uncompletedJobs.length;
+            data.uncompletedJobs = data.uncompletedJobs.filter((x) => !x || !workspaceRecordFinished(x));
+            return jobBefore !== data.jobs.length || recBefore !== data.uncompletedJobs.length;
+        }
+        if (kind === 'complete') {
+            const jobBefore = data.jobs.length;
+            data.jobs = data.jobs.filter((x) => !x || x.task !== task);
+            changed = jobBefore !== data.jobs.length;
+            const existing = data.uncompletedJobs.find((x) => x && x.task === task);
+            const rec = {
+                task,
+                description: String(payload.description != null ? payload.description : (existing && existing.description) || '').slice(0, 300),
+                createAt: Number(existing && existing.createAt) || Date.now(),
+                progress: progress || { finished: 0, error: 0, total: 0 },
+            };
+            // 只有成功完成才写 finishAt；失败记录保持“未完成”，站点「重试未完成」才会再次拾取
+            if (payload.state === 'done') rec.finishAt = Number(payload.finishAt) || Date.now();
+            data.uncompletedJobs = data.uncompletedJobs.filter((x) => !x || x.task !== task);
+            data.uncompletedJobs.push(rec);
+            return true;
+        }
+        if (kind === 'progress') {
+            const job = data.jobs.find((x) => x && x.task === task);
+            if (job) {
+                if (progress) job.progress = progress;
+                if (payload.description) job.description = String(payload.description).slice(0, 300);
+                return true;
+            }
+            const rec = data.uncompletedJobs.find((x) => x && x.task === task);
+            if (rec && progress) { rec.progress = progress; return true; }
+            return false;
+        }
+        return false;
+    };
+    const daemonApplyWorkspaceOps = async (base, limit = 50) => {
+        let claim = null;
+        try {
+            const res = await fetch(`${base}/workspace/ops/claim`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ claimId: `tm-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`, limit }),
+            });
+            if (!res.ok) return { ok: false, error: `claim HTTP ${res.status}` };
+            claim = await res.json().catch(() => null);
+        } catch (e) {
+            return { ok: false, error: String((e && e.message) || e) };
+        }
+        const claimId = String((claim && claim.claimId) || '');
+        const ops = claim && Array.isArray(claim.ops) ? claim.ops : [];
+        if (!claimId || ops.length === 0) return { ok: true, applied: 0, failed: 0, ops: 0 };
+        const data = readWorkspaceGptDataForOps();
+        const results = [];
+        let changed = false;
+        if (!data) {
+            ops.forEach((op) => results.push({ id: op.id, ok: false, error: 'workspace-gpt 不可读' }));
+        } else {
+            for (const op of ops) {
+                try {
+                    if (applyWorkspaceOp(data, op)) changed = true;
+                    results.push({ id: op.id, ok: true });
+                } catch (e) {
+                    results.push({ id: op.id, ok: false, error: String((e && e.message) || e).slice(0, 300) });
+                }
+            }
+            if (changed) {
+                try {
+                    await StorageUtils._setData(WORKSPACE_GPT_JOBS_KEY, data);
+                } catch (e) {
+                    const err = '写入 workspace-gpt 失败：' + String((e && e.message) || e).slice(0, 200);
+                    results.forEach((r) => { r.ok = false; r.error = err; });
+                }
+            }
+        }
+        try {
+            await fetch(`${base}/workspace/ops/ack`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ claimId, results }),
+            });
+        } catch (e) {
+            // ack 丢失：60s 租约到期后 daemon 会重新 claim，操作幂等，安全重放
+            return { ok: false, error: 'ack 失败：' + String((e && e.message) || e), applied: results.filter((r) => r.ok).length, failed: results.filter((r) => !r.ok).length };
+        }
+        // 写回成功后强制推一次快照，让 daemon 立即拿到规范状态（不依赖指纹）
+        if (changed) await daemonPushWorkspace(base, { silent: true, auto: true, force: true });
+        return { ok: true, applied: results.filter((r) => r.ok).length, failed: results.filter((r) => !r.ok).length, ops: ops.length };
+    };
+
+    // ---- daemon → 浏览器：addon 抓取通道（只搬运请求与响应，不解析任何站点页面） ----
+    const pageGlobal = () => { try { return typeof unsafeWindow !== 'undefined' ? unsafeWindow : window; } catch (e) { return window; } };
+    const bytesToBase64 = (input) => {
+        const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+        let binary = '';
+        for (let i = 0; i < bytes.length; i += 0x8000) {
+            binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+        }
+        return btoa(binary);
+    };
+    const daemonAddonReady = async (timeoutMs = 5000) => {
+        const w = pageGlobal();
+        if (w.Addon) return w.Addon;
+        if (!document.documentElement.hasAttribute('data-auto-novel-addon')) return null;
+        await new Promise((resolve) => {
+            let done = false;
+            const finish = () => { if (done) return; done = true; clearTimeout(timer); try { w.removeEventListener('auto-novel-addon-ready', finish); } catch (e) { } resolve(); };
+            const timer = setTimeout(finish, Math.max(500, Number(timeoutMs) || 5000));
+            try { w.addEventListener('auto-novel-addon-ready', finish, { once: true }); } catch (e) { finish(); }
+            if (w.Addon) finish();
+        });
+        return w.Addon || null;
+    };
+    const daemonRedirectOf = (source) => {
+        try {
+            if (source && Array.isArray(source.redirectUrls) && source.redirectUrls.length > 0) {
+                return String(source.redirectUrls[source.redirectUrls.length - 1] || '');
+            }
+            if (source && typeof source.redirectUrl === 'string') return source.redirectUrl;
+        } catch (e) { }
+        return '';
+    };
+    const daemonBridgePerform = async (request) => {
+        const addon = await daemonAddonReady(8000);
+        if (!addon) throw new Error('页面未加载 addon（打开 n.novelia.cc 或安装 auto-novel addon）');
+        const headers = request.headers && typeof request.headers === 'object' ? request.headers : {};
+        const init = { method: request.method || 'GET', headers };
+        if (request.bodyB64) {
+            const binary = atob(String(request.bodyB64));
+            const bytes = new Uint8Array(binary.length);
+            for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+            init.body = bytes;
+        }
+        let resp = null;
+        let reqUrl = String(request.url || '');
+        if (request.transport === 'tab') {
+            const provider = String(request.provider || '');
+            if (provider === 'hameln' && typeof addon.cookiesPatch === 'function') {
+                try {
+                    await addon.cookiesPatch({ url: 'https://syosetu.org', patches: { over18: { name: 'over18', domain: 'syosetu.org', value: 'off' } } });
+                    await addon.cookiesPatch({ url: 'https://h.syosetu.org', patches: { over18: { name: 'over18', domain: 'h.syosetu.org', value: 'off' } } });
+                } catch (e) { }
+            }
+            let tabUrl = String(request.tabUrl || '');
+            try { if (!tabUrl) tabUrl = new URL(reqUrl).origin; } catch (e) { tabUrl = reqUrl; }
+            resp = await addon.tabFetch({ tabUrl, forceWaitForLoad: request.forceWaitForLoad === true }, reqUrl, init);
+            // hameln 会经 over18 中转页重定向：跟随 addon 暴露的最终地址，最多 5 跳
+            for (let i = 0; i < 5 && resp && resp.redirected; i += 1) {
+                const next = daemonRedirectOf(resp);
+                if (!next) break;
+                reqUrl = next;
+                let nextBase = '';
+                try { nextBase = new URL(reqUrl).origin; } catch (e) { nextBase = tabUrl; }
+                resp = await addon.tabFetch({ tabUrl: nextBase }, reqUrl, init);
+            }
+        } else {
+            if (typeof addon.fetch !== 'function') throw new Error('addon 不支持 fetch');
+            resp = await addon.fetch(reqUrl, init);
+        }
+        if (!resp) throw new Error('addon 没有返回响应');
+        const outHeaders = {};
+        try { resp.headers.forEach((value, key) => { outHeaders[key] = String(value); }); } catch (e) { }
+        const buf = await resp.arrayBuffer();
+        return {
+            status: Number(resp.status) || 200,
+            statusText: String(resp.statusText || ''),
+            headers: outHeaders,
+            bodyB64: buf && buf.byteLength ? bytesToBase64(new Uint8Array(buf)) : '',
+        };
+    };
+
+    // 共用推送：四个入口各有明确意图，别再让调用点自己拼 silent/auto/skipWorkspace/withWorkers。
+    //   manual               面板「Daemon 连接」：凭据 + 翻译器清单 + 工作区快照，带成功/失败通知
+    //   auto                 指纹变化触发的自动同步：只刷 token，跳过工作区（由 tick 单独判脏）
+    //   console-credentials  控制台「从站点同步」/ 401 自愈：只刷 token（与 auto 同样的载荷，语义不同）
+    //   console-workers      控制台端点池「从站点导入翻译器」：连带清单，整表覆盖 daemon 端点池
+    // withWorkers=false 时 body **省略 workers**（别传空数组——daemon 会当整表清空）。
+    // 通知一律由调用方按意图决定（这里 silent 的入口不弹 toast）。
+    const DAEMON_PUSH_INTENTS = {
+        manual: { silent: false, auto: false, skipWorkspace: false, withWorkers: true },
+        auto: { silent: true, auto: true, skipWorkspace: true, withWorkers: false },
+        'console-credentials': { silent: true, auto: true, skipWorkspace: true, withWorkers: false },
+        'console-workers': { silent: true, auto: true, skipWorkspace: true, withWorkers: true },
+    };
+    const daemonPushCredentials = async (cfg, { intent } = {}) => {
+        // 未知/缺失 intent 绝不回落到 manual：那是「整表覆盖端点池」的最重语义，且默认静默。
+        // 宁可失败让人看见，也别让一处笔误（或按旧文档传 withWorkers 布尔）把用户的端点池覆盖回站点旧清单。
+        const mode = DAEMON_PUSH_INTENTS[intent];
+        if (!mode) {
+            console.warn('[daemon] daemonPushCredentials 收到未知 intent（只接受 manual / auto / console-credentials / console-workers）：', intent);
+            return { ok: false, error: 'bad_intent' };
+        }
+        const { silent, auto, skipWorkspace, withWorkers } = mode;
         const base = (getModuleSetting(cfg, 'Daemon 地址') || '').trim().replace(/\/$/, '');
-        const lnaHintOf = (e) => (e instanceof TypeError && window.location.protocol === 'https:')
-            ? '；HTTPS 页面若被浏览器拦（Failed to fetch），在地址栏允许本站的本地网络访问权限'
-            : '';
         if (!base) {
             daemonSetStatus(cfg, '未配置');
             if (!silent) NotificationUtils.showError('未配置 Daemon 地址（如 http://127.0.0.1:7331）');
@@ -1948,30 +2632,36 @@
         if (!ping || !ping.ok) {
             daemonSetStatus(cfg, '离线');
             if (window._NTRToolBox && typeof window._NTRToolBox.refreshDaemonGlance === 'function') window._NTRToolBox.refreshDaemonGlance(true);
-            if (!silent) NotificationUtils.showError(`daemon 不可达（${base}）：是否在跑？node daemon/index.mjs serve${lnaHintOf(new TypeError())}`);
+            if (!silent) NotificationUtils.showError(`daemon 不可达（${base}）：是否在跑？node daemon/index.mjs serve${daemonLnaHint(new TypeError())}`);
             return { ok: false, error: 'offline' };
         }
         const token = daemonReadToken();
         if (!token) {
+            // 工作区快照不依赖登录态：能读就推，读不到再报凭据问题
+            const workspace = await daemonPushWorkspace(base, { silent: true, auto, force: !auto });
             daemonSetStatus(cfg, `在线 ${ping.version || ''} · 未同步（读不到站内凭据，请先登录）`);
             if (!silent) NotificationUtils.showError('读不到站点凭据（web-kit:session:v1 / auth-v2 / auth）：请先在站点登录');
-            return { ok: false, error: 'no_token' };
+            return { ok: false, error: 'no_token', workspace };
         }
-        const workers = readWorkspaceGptWorkers();
+        const workers = withWorkers ? readWorkspaceGptWorkers() : [];
         try {
             const res = await fetch(`${base}/auth`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ token, workers, origin: window.location.origin, auto: !!auto }),
+                body: JSON.stringify({ token, ...(withWorkers ? { workers } : {}), origin: window.location.origin, auto: !!auto }),
             });
             if (!res.ok) throw new Error(`HTTP ${res.status}`);
-            const fp = daemonFingerprint(token, workers);
+            const fp = daemonFingerprint(token);
             try { localStorage.setItem(DAEMON_FP_KEY, fp); } catch (e) { }
-            daemonSetStatus(cfg, `在线 ${ping.version || ''} · 已同步 ${new Date().toLocaleString()}`);
-            if (!silent) NotificationUtils.showSuccess(`已同步到 Daemon（${ping.version || 'daemon'}）：凭据 + ${workers.length} 个翻译器`);
-            return { ok: true, version: ping.version || '', workers: workers.length, fingerprint: fp };
+            // 手动推送 = 凭据 + 工作区快照一起推；自动链路由 daemonAutoSync 按各自指纹决定
+            const ws = skipWorkspace ? null : await daemonPushWorkspace(base, { silent: true, auto, force: !auto });
+            const wsTail = ws && ws.ok ? (ws.readable ? ` · 工作区 ${ws.jobs} 个任务` : ' · 工作区不可读') : '';
+            const credTail = withWorkers ? `凭据 + ${workers.length} 个翻译器` : '凭据（翻译器清单未推送，需手动同步）';
+            daemonSetStatus(cfg, `在线 ${ping.version || ''} · 已同步 ${new Date().toLocaleString()}${wsTail}`);
+            if (!silent) NotificationUtils.showSuccess(`已同步到 Daemon（${ping.version || 'daemon'}）：${credTail}${wsTail}`);
+            return { ok: true, version: ping.version || '', workers: workers.length, withWorkers, fingerprint: fp, workspace: ws };
         } catch (e) {
-            if (!silent) NotificationUtils.showError(`同步失败：${(e && e.message) || e}（daemon 是否在跑？node daemon/index.mjs serve${lnaHintOf(e)}）`);
+            if (!silent) NotificationUtils.showError(`同步失败：${(e && e.message) || e}（daemon 是否在跑？node daemon/index.mjs serve${daemonLnaHint(e)}）`);
             return { ok: false, error: String((e && e.message) || e) };
         }
     };
@@ -1987,7 +2677,7 @@
             newStringSetting('bind', 'none'),
         ],
         run: async function (cfg) {
-            await daemonPushCredentials(cfg, { silent: false, auto: false });
+            await daemonPushCredentials(cfg, { intent: 'manual' });
         },
     };
 
@@ -2066,10 +2756,11 @@
         },
     };
 
-    // 站点新版「GPT工作区BETA」(/workspace/gpt-pipeline) 用的是另一个存储键 workspace-gpt-pipeline，
-    // 翻译器不会自动搬过去 —— 这个模块就是把老工作区的 GPT 翻译器一键复制过去（任务队列不搬）
-    const moduleCopyWorkersToBeta = {
-        name: '复制翻译器到BETA工作区',
+    // 一次性迁移：上游 2026-10-20 删除旧 GPT 工作区后，旧 workspace-gpt 里的翻译器站点已不再展示。
+    // 普通读取只看 workspace-gpt-pipeline；这个模块是唯一按需读取旧 workers 的入口。
+    // 只合并 worker，不动旧仓数据，也不动新仓的 jobs/uncompletedJobs。
+    const moduleMergeLegacyWorkers = {
+        name: '合并旧工作区翻译器',
         type: 'onclick',
         whitelist: ['/workspace', '/novel', '/wenku', '/favorite'],
         settings: [
@@ -2084,40 +2775,44 @@
                     return raw ? (JSON.parse(raw) || {}) : {};
                 } catch (e) { return {}; }
             };
-            const BETA_KEY = 'workspace-gpt-pipeline';
-            // 'web' 类型是老工作区里被站点自己淘汰的（chat.openai.com 那套），不搬
-            const src = (readStore('workspace-gpt').workers || []).filter((w) => w && w.id && w.endpoint && w.type !== 'web');
+            const legacy = readStore('workspace-gpt');
+            const rawWorkers = Array.isArray(legacy.workers) ? legacy.workers : [];
+            const invalid = rawWorkers.filter((w) => !w || !w.id || !w.endpoint).length;
+            const src = rawWorkers.filter((w) => w && w.id && w.endpoint);
             if (src.length === 0) {
-                NotificationUtils.showWarning('老「GPT工作区」里没有可复制的翻译器');
+                NotificationUtils.showWarning(`旧工作区（workspace-gpt）里没有可合并的翻译器${invalid ? `（跳过无效 ${invalid} 个）` : ''}`);
                 return;
             }
-            const betaRaw = readStore(BETA_KEY);
-            const beta = {
-                workers: Array.isArray(betaRaw.workers) ? betaRaw.workers : [],
-                jobs: Array.isArray(betaRaw.jobs) ? betaRaw.jobs : [],
-                uncompletedJobs: Array.isArray(betaRaw.uncompletedJobs) ? betaRaw.uncompletedJobs : [],
-            };
-            let added = 0, updated = 0, skipped = 0;
+            const target = await StorageUtils._getData(WORKSPACE_GPT_KEY);
+            let added = 0, updated = 0, skipped = 0, web = 0;
             src.forEach((w) => {
-                const i = beta.workers.findIndex((x) => x && x.id === w.id);
-                if (i < 0) { beta.workers.push(Object.assign({}, w)); added++; }
-                else if (overwrite) { beta.workers[i] = Object.assign({}, w); updated++; }
+                // 'web' 类型是站点早已淘汰的 chat.openai.com 模式，不迁移
+                if (w.type === 'web') { web++; return; }
+                const i = target.workers.findIndex((x) => x && x.id === w.id);
+                if (i < 0) { target.workers.push(Object.assign({}, w)); added++; }
+                else if (overwrite) { target.workers[i] = Object.assign({}, w); updated++; }
                 else skipped++;
             });
+            const tail = [
+                added ? `新增 ${added}` : '',
+                updated ? `覆盖 ${updated}` : '',
+                skipped ? `跳过同名 ${skipped}` : '',
+                web ? `跳过旧 web ${web}` : '',
+                invalid ? `跳过无效 ${invalid}` : '',
+            ].filter(Boolean).join('，');
             if (added + updated === 0) {
-                NotificationUtils.showWarning(`BETA 工作区里已有同名翻译器（${skipped} 个），勾选「覆盖同名翻译器」可更新`);
+                const reason = skipped > 0 ? `新工作区已有同名翻译器（${skipped} 个）` : '没有可迁移的翻译器';
+                NotificationUtils.showWarning(`${reason}${tail ? `（${tail}）` : ''}${skipped > 0 ? '；勾选「覆盖同名翻译器」可更新' : ''}`);
                 return;
             }
-            const text = JSON.stringify(beta);
-            localStorage.setItem(BETA_KEY, text);
-            // 通知页面上已经打开的 BETA 工作区（VueUse 的 useLocalStorage 监听 storage 事件），避免它下一次保存把我们的写入顶掉
-            window.dispatchEvent(new StorageEvent('storage', { key: BETA_KEY, newValue: text, url: location.href, storageArea: localStorage }));
-            NotificationUtils.showSuccess(`已复制 ${added} 个翻译器到 BETA 工作区${updated ? `，更新 ${updated} 个` : ''}${skipped ? `，跳过同名 ${skipped} 个` : ''}`);
+            await StorageUtils._setData(WORKSPACE_GPT_KEY, target);
+            NotificationUtils.showSuccess(`已合并 ${added + updated} 个旧工作区翻译器到新工作区（${tail}）`);
         },
     };
 
     // 站点工作区（翻译器 + 任务队列）的备份/恢复：导出/导入本机 localStorage 的
-    // workspace-gpt / workspace-gpt-pipeline / workspace-sakura（「GPT工作区BETA」的任务队列也存在 workspace-gpt 里），
+    // workspace-gpt-pipeline / workspace-gpt / workspace-sakura（gpt-pipeline 的任务队列存在 workspace-gpt；
+    // 旧 GPT 工作区已删除，workspace-gpt 只备份队列与完成记录），
     // 可选打包脚本自己的术语队列（IndexedDB）。契约与文件格式：docs/cleanroom/spec-02-helper-layer.md §5
     const moduleWorkspaceBackup = {
         name: '工作区备份',
@@ -2132,162 +2827,9 @@
         },
     };
 
-    // 把老工作区 workspace-gpt 与「GPT工作区BETA」workspace-gpt-pipeline 的翻译器当成同一份配置（按 id 映射），
-    // 三路合并后写回两边：base = 上次同步的结果（存在我们自己的 ntr-workspace-sync，站点键不碰）。
-    //   · 只在一边出现的翻译器 → 复制到另一边
-    //   · 上次同步后从一边消失的 → 另一边也删掉（删除能生效，不会"复活"）
-    //   · 同一条的某个字段两边都改了 → 按「当前所在的工作区」取值（不在工作区页面时按老工作区）
-    // 任务队列（jobs/uncompletedJobs）各自保留不动；老式 type:'web' 翻译器不参与（站点自己已淘汰）。
-    const WORKSPACE_SYNC_STATE = 'ntr-workspace-sync';
-    const WORKSPACE_PAIR = { legacy: 'workspace-gpt', beta: 'workspace-gpt-pipeline' };
-
-    const readWorkspaceStoreFull = (key) => {
-        let obj = {};
-        try {
-            const raw = localStorage.getItem(key);
-            obj = raw ? (JSON.parse(raw) || {}) : {};
-        } catch (e) { obj = {}; }
-        return {
-            workers: Array.isArray(obj.workers) ? obj.workers : [],
-            jobs: Array.isArray(obj.jobs) ? obj.jobs : [],
-            uncompletedJobs: Array.isArray(obj.uncompletedJobs) ? obj.uncompletedJobs : [],
-        };
-    };
-    const syncableWorker = (w) => !!w && !!w.id && w.type !== 'web';
-    const sameJson = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-    const workerSig = (w) => JSON.stringify([w.endpoint, w.model, w.key]);
-
-    const mergeWorkerFields = (a, b, baseW, preferSide) => {
-        const out = {};
-        const keys = new Set([...Object.keys(a || {}), ...Object.keys(b || {}), ...Object.keys(baseW || {})]);
-        keys.forEach((k) => {
-            const av = a ? a[k] : undefined;
-            const bv = b ? b[k] : undefined;
-            const baseV = baseW ? baseW[k] : undefined;
-            if (sameJson(av, bv)) { if (av !== undefined) out[k] = av; return; }
-            if (sameJson(av, baseV)) { if (bv !== undefined) out[k] = bv; return; }   // 只有 BETA 改过
-            if (sameJson(bv, baseV)) { if (av !== undefined) out[k] = av; return; }   // 只有老工作区改过
-            const pick = preferSide === 'beta' ? bv : av;
-            if (pick !== undefined) out[k] = pick;
-        });
-        return out;
-    };
-
-    const currentWorkspaceSide = () => {
-        if (location.pathname.includes('/workspace/gpt-pipeline')) return 'beta';
-        if (location.pathname.includes('/workspace/gpt')) return 'legacy';
-        return null;
-    };
-
-    const syncWorkspaceTranslators = (preferSide) => {
-        const L = readWorkspaceStoreFull(WORKSPACE_PAIR.legacy);
-        const B = readWorkspaceStoreFull(WORKSPACE_PAIR.beta);
-        let base = {};
-        let hasBase = false;
-        try {
-            const raw = localStorage.getItem(WORKSPACE_SYNC_STATE);
-            if (raw) { base = (JSON.parse(raw) || {}).workers || {}; hasBase = true; }
-        } catch (e) { base = {}; }
-
-        const toMap = (workers) => {
-            const m = new Map();
-            workers.filter(syncableWorker).forEach((w) => m.set(String(w.id), w));
-            return m;
-        };
-        const lMap = toMap(L.workers);
-        const bMap = toMap(B.workers);
-
-        // 内容一样但 id 不同（老工作区用自定义名字、BETA 弹窗拿模型名当 id）→ 视为同一条，统一用老工作区的 id
-        const bTwin = new Map();
-        bMap.forEach((w, id) => { const s = workerSig(w); if (!bTwin.has(s)) bTwin.set(s, id); });
-        lMap.forEach((w, id) => {
-            if (bMap.has(id)) return;
-            const twin = bTwin.get(workerSig(w));
-            if (twin && !lMap.has(twin)) {
-                bMap.set(id, bMap.get(twin));
-                bMap.delete(twin);
-                bTwin.delete(workerSig(w));
-            }
-        });
-
-        const beforeIds = new Set([...lMap.keys(), ...bMap.keys()]);
-        const merged = new Map();
-        let added = 0, updated = 0, removed = 0;
-        [...new Set([...beforeIds, ...Object.keys(base)])].forEach((id) => {
-            const a = lMap.get(id), b = bMap.get(id);
-            const baseW = base[id];
-            if (baseW && !a && !b) { removed++; return; }        // 两边都删了
-            if (baseW && a && !b) { removed++; return; }         // BETA 删了 → 老工作区跟着删（删除优先）
-            if (baseW && !a && b) { removed++; return; }         // 老工作区删了 → BETA 跟着删
-            if (!a && !b) return;
-            if (!baseW && a && !b) { merged.set(id, Object.assign({}, a, { id })); added++; return; }
-            if (!baseW && !a && b) { merged.set(id, Object.assign({}, b, { id })); added++; return; }
-            const m = mergeWorkerFields(a, b, baseW || {}, preferSide);
-            m.id = id;
-            if (!sameJson(m, a) || !sameJson(m, b)) updated++;
-            merged.set(id, m);
-        });
-
-        const orderedIds = [];
-        const seenId = new Set();
-        [lMap, bMap].forEach((map) => map.forEach((_, id) => {
-            if (!merged.has(id) || seenId.has(id)) return;
-            seenId.add(id);
-            orderedIds.push(id);
-        }));
-        const mergedWorkers = orderedIds.map((id) => merged.get(id));
-
-        // 不参与同步的条目（web 类型等）原样留在各自存储里
-        let wrote = 0;
-        const apply = (key, store, keepTail) => {
-            const next = mergedWorkers.concat(keepTail);
-            if (sameJson(store.workers, next)) return;
-            const text = JSON.stringify({ workers: next, jobs: store.jobs, uncompletedJobs: store.uncompletedJobs });
-            localStorage.setItem(key, text);
-            // 让页面上已打开的工作区（VueUse 的 useLocalStorage 监听 storage）同步，避免它下次保存把写入顶掉
-            window.dispatchEvent(new StorageEvent('storage', { key, newValue: text, url: location.href, storageArea: localStorage }));
-            wrote++;
-        };
-        apply(WORKSPACE_PAIR.legacy, L, L.workers.filter((w) => !syncableWorker(w)));
-        apply(WORKSPACE_PAIR.beta, B, B.workers.filter((w) => !syncableWorker(w)));
-
-        if (added + updated + removed > 0 || !hasBase) {
-            localStorage.setItem(WORKSPACE_SYNC_STATE, JSON.stringify({ at: Date.now(), workers: Object.fromEntries(merged) }));
-        }
-        return { added, updated, removed, wrote, total: mergedWorkers.length };
-    };
-
-    // 离开任一工作区页面后仍在跑（keep 模块在被启动后跨页面持续轮询），所以"切出时同步"是靠下一次轮询落地的
-    const moduleWorkspaceSync = {
-        name: '工作区翻译器自动同步',
-        type: 'keep',
-        whitelist: ['/novel', '/wenku', '/favorite', '/workspace'],
-        settings: [
-            newBooleanSetting('自动同步', true),
-            newStringSetting('bind', 'none'),
-        ],
-        _lastRun: 0,
-        _interval: 3000,
-        _wasActive: false,
-        run: async function (cfg) {
-            if (getModuleSetting(cfg, '自动同步') === false) return;
-            const now = Date.now();
-            if (!this._wasActive) {
-                this._wasActive = true;
-                NotificationUtils.showSuccess('工作区翻译器自动同步已开启（老工作区 ⇄ BETA 工作区）');
-            }
-            if (now - this._lastRun < this._interval) return;
-            this._lastRun = now;
-            try {
-                const r = syncWorkspaceTranslators(currentWorkspaceSide());
-                if (r.added + r.updated + r.removed > 0) {
-                    NotificationUtils.showSuccess(`工作区翻译器已同步：新增 ${r.added} · 更新 ${r.updated} · 删除 ${r.removed}`);
-                }
-            } catch (e) {
-                console.error('工作区翻译器自动同步失败', e);
-            }
-        },
-    };
+    // 旧「工作区翻译器自动同步」已随上游删除旧 GPT 工作区一并退役：
+    // 旧 workspace-gpt 不再有站点 UI，pipeline 是唯一活跃的翻译器仓；需要迁移旧数据时用「合并旧工作区翻译器」。
+    // 历史快照键 ntr-workspace-sync 不再读写（保留原值，可手动清理）。
 
     const defaultModules = [
         moduleAddSakuraTranslator,
@@ -2296,6 +2838,7 @@
         moduleLaunchTranslator,
         moduleQueueSakuraV2,
         moduleQueueGPTV2,
+        moduleDaemonQueueAdd,
         moduleAutoRetry,
         moduleClearJobs,
         moduleFillGlossary,
@@ -2307,10 +2850,9 @@
         moduleSentenceFix,
         moduleGlossaryRollback,
         moduleGlossaryQueue,
-        moduleCopyWorkersToBeta,
+        moduleMergeLegacyWorkers,
         moduleWorkspaceBackup,
         moduleDaemonSync,
-        moduleWorkspaceSync,
         moduleSyncStorage,
     ];
 
@@ -2350,8 +2892,18 @@
             return `wenku/${series}/${volume}?level=${mode}&forceMetadata=false&startIndex=0&endIndex=65536`;
         }
 
-        static webLinkBuilder(path, from = 0, to = 65536, mode) {
-            return `web${path}?level=${mode}&forceMetadata=false&startIndex=${from}&endIndex=${to}`;
+        // 浏览器爬虫任务只支持这六个源站（与 daemon/workspace-task.mjs 的 CRAWLER_PROVIDERS 同一份白名单）；
+        // 其它源站即使勾了「浏览器爬虫」也不写标记，免得 daemon 判 supported=false、站点 worker 硬抓。
+        static CRAWLER_PROVIDERS = ['syosetu', 'kakuyomu', 'novelup', 'hameln', 'alphapolis', 'pixiv'];
+
+        // useBrowserCrawler 只在 true 且源站在白名单内时追加，且位置对齐站点 TranslateTaskDescriptor
+        // （level → forceMetadata → useBrowserCrawler → startIndex → endIndex）；false 时输出与旧版逐字节一致。
+        static webLinkBuilder(path, from = 0, to = 65536, mode, useBrowserCrawler = false) {
+            const provider = String(path).replace(/^\//, '').split('/')[0];
+            const crawler = (useBrowserCrawler && TaskUtils.CRAWLER_PROVIDERS.includes(provider))
+                ? '&useBrowserCrawler=true'
+                : '';
+            return `web${path}?level=${mode}&forceMetadata=false${crawler}&startIndex=${from}&endIndex=${to}`;
         }
 
         static wenkuIds() {
@@ -2359,17 +2911,53 @@
                 .map((a) => a.getAttribute('href').split('/wenku/')[1]);
         }
 
+        // /novel 列表页站点固定 20 条一页（XPagination + useWebNovelList 都是 20）；「单次撷取web数量」
+        // 只改一次取多少条，不能改站点分页步长——直接拿 page-1 配 pageSize=limit 会让第 2 页起窗口错位。
+        static WEB_LIST_PAGE_SIZE = 20;
+
+        // 当前站点页首条在 API 里的绝对下标（page 从 URL 取，缺省/0/非法都按第 1 页）
+        static webListStartIndex() {
+            const page = Math.max(parseInt(new URLSearchParams(location.search).get('page')) || 1, 1);
+            return (page - 1) * TaskUtils.WEB_LIST_PAGE_SIZE;
+        }
+
+        // 站点 whoami.hasNsfwAccess 的复刻：角色 >= restricted（banned 除外）且账号满 30 天。
+        // 出处 auto-novel web/src/stores/useWhoamiStore.ts + @novelia/web-kit auth/session.ts（roleLevels/crat）
+        static siteHasNsfwAccess() {
+            try {
+                const encoded = String(readSiteToken().token || '').split('.')[1];
+                if (!encoded) return false;
+                const base64 = encoded.replace(/-/g, '+').replace(/_/g, '/');
+                const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
+                const bytes = Uint8Array.from(atob(padded), (c) => c.charCodeAt(0));
+                const claims = JSON.parse(new TextDecoder().decode(bytes)) || {};
+                const roleLevel = { admin: 4, trusted: 3, member: 2, restricted: 1, banned: 0 }[claims.role];
+                const createdAt = Number(claims.crat) * 1000;
+                return Number.isFinite(roleLevel) && roleLevel >= 1
+                    && Number.isFinite(createdAt)
+                    && Date.now() - createdAt >= 30 * 24 * 60 * 60 * 1000;
+            } catch (e) {
+                return false;
+            }
+        }
+
         // 搜索接口 URL：筛选条件来自列表页 URL 参数（selected 依次为 站点位掩码/类型/分级/翻译/排序）
-        static webSearchApi(limit = 20) {
+        // apiPage 省略 → 按「站点页首条 / 每页条数」推算；level 省略 → 对齐站点页面的缺省分级
+        // （有 NSFW 权限=全部 0，否则=一般向 1 —— level=0 在服务端算 NSFW，游客会被 401）。
+        static webSearchApi(limit = 20, level = null, apiPage = null) {
             const params = new URLSearchParams(location.search);
-            const page = Math.max(parseInt(params.get('page')) - 1 || 0, 0);
-            const query = params.get('query') || '';
             const picked = params.getAll('selected').map(Number);
+            const query = params.get('query') || '';
             const providerVal = picked[0] ?? 0xff;
             const typeVal = picked[1] ?? 0;
-            const levelVal = picked[2] ?? 0;
+            const levelVal = (level === null)
+                ? (picked[2] ?? (TaskUtils.siteHasNsfwAccess() ? 0 : 1))
+                : level;
             const translateVal = picked[3] ?? 0;
             const sortVal = picked[4] ?? 0;
+            const page = (apiPage === null)
+                ? Math.floor(TaskUtils.webListStartIndex() / limit)
+                : apiPage;
 
             const providerBits = { kakuyomu: 1, syosetu: 2, novelup: 4, hameln: 8, pixiv: 16, alphapolis: 32 };
             const allProviders = Object.keys(providerBits).join(',');
@@ -2385,6 +2973,31 @@
                 + `&translate=${translateVal}&sort=${sortVal}`;
         }
 
+        // 取「从当前站点页首条开始」的 limit 条（pageSize 上限 100 由服务端 validatePageSize 卡）。
+        // 站点分页步长固定 20，而 API 只有 page×pageSize 一种定位方式：limit≠20 时要跨页取，
+        // 再按首条在窗口里的偏移切片，否则第 2 页起会漏掉可见页的前几条。
+        // 缺省分级 401/403（读不到 token / 账号不满 30 天）时回退到一般向重试一次。
+        static async fetchWebList(limit = 20, r18Bypass) {
+            const pageSize = Math.min(100, Math.max(parseInt(limit) || 20, 1));
+            const start = TaskUtils.webListStartIndex();
+            const hasExplicitLevel = new URLSearchParams(location.search).getAll('selected')[2] !== undefined;
+            const firstPage = Math.floor(start / pageSize);
+            const offset = start - firstPage * pageSize;
+            const items = [];
+            for (let apiPage = firstPage, guard = 0; guard < 10; guard++, apiPage++) {
+                let res = await script.fetch(`${window.location.origin}${TaskUtils.webSearchApi(pageSize, null, apiPage)}`, r18Bypass);
+                if (!res.ok && !hasExplicitLevel && (res.status === 401 || res.status === 403)) {
+                    res = await script.fetch(`${window.location.origin}${TaskUtils.webSearchApi(pageSize, 1, apiPage)}`, r18Bypass);
+                }
+                if (!res.ok) throw new Error('Network response was not ok');
+                const data = await res.json();
+                const pageItems = Array.isArray(data.items) ? data.items : [];
+                items.push(...pageItems);
+                if (items.length >= offset + pageSize || pageItems.length < pageSize) break;
+            }
+            return items.slice(offset, offset + pageSize);
+        }
+
         // 每本还差多少章：normal 档按站点进度扣减（可钳到 0），其余档全量
         static _chaptersLeft(novel, mode, clipAtZero) {
             if (mode !== 'normal') return novel.total;
@@ -2393,8 +3006,32 @@
             return clipAtZero ? Math.max(left, 0) : left;
         }
 
+        // 排队统计：常规档因已翻完被跳过的本数 / 连章节数都没有（total<=0）的本数。
+        // 只用于提示，不改变切分行为（常规模式不重排已翻完的书是站点语义，不提供开关）。
+        static bookQueueSkip(books, mode) {
+            let completed = 0;
+            let empty = 0;
+            books.forEach((novel) => {
+                const total = Number(novel.total);
+                if (!(total > 0)) { empty++; return; }
+                if (mode === 'normal' && TaskUtils._chaptersLeft(novel, mode, true) <= 0) completed++;
+            });
+            return { completed, empty };
+        }
+
+        // 排队提示尾缀：把「新增 / 已在队列 / 常规跳过已翻完 / 无章节」讲清楚，下次「少几条」一眼能定位
+        static queueSuffix(stats) {
+            if (!stats) return '';
+            const parts = [];
+            if (stats.added > 0) parts.push(`新增 ${stats.added} 个任务`);
+            if (stats.existing > 0) parts.push(`已在队列跳过 ${stats.existing} 个`);
+            if (stats.completed > 0) parts.push(`常规模式已翻完跳过 ${stats.completed} 本`);
+            if (stats.empty > 0) parts.push(`无章节跳过 ${stats.empty} 本`);
+            return parts.length ? `（${parts.join('，')}）` : '';
+        }
+
         // 智能分段：全库按缺口降序凑任务，块大小 = ⌈总缺口/任务数⌉，凑满 jobLimit 为止
-        static async assignTasksSmart(novels, jobLimit, chapterLimit, mode) {
+        static async assignTasksSmart(novels, jobLimit, chapterLimit, mode, useBrowserCrawler = false) {
             const left = (n) => TaskUtils._chaptersLeft(n, mode, true);
             const totalLeft = novels.reduce((sum, n) => sum + left(n), 0);
             if (totalLeft === 0) {
@@ -2414,8 +3051,9 @@
                 while (remain > 0 && used < jobLimit) {
                     const size = Math.min(remain, chunkSize);
                     result.push({
-                        task: TaskUtils.webLinkBuilder(novel.url, start, start + size, mode),
+                        task: TaskUtils.webLinkBuilder(novel.url, start, start + size, mode, useBrowserCrawler),
                         description: novel.description,
+                        bookKey: novel.bookKey || novel.url,
                     });
                     used++;
                     remain -= size;
@@ -2429,7 +3067,7 @@
         }
 
         // 固定分段：每本固定切 parts 块，末块吞余数；缺口 ≤0 的整本跳过
-        static async assignTasksStatic(novels, parts, mode) {
+        static async assignTasksStatic(novels, parts, mode, useBrowserCrawler = false) {
             const result = [];
             for (const novel of novels) {
                 const totalLeft = TaskUtils._chaptersLeft(novel, mode, false);
@@ -2441,16 +3079,99 @@
                     if (chunkStart >= startBase + totalLeft) continue;
                     const chunkEnd = (i === parts - 1) ? (startBase + totalLeft) : (chunkStart + chunkSize);
                     result.push({
-                        task: TaskUtils.webLinkBuilder(novel.url, chunkStart, chunkEnd, mode),
+                        task: TaskUtils.webLinkBuilder(novel.url, chunkStart, chunkEnd, mode, useBrowserCrawler),
                         description: novel.description,
+                        bookKey: novel.bookKey || novel.url,
                     });
                 }
             }
             return result;
         }
 
-        // 置顶按钮：reserve 时从最后一个 extra 往前数
+        // 工作区任务卡有两种 DOM（2026-10-30 上游把 GPT/Sakura 工作区重写成 WorkspaceView）：
+        //   旧：naive-ui 的 .n-list-item + .n-thing-*（现在只剩 /workspace/sakura 的 legacy 页还在用）
+        //   新：.task-item 任务卡 + 胶囊按钮（文案在 aria-label 上），进度条 role=progressbar aria-label="章节翻译进度"
+        // 「未完成」判定/重试/置顶两个分支都要认，别删任一回落。
+        static workspaceFlavor() {
+            if (document.querySelector('.task-item')) return 'pipeline';
+            if (document.querySelector('.n-list-item')) return 'legacy';
+            return 'none';
+        }
+
+        // 站点工作区 localStorage 里的 jobs / uncompletedJobs（键随页面走，非工作区页返回 null）
+        static workspaceJobState() {
+            const keys = StorageUtils.keysForPath(window.location.pathname);
+            if (!keys) return null;
+            let data = null;
+            try {
+                const raw = localStorage.getItem(keys.jobs);
+                data = raw ? JSON.parse(raw) : null;
+            } catch (e) {
+                data = null;
+            }
+            return {
+                jobs: data && Array.isArray(data.jobs) ? data.jobs : [],
+                records: data && Array.isArray(data.uncompletedJobs) ? data.uncompletedJobs : [],
+            };
+        }
+
+        // 未完成任务数：旧版按条目描述文案判定；新版任务卡不再写「未完成」（也没有记录区），
+        // 改按任务卡进度条 aria-valuenow/aria-valuemax 判定，卡片还没渲染时回落 localStorage 的 finishAt。
+        static workspaceUnfinishedCount() {
+            const flavor = TaskUtils.workspaceFlavor();
+            if (flavor === 'legacy') {
+                return [...document.querySelectorAll('.n-list-item')].filter((item) => {
+                    const desc = item.querySelector('.n-thing-main__description');
+                    return desc && desc.textContent.includes('未完成');
+                }).length;
+            }
+            if (flavor === 'pipeline') {
+                const cards = [...document.querySelectorAll('.task-item')];
+                if (cards.length) {
+                    return cards.filter((card) => {
+                        const bar = card.querySelector('[aria-label="章节翻译进度"]');
+                        if (!bar) return true;
+                        const now = Number(bar.getAttribute('aria-valuenow'));
+                        const max = Number(bar.getAttribute('aria-valuemax'));
+                        return !(max > 0 && now >= max);
+                    }).length;
+                }
+                const state = TaskUtils.workspaceJobState();
+                if (!state) return 0;
+                // 上游 getNextJob 的完成判定：有 finishAt，或 progress 已满
+                return state.jobs.filter((job) => {
+                    if (!job || job.finishAt) return false;
+                    const p = job.progress;
+                    return !(p && p.total > 0 && p.finished >= p.total);
+                }).length;
+            }
+            return 0;
+        }
+
+        // 重试按钮：旧版「重试未完成任务」（按未完成条目数连点）；
+        // 新版是区段级「重试失败」（一次重试全部失败章节，点一下就够），只在存在失败章节时渲染。
+        static findWorkspaceRetryButton() {
+            const legacy = [...document.querySelectorAll('button')]
+                .find((btn) => btn.textContent.includes('重试未完成任务'));
+            if (legacy) return legacy;
+            // 新工作区里任务卡上还有单卡的「重试失败」（icon-only，只有 aria-label），优先取区段级那个
+            const modern = [...document.querySelectorAll('[aria-label="重试失败"]')];
+            return modern.find((btn) => !btn.closest('.task-item')) || modern[0] || null;
+        }
+
+        // 置顶按钮：新版每张卡一个「移至队首」胶囊；旧版是 .n-thing-header__extra 里第一个按钮。
+        // reserve 时从最后一个往前数（两种结构语义一致：先把靠后的任务搬到队首，最终顺序不倒）。
         static async clickTaskMoveToTop(count, reserve = true) {
+            const chips = [...document.querySelectorAll('.task-item [aria-label="移至队首"]')];
+            if (chips.length) {
+                for (let i = 0; i < Math.min(count, chips.length); i++) {
+                    const button = chips[reserve ? (chips.length - i - 1) : i];
+                    if (button && !button.disabled) {
+                        button.click();
+                    }
+                }
+                return;
+            }
             const extras = document.querySelectorAll('.n-thing-header__extra');
             for (let i = 0; i < count; i++) {
                 const container = extras[reserve ? (extras.length - i - 1) : i];
@@ -2469,6 +3190,24 @@
             });
         }
     }
+
+    // 文库卷目录（站点接口）：失败重试 3 次（间隔 1s）；排队GPT v2 与「加入 Daemon 队列」共用
+    const fetchWenkuVolumes = async (novelId, r18Bypass = true) => {
+        for (let attempts = 0; attempts < 3; attempts++) {
+            try {
+                const res = await script.fetch(`${window.location.origin}/api/wenku/${novelId}`, r18Bypass);
+                if (!res.ok) throw new Error('Network response was not ok');
+                const data = await res.json();
+                return (Array.isArray(data.volumeJp) ? data.volumeJp : [])
+                    .map((v) => v && v.volumeId)
+                    .filter(Boolean);
+            } catch (error) {
+                NotificationUtils.showError(`Failed to fetch data for ID ${novelId}, attempt ${attempts + 1}:`);
+                if (attempts < 2) await new Promise((r) => setTimeout(r, 1000));
+            }
+        }
+        return [];
+    };
 
     // -----------------------------------
     // Glossary Engine (移植 KeywordGacha module/{Text,PromptBuilder,Response,Filter,Engine})
@@ -2561,7 +3300,7 @@
             }
             return fn();
         };
-        const findVisiblePagination = () => [...document.querySelectorAll('.n-pagination')].find((p) => p.offsetWidth || p.offsetHeight) || null;
+        const findVisiblePagination = () => SitePagination.findRoot();
 
         const CHECKS = [
             {
@@ -2580,12 +3319,12 @@
                 },
             },
             {
-                id: 'workspace-gpt', name: '工作区翻译器存储', site: true,
+                id: 'workspace-gpt-pipeline', name: 'GPT 工作区翻译器存储', site: true,
                 run: () => {
                     const ws = readWorkspaceGptWorkers() || [];
                     return ws.length
                         ? { status: 'ok', detail: `${ws.length} 个：${ws.map((w) => w.id).slice(0, 4).join('、')}${ws.length > 4 ? '…' : ''}` }
-                        : { status: 'info', detail: '没有找到工作区翻译器（workspace-gpt / workspace-gpt-pipeline 都空）：术语表需要用「临时端点」' };
+                        : { status: 'info', detail: '没有找到 GPT 工作区翻译器（workspace-gpt-pipeline 为空）：术语表需要用「临时端点」' };
                 },
             },
             {
@@ -2618,21 +3357,30 @@
                     await ctx.wait(() => listLinks() > 0 || !!findVisiblePagination());
                     const pag = findVisiblePagination();
                     if (!pag) return { status: 'info', detail: '本页没有分页（单页/空结果则正常）' };
-                    const btns = pag.querySelectorAll('.n-pagination-item--button').length;
-                    return btns > 0
-                        ? { status: 'ok', detail: `分页含 ${btns} 个翻页按钮` }
-                        : { status: 'warn', detail: '.n-pagination 里找不到 .n-pagination-item--button（自动翻页会失灵）' };
+                    const next = SitePagination.findNextButton();
+                    return next
+                        ? { status: 'ok', detail: `分页结构 ${pag.flavor}，「下一页」按钮在位` }
+                        : { status: 'warn', detail: `分页结构 ${pag.flavor} 里找不到「下一页」按钮（自动翻页会失灵）` };
                 },
             },
             {
                 id: 'workspace-items', name: '工作区任务条目', path: (p) => p.startsWith('/workspace'),
                 run: async (ctx) => {
-                    await ctx.wait(() => document.querySelectorAll('.n-list-item').length > 0);
+                    // 2026-10-30 上游重写工作区：GPT/Sakura pipeline 页从 naive-ui（.n-list-item/.n-thing-*）
+                    // 换成 .task-item 任务卡 + 胶囊按钮（文案在 aria-label）；只有 /workspace/sakura 的 legacy 页还用旧结构。
+                    await ctx.wait(() => !!document.querySelector('.task-item, .n-list-item'));
+                    const pipeline = [...document.querySelectorAll('.task-item')];
+                    if (pipeline.length > 0) {
+                        const withProgress = pipeline.filter((it) => it.querySelector('[aria-label="章节翻译进度"]'));
+                        return withProgress.length > 0
+                            ? { status: 'ok', detail: `${pipeline.length} 张任务卡（新工作区结构），进度条/操作按钮在位` }
+                            : { status: 'warn', detail: '找到 .task-item 但里面没有 aria-label="章节翻译进度"（进度/自动重试定位可能失灵）' };
+                    }
                     const items = [...document.querySelectorAll('.n-list-item')];
                     if (items.length === 0) return { status: 'info', detail: '没看到任务条目（可能没有任务）' };
                     const withDesc = items.some((it) => it.querySelector('.n-thing-main__description'));
                     return withDesc
-                        ? { status: 'ok', detail: `${items.length} 个条目，含 .n-thing-main__description` }
+                        ? { status: 'ok', detail: `${items.length} 个条目（旧结构），含 .n-thing-main__description` }
                         : { status: 'warn', detail: '条目里找不到 .n-thing-main__description（「未完成」判定/自动重试会失灵）' };
                 },
             },
@@ -7538,7 +8286,7 @@
     // -----------------------------------
     // Storage Utils
     // -----------------------------------
-    // 站点工作区数据（workspace-sakura / workspace-gpt）的读写层（clean-room 重写，契约：docs/cleanroom/spec-02-helper-layer.md §5）
+    // 站点工作区数据（workspace-sakura / workspace-gpt-pipeline / workspace-gpt）的读写层（clean-room 重写，契约：docs/cleanroom/spec-02-helper-layer.md §5）
     // 注意：这是「上游工作区」的 localStorage，不是分叉术语队列的 IndexedDB 库（ntr-glossary）
     class StorageUtils {
         // n.novelia.cc 与老镜像域的工作区键名不同；gpt 两域同名
@@ -7547,13 +8295,15 @@
         static gptPipeline = 'workspace-gpt-pipeline';
 
         // 当前页面该读写哪两个键：worker 列表与任务队列在上游不一定同仓
-        // BETA 页 /workspace/gpt-pipeline 的 worker 在 workspace-gpt-pipeline，
-        // 任务队列却仍与老工作区共用 workspace-gpt（上游 GptPipelineWorkspace.vue:41-45）
+        // 2026-10-20 上游：/workspace 默认重定向到 /workspace/sakura-pipeline；
+        // /workspace/gpt 重定向到 /workspace/gpt-pipeline（旧 GPT 工作区已删除）。
+        // pipeline 的 worker 在 workspace-gpt-pipeline，任务队列仍与旧工作区共用 workspace-gpt。
         static keysForPath(pathname) {
             const p = String(pathname || '');
             if (p.includes('workspace/sakura')) return { workers: this.sakura, jobs: this.sakura };
             if (p.includes('workspace/gpt-pipeline')) return { workers: this.gptPipeline, jobs: this.gpt };
-            if (p.includes('workspace/gpt')) return { workers: this.gpt, jobs: this.gpt };
+            // /workspace/gpt 现在只是重定向；仍按重定向后的新工作区处理，避免过渡期写回已死的旧 worker 仓
+            if (/^\/workspace\/gpt\/?$/.test(p)) return { workers: this.gptPipeline, jobs: this.gpt };
             return null;
         }
 
@@ -7562,7 +8312,7 @@
             const keys = this.keysForPath(window.location.pathname);
             if (!keys) return;
             await this._setData(keys.workers, await this._getData(keys.workers));
-            // BETA 页两个仓各归各：BETA 仓此前从没被我们碰过，站点侧的 worker 变更我们看不到
+            // pipeline 的两个仓各归各：pipeline 仓是当前 worker 仓，老仓只留共享任务队列
             if (keys.jobs !== keys.workers) {
                 await this._setData(keys.jobs, await this._getData(keys.jobs));
             }
@@ -7625,8 +8375,8 @@
         }
 
         static async addGPTWorker(id, model, endpoint, key, amount = null, storeKey = null) {
-            // BETA 页加的翻译器要进 BETA 的 worker 仓；其它页面沿用老工作区
-            const target = storeKey || this.gpt;
+            // 旧 GPT 工作区已退役：缺省写当前活跃的 pipeline 仓
+            const target = storeKey || this.gptPipeline;
             const data = await this._getData(target);
             const total = amount ?? -1;
             const ids = (total === -1) ? [id] : Array.from({ length: total }, (_, i) => `${id}${i + 1}`);
@@ -7653,16 +8403,32 @@
             await this._setData(key, data);
         }
 
-        // 同 task 视为已排队，跳过（createAt 统一取本批调用时刻）
+        // 同 task 的去重语义对齐站点（auto-novel web/src/stores/workspaceJob.ts 的 addWorkspaceJob）：
+        // 同 task 未完成 → 拒绝重复排队；已完成（finishAt 有值）→ 覆盖重排。
+        // 一律跳过会让「之前跑完的书」永远回不到任务队列（队列没清空时尤其明显）。
         static async addJobs(key, jobs = [], createAt = Date.now()) {
             const data = await this._getData(key);
-            const queued = new Set(data.jobs.map((job) => job.task));
+            const indexByTask = new Map();
+            data.jobs.forEach((job, index) => {
+                if (job && typeof job.task === 'string') indexByTask.set(job.task, index);
+            });
+            let added = 0;
+            let skipped = 0;
             jobs.forEach(({ task, description }) => {
-                if (queued.has(task)) return;
-                queued.add(task);
-                data.jobs.push({ task, description, createAt });
+                if (!task) return;
+                const index = indexByTask.get(task);
+                if (index !== undefined) {
+                    const existing = data.jobs[index];
+                    if (!existing || existing.finishAt === undefined) { skipped++; return; }
+                    data.jobs[index] = { task, description, createAt };
+                    added++;
+                    return;
+                }
+                indexByTask.set(task, data.jobs.push({ task, description, createAt }) - 1);
+                added++;
             });
             await this._setData(key, data);
+            return { added, skipped };
         }
 
         static async getUncompletedJobs(key) {
@@ -7676,8 +8442,9 @@
         // worker/job 字段 web/src/model/Translator.ts；同名任务语义 web/src/stores/workspaceJob.ts
         // -----------------------------------
         static WORKSPACE_SECTIONS = [
-            { name: 'gpt', label: 'GPT 工作区', keys: ['workspace-gpt'] },
-            { name: 'gptPipeline', label: 'GPT BETA 工作区', keys: ['workspace-gpt-pipeline'] },
+            // 旧 GPT 工作区已被上游删除：workspace-gpt 只剩与 pipeline 共用的任务队列/记录，备份不再带旧 workers
+            { name: 'gpt', label: 'GPT 共享任务队列（workspace-gpt）', keys: ['workspace-gpt'], jobOnly: true },
+            { name: 'gptPipeline', label: 'GPT 工作区（workspace-gpt-pipeline）', keys: ['workspace-gpt-pipeline'] },
             // 老镜像域的 Sakura 键名是 sakura-workspace（本站点为 workspace-sakura）：两者都认，导入落到本域实际的键
             { name: 'sakura', label: 'Sakura 工作区', keys: ['workspace-sakura', 'sakura-workspace'] },
         ];
@@ -7726,7 +8493,10 @@
             let keysOmitted = false;
             for (const name of picked) {
                 sourceKeys[name] = this.workspaceStoreKey(name);
+                const def = this.sectionByName(name);
                 const store = this.normalizeWorkspace(this.readWorkspaceRaw(name));
+                // 旧 GPT 工作区的翻译器已退役：只备份它的共享队列与完成记录
+                if (def && def.jobOnly) store.workers = [];
                 if (!includeKeys) {
                     store.workers = store.workers.map((w) => {
                         if (w && typeof w === 'object' && Object.prototype.hasOwnProperty.call(w, 'key')) {
@@ -7817,12 +8587,19 @@
                 const def = this.sectionByName(name);
                 if (!def) continue;
                 const key = this.workspaceStoreKey(name);
+                const jobOnly = def.jobOnly === true;
                 const local = this.normalizeWorkspace(this.readWorkspaceRaw(name));
                 const incoming = this.normalizeWorkspace(rawStore);
 
                 const workers = { added: [], updated: [], same: [], removed: [], skippedWeb: [], invalid: [], keysKept: [], missingKey: [], migrated: 0 };
                 let nextWorkers;
-                if (replace) {
+                if (jobOnly) {
+                    // 旧 GPT 工作区只备份任务队列：旧 workers 一律不导入，保留本机现有值
+                    nextWorkers = local.workers.slice();
+                    if (incoming.workers.length > 0) {
+                        notes.push(`${def.label}：备份里的 ${incoming.workers.length} 个旧 GPT 翻译器已忽略；需要迁移请用「合并旧工作区翻译器」模块`);
+                    }
+                } else if (replace) {
                     nextWorkers = [];
                     for (const raw of incoming.workers) {
                         const m = this.migrateImportedWorker(name, raw);
@@ -7925,13 +8702,15 @@
                 if (name === 'sakura' && !nextWorkers.some((w) => w && w.id === '共享')) {
                     notes.push('Sakura：导入结果里没有「共享」条目 —— 站点下次加载会按默认值补回（useWorkspaceStore 的 migrate）');
                 }
-                const outOfRange = [];
-                for (const w of nextWorkers) {
-                    const concurrency = Number(w && w.concurrency);
-                    if (Number.isFinite(concurrency) && (concurrency < 1 || concurrency > 100)) outOfRange.push(`${w.id}.concurrency=${w.concurrency}`);
-                    if (w && w.segLength !== undefined && Number(w.segLength) < 100) outOfRange.push(`${w.id}.segLength=${w.segLength}`);
+                if (!jobOnly) {
+                    const outOfRange = [];
+                    for (const w of nextWorkers) {
+                        const concurrency = Number(w && w.concurrency);
+                        if (Number.isFinite(concurrency) && (concurrency < 1 || concurrency > 100)) outOfRange.push(`${w.id}.concurrency=${w.concurrency}`);
+                        if (w && w.segLength !== undefined && Number(w.segLength) < 100) outOfRange.push(`${w.id}.segLength=${w.segLength}`);
+                    }
+                    if (outOfRange.length > 0) notes.push(`值超出站点界面范围（仅提示，仍原样导入）：${outOfRange.slice(0, 6).join('、')}${outOfRange.length > 6 ? ` …共 ${outOfRange.length} 处` : ''}`);
                 }
-                if (outOfRange.length > 0) notes.push(`值超出站点界面范围（仅提示，仍原样导入）：${outOfRange.slice(0, 6).join('、')}${outOfRange.length > 6 ? ` …共 ${outOfRange.length} 处` : ''}`);
 
                 sections.push({ name, label: def.label, key, writes, nextWorkers, nextJobs, nextRecords, workers, jobs, records });
             }
@@ -8012,7 +8791,7 @@
         const tbody = el('tbody');
         table.appendChild(tbody);
         overview.appendChild(table);
-        overview.appendChild(hint('「GPT工作区BETA」的翻译器在 workspace-gpt-pipeline，但它的任务队列与老工作区共用 workspace-gpt；Sakura 工作区两者都在 workspace-sakura。'));
+        overview.appendChild(hint('新版 GPT 工作区（/workspace/gpt-pipeline）的翻译器在 workspace-gpt-pipeline，任务队列与 workspace-gpt 共用；旧 GPT 工作区已删除，旧 workspace-gpt 的翻译器只会在「合并旧工作区翻译器」里按需读取。Sakura 工作区（/workspace/sakura-pipeline 与旧 /workspace/sakura）两者都在 workspace-sakura。'));
         body.appendChild(overview);
 
         // ---- 导出 ----
@@ -8051,7 +8830,7 @@
         exportTa.readOnly = true;
         exportTa.style.cssText = TEXTAREA_CSS;
         exportBox.appendChild(exportTa);
-        exportBox.appendChild(hint('备份文件只应留在本机：里面是站点工作区的翻译器（含端点，默认含 key）与任务队列。'));
+        exportBox.appendChild(hint('备份文件只应留在本机：里面是站点工作区的翻译器（含端点，默认含 key）与任务队列。旧 GPT 工作区的翻译器不会进入备份。'));
         body.appendChild(exportBox);
 
         // ---- 导入 ----
@@ -8135,7 +8914,8 @@
                 const tr = el('tr');
                 tr.appendChild(el('td', null, s.label));
                 tr.appendChild(el('td', null, key));
-                tr.appendChild(el('td', null, exists ? String(data.workers.length) : '（本域无该键）'));
+                const workerCell = exists ? (s.jobOnly ? '—（不备份）' : String(data.workers.length)) : '（本域无该键）';
+                tr.appendChild(el('td', null, workerCell));
                 tr.appendChild(el('td', null, String(data.jobs.length)));
                 tr.appendChild(el('td', null, String(data.uncompletedJobs.length)));
                 tbody.appendChild(tr);
@@ -8149,7 +8929,7 @@
             tr.appendChild(el('td', null, ''));
             tr.appendChild(el('td', null, ''));
             tbody.appendChild(tr);
-            statsEl.textContent = `${location.hostname} · 站点工作区备份（翻译器 + 队列）`;
+            statsEl.textContent = `${location.hostname} · 工作区备份（GPT 翻译器 + 共享队列 + Sakura）`;
             footHint.textContent = '导入只动本机 localStorage；「合并」不会删条目，「整表替换」才会。';
         };
 
@@ -9029,7 +9809,13 @@
                     el.textContent = '|在线|';
                     el.classList.add('busy');
                     el.classList.remove('has');
-                    this.daemonAutoSync(mod, { force: ping.pendingAuth === true });
+                    if (ping.browserBridgeActive) this.daemonBridgeEnsure(base);
+                    this.daemonAutoSync(mod, {
+                        force: ping.pendingAuth === true,
+                        forceWorkers: ping.pendingAuthWorkers === true,
+                        forceWorkspace: ping.pendingWorkspace === true,
+                        pendingOps: Number(ping.pendingWorkspaceOps) || 0,
+                    });
                 } else {
                     el.textContent = '|离线|';
                     el.classList.remove('busy');
@@ -9038,29 +9824,124 @@
             }).catch(() => { });
         }
 
-        // 同步：指纹不变则零网络请求；首次静默推；旧指纹变化（token 刷新）推并提示一次；
-        // force（控制台「从站点同步」请求 → /ping 的 pendingAuth）绕过指纹去重，成功/失败都给可见提示
-        async daemonAutoSync(mod, { force = false } = {}) {
+        // 同步：凭据与工作区快照各用各的指纹（token 刷新 / 站点队列或进度变化都只推对应那一份）；
+        // force（pendingAuth）与 forceWorkspace（pendingWorkspace）是控制台按钮，绕过去重并给可见提示。
+        // forceWorkers（pendingAuthWorkers）才连带翻译器清单：凭据自愈（401、「重新同步凭据」）只刷 token，
+        // 否则 daemon 端点池会被站点侧旧清单整表覆盖（设置页改过的端点/模型看着像「保存不上」）。
+        // 「自动同步」关闭时只响应控制台的显式请求。
+        async daemonAutoSync(mod, { force = false, forceWorkers = false, forceWorkspace = false, pendingOps = 0 } = {}) {
             if (!mod || this._daemonSyncBusy) return;
-            if (getModuleSetting(mod, '自动同步') === false) return;
-            const token = daemonReadToken();
-            if (!token) return;
-            const workers = readWorkspaceGptWorkers();
-            const fp = daemonFingerprint(token, workers);
-            let prev = null;
-            try { prev = localStorage.getItem(DAEMON_FP_KEY); } catch (e) { }
-            if (!force && prev === fp) return;
+            const autoEnabled = getModuleSetting(mod, '自动同步') !== false;
+            if (!autoEnabled && !force && !forceWorkspace && !pendingOps) return;
+            const base = (getModuleSetting(mod, 'Daemon 地址') || '').trim().replace(/\/$/, '');
+            if (!base) return;
             this._daemonSyncBusy = true;
             try {
-                const r = await daemonPushCredentials(mod, { silent: true, auto: true });
-                if (r.ok) {
-                    if (force) NotificationUtils.showSuccess(`已按控制台请求同步凭据（${r.version || 'daemon'} · ${r.workers} 个翻译器）`);
-                    else if (prev !== null) NotificationUtils.showSuccess('凭据已自动更新到 Daemon');
-                } else if (force) {
-                    NotificationUtils.showError(`同步失败：${r.error || '未知错误'}`);
+                // 先把 daemon 队列操作写回站点（重试/排序/完成状态），再按写回后的规范状态推快照
+                let opsResult = null;
+                if (pendingOps > 0 && (autoEnabled || forceWorkspace || force)) {
+                    opsResult = await daemonApplyWorkspaceOps(base);
+                    if (opsResult && opsResult.failed > 0) {
+                        console.warn('[daemon] 工作区写回部分失败：', opsResult.failed);
+                    }
+                }
+                const token = daemonReadToken();
+                const fp = daemonFingerprint(token);
+                let prev = null;
+                try { prev = localStorage.getItem(DAEMON_FP_KEY); } catch (e) { }
+                const authDirty = Boolean(token) && (force || prev !== fp);
+                const wsSnap = readWorkspaceGptSnapshot();
+                const wsFp = workspaceFingerprint(wsSnap);
+                let wsPrev = null;
+                try { wsPrev = localStorage.getItem(DAEMON_WS_FP_KEY); } catch (e) { }
+                const wsDirty = forceWorkspace || (autoEnabled && wsPrev !== wsFp);
+                if (!authDirty && !wsDirty) return;
+                let r = null;
+                if (authDirty) {
+                    // 意图由 daemon 的请求标志决定：pendingAuthWorkers 才是「导入翻译器」，其余一律只刷 token
+                    // （避免 token 刷新 / 401 自愈把 daemon 设置页里改过的端点池覆盖回站点版本）。
+                    const intent = force
+                        ? (forceWorkers ? 'console-workers' : 'console-credentials')
+                        : 'auto';
+                    r = await daemonPushCredentials(mod, { intent });
+                }
+                let wr = null;
+                if (wsDirty && (!authDirty || (r && r.ok))) {
+                    wr = await daemonPushWorkspace(base, { silent: true, auto: true, force: wsDirty });
+                }
+                if (force && r && r.ok) {
+                    const tail = r.withWorkers ? ` · ${r.workers} 个翻译器` : '（仅凭据）';
+                    NotificationUtils.showSuccess(`已按控制台请求同步凭据（${r.version || 'daemon'}${tail}）`);
+                } else if (force && authDirty && (!r || !r.ok)) {
+                    NotificationUtils.showError(`同步失败：${(r && r.error) || '未知错误'}`);
+                }
+                if (forceWorkspace && wr && wr.ok) {
+                    NotificationUtils.showSuccess(`已按控制台请求同步 GPT 工作区（${wr.jobs} 个任务${wr.readable ? '' : '，站点队列不可读'}）`);
+                } else if (forceWorkspace && (!wr || !wr.ok)) {
+                    NotificationUtils.showError(`工作区同步失败：${(wr && wr.error) || '未知错误'}`);
+                }
+                if (!force && !forceWorkspace && prev !== null && authDirty && r && r.ok) {
+                    NotificationUtils.showSuccess('凭据已自动更新到 Daemon');
                 }
             } finally {
                 this._daemonSyncBusy = false;
+            }
+        }
+
+        // addon 抓取通道：长轮询 daemon 的 /browser/next，执行后把响应回填 /browser/result。
+        // 只在 /ping 报告有排队请求时启动；连续 15 次空轮询（约 5 分钟）后退出，下次有请求再拉起。
+        daemonBridgeEnsure(base) {
+            if (this._daemonBridgeRunning) return;
+            this._daemonBridgeRunning = true;
+            this.daemonBridgeLoop(base).catch((e) => {
+                console.warn('[daemon] 浏览器抓取通道结束：', (e && e.message) || e);
+            }).finally(() => { this._daemonBridgeRunning = false; });
+        }
+
+        async daemonBridgeLoop(base) {
+            const addon = await daemonAddonReady(3000);
+            if (!addon) return;
+            try {
+                await fetch(`${base}/browser/hello`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ version: addon.version || '' }),
+                });
+            } catch (e) { return; }
+            let idle = 0;
+            while (idle < 15) {
+                const ctrl = new AbortController();
+                const timer = setTimeout(() => ctrl.abort(), 35000);
+                let res = null;
+                try {
+                    res = await fetch(`${base}/browser/next?wait=20000`, { signal: ctrl.signal });
+                } catch (e) {
+                    break;
+                } finally {
+                    clearTimeout(timer);
+                }
+                if (res.status === 204) { idle += 1; continue; }
+                if (!res.ok) break;
+                let data = null;
+                try { data = await res.json(); } catch (e) { continue; }
+                const request = data && data.request;
+                if (!request || !request.id) continue;
+                idle = 0;
+                let payload = null;
+                try {
+                    payload = { id: request.id, ...(await daemonBridgePerform(request)) };
+                } catch (e) {
+                    payload = { id: request.id, error: String((e && e.message) || e).slice(0, 500) };
+                }
+                try {
+                    await fetch(`${base}/browser/result`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(payload),
+                    });
+                } catch (e) {
+                    break;
+                }
             }
         }
 
@@ -9435,7 +10316,7 @@
         writeGlossaryMerged,
         parseGlossaryText,
         parseGlossaryEntries,
-        syncWorkspaceTranslators,
+        readWorkspaceGptWorkers,
         GlossaryReport,
         GlossaryFix,
         loadGlossaryParallelText,

@@ -339,12 +339,14 @@ const server = http.createServer(async (req, res) => {
       const done = isCtxBook(novelId) ? undefined : state.get(chapterId);
       const paragraphs = paragraphsFor(novelId, chapterId);
       const uploaded = uploadsOf(novelId).get(chapterId);
+      // mock-trans-gloss：非空术语表（正文含 アリス）→ 验证 glossary 真的进了请求
+      const gloss = /mock-trans-gloss/.test(novelId);
       res.end(JSON.stringify({
         paragraphJp: paragraphs,
         // 提交过就回读提交内容（与真站点一致）；没提交但标记为已译时给合成旧译
         oldParagraphZh: uploaded || (done ? paragraphs.map((_, i) => `【已译】第${i + 1}行`) : null),
         glossaryId: TRANS_GLOSSARY_ID,
-        glossary: {},
+        glossary: gloss ? { 'アリス': '爱丽丝' } : {},
         oldGlossaryId: done || null,
         oldGlossary: {},
       }));
@@ -520,16 +522,22 @@ const server = http.createServer(async (req, res) => {
       res.end(JSON.stringify({ toc: [{ chapterId: 'ch1' }, { chapterId: 'ch2' }] }));
       return;
     }
-    res.end(JSON.stringify({
-      providerId: segs[2] || 'mock', novelId: segs[segs.length - 1] || 'mock-novel',
-      titleZh: 'mock 测试书', titleJp: 'モックテスト',
+      // mock-trans-cat：目录带原文时间（createAt）与书籍同步时间（syncAt）→ 供 list_chapters 的时间字段用例
+      const catalogToc = /mock-trans-cat/.test(url.pathname)
+        ? chaptersFor(/mock-trans[^/]*/.exec(url.pathname)?.[0] || 'mock-trans-cat')
+          .map((id, i) => ({ titleJp: `章 ${id}`, chapterId: id, createAt: 1690000000 + i }))
+        : [];
+      res.end(JSON.stringify({
+        providerId: segs[2] || 'mock', novelId: segs[segs.length - 1] || 'mock-novel',
+        titleZh: 'mock 测试书', titleJp: 'モックテスト',
+        syncAt: /mock-trans-cat/.test(url.pathname) ? 1700000000 : undefined,
       // mock-noted：带站点约定 "译名 #备注" 的术语表（指南合规用例）；mock-check：质检用例术语表
       // PUT 过的书优先回读持久值（glossary-io 回读校验用例）
       glossary: glossaryStore.get(url.pathname.replace(/\/$/, ''))
         || (check
           ? { 'アルテ': '阿尔蒂 #女性', 'ローズ': '罗丝琳 #女性' }
           : (noted ? { 'アルテ': '阿尔蒂 #女性', 'オルト': '欧尔特 #男性' } : {})),
-      volumeJp: (rich || boost) ? [{ volumeId: rich ? 'v1' : 'vb1', total: 2 }] : [], toc: [],
+      volumeJp: (rich || boost) ? [{ volumeId: rich ? 'v1' : 'vb1', total: 2 }] : [], toc: catalogToc,
     }));
     return;
   }
@@ -547,7 +555,15 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  if (!url.pathname.endsWith('/chat/completions') || req.method !== 'POST') {
+  // 三条协议路由：Chat Completions（默认）/ Responses / Anthropic Messages。
+  // 后两条进来时先归一成 messages 让下面的老逻辑复用，出应答时再转回各自形状（见 toWire）。
+  const PROTOCOL_BY_PATH = [
+    ['/chat/completions', 'openai-completions'],
+    ['/responses', 'openai-responses'],
+    ['/messages', 'anthropic-messages'],
+  ];
+  const protocol = PROTOCOL_BY_PATH.find(([suffix]) => url.pathname.endsWith(suffix))?.[1] || '';
+  if (!protocol || req.method !== 'POST') {
     res.writeHead(404, { ...cors, 'content-type': 'application/json' });
     res.end(JSON.stringify({ error: { message: 'not found: ' + url.pathname } }));
     return;
@@ -559,6 +575,45 @@ const server = http.createServer(async (req, res) => {
   const bodyText = Buffer.concat(chunks).toString('utf8');
   let body = {};
   try { body = JSON.parse(bodyText); } catch { /* ignore */ }
+
+  // 非 completions 协议：把线上请求体归一成 Chat Completions 形状，让下游老逻辑零改动
+  if (protocol === 'openai-responses') {
+    const input = Array.isArray(body.input) ? body.input : [];
+    const msgs = [];
+    for (const item of input) {
+      if (!item || typeof item !== 'object') continue;
+      if (item.type === 'function_call_output') {
+        msgs.push({ role: 'tool', tool_call_id: item.call_id, content: item.output });
+        continue;
+      }
+      if (item.type === 'function_call') {
+        msgs.push({ role: 'assistant', content: null, tool_calls: [{ id: item.call_id || item.id, type: 'function', function: { name: item.name, arguments: item.arguments } }] });
+        continue;
+      }
+      const text = typeof item.content === 'string'
+        ? item.content
+        : (Array.isArray(item.content) ? item.content.map((c) => c.text || '').join('') : '');
+      msgs.push({ role: item.role === 'developer' ? 'system' : (item.role || 'user'), content: text });
+    }
+    body.messages = msgs;
+    body.tools = (body.tools || []).map((t) => (t.function ? t : { type: 'function', function: { name: t.name, description: t.description, parameters: t.parameters } }));
+    if (body.max_output_tokens != null) body.max_tokens = body.max_output_tokens;
+  } else if (protocol === 'anthropic-messages') {
+    const sysText = (Array.isArray(body.system) ? body.system : []).map((c) => c.text || '').join('\n');
+    const msgs = sysText ? [{ role: 'system', content: sysText }] : [];
+    for (const m of (body.messages || [])) {
+      if (Array.isArray(m.content)) {
+        const texts = m.content.filter((c) => c.type === 'text').map((c) => c.text || '').join('');
+        const uses = m.content.filter((c) => c.type === 'tool_use');
+        const results = m.content.filter((c) => c.type === 'tool_result');
+        for (const r of results) msgs.push({ role: 'tool', tool_call_id: r.tool_use_id, content: r.content });
+        if (uses.length > 0) msgs.push({ role: 'assistant', content: texts || null, tool_calls: uses.map((u) => ({ id: u.id, type: 'function', function: { name: u.name, arguments: JSON.stringify(u.input || {}) } })) });
+        else if (texts) msgs.push({ role: m.role, content: texts });
+      } else msgs.push({ role: m.role, content: m.content });
+    }
+    body.messages = msgs;
+    body.tools = (body.tools || []).map((t) => ({ type: 'function', function: { name: t.name, description: t.description, parameters: t.input_schema } }));
+  }
 
   const { mode } = decideFault(url, headers);
   const slow = Number(url.searchParams.get('slow') || 0) || GLOBAL_SLOW_MS;
@@ -573,11 +628,12 @@ const server = http.createServer(async (req, res) => {
   stats.inflightNow = (stats.inflightNow || 0) + 1;
   stats.maxInflight = Math.max(stats.maxInflight || 0, stats.inflightNow);
   // 按 key 计数（调度器接口池用例；测试用假 key，真 key 不会出现在这里）
-  const authKey = String(headers.authorization || '').replace(/^Bearer\s+/i, '') || '(none)';
+  const authKey = String(headers.authorization || headers['x-api-key'] || '').replace(/^Bearer\s+/i, '') || '(none)';
   stats.keys = stats.keys || {};
   stats.keys[authKey] = (stats.keys[authKey] || 0) + 1;
-  // 供测试断言请求体形状（例如「输出上限」不发送时不带 max_tokens）
+  // 供测试断言请求体形状（例如「输出上限」不发送时不带 max_tokens）与协议分流
   stats.lastSystem = String(((body.messages || []).find((m) => m.role === 'system') || {}).content || '').slice(0, 2000);
+  stats.lastProtocol = protocol;
   stats.lastBody = {
     model: body.model,
     temperature: body.temperature,
@@ -585,6 +641,12 @@ const server = http.createServer(async (req, res) => {
     max_completion_tokens: body.max_completion_tokens,
     thinking: body.thinking,
     reasoning_effort: body.reasoning_effort,
+    reasoning: body.reasoning,
+    enable_thinking: body.enable_thinking,
+    chat_template_kwargs: body.chat_template_kwargs,
+    output_config: body.output_config,
+    anthropicVersion: headers['anthropic-version'] || '',
+    store: body.store,
   };
   res.on('close', () => {
     stats.inflightNow -= 1;
@@ -606,9 +668,46 @@ const server = http.createServer(async (req, res) => {
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+  // 应答形状转换：下游老逻辑一律产出 Chat Completions，这里按当前协议转回线上形状
+  const toWire = (obj) => {
+    if (protocol === 'openai-completions' || !obj || typeof obj !== 'object' || !Array.isArray(obj.choices)) return obj;
+    const choice = obj.choices[0] || {};
+    const msg = choice.message || {};
+    const usage = obj.usage || {};
+    if (protocol === 'openai-responses') {
+      const output = [];
+      const calls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+      if (calls.length === 0 && msg.content) {
+        output.push({ type: 'message', id: 'msg_mock', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: msg.content, annotations: [] }] });
+      }
+      for (const tc of calls) {
+        output.push({ type: 'function_call', id: 'fc_' + tc.id, call_id: tc.id, name: (tc.function || {}).name, arguments: (tc.function || {}).arguments });
+      }
+      return {
+        id: 'resp_mock', object: 'response', status: 'completed', model: obj.model,
+        output,
+        usage: { input_tokens: usage.prompt_tokens || 0, output_tokens: usage.completion_tokens || 0, total_tokens: 0 },
+      };
+    }
+    // anthropic-messages
+    const content = [];
+    for (const tc of (Array.isArray(msg.tool_calls) ? msg.tool_calls : [])) {
+      let input = {};
+      try { input = JSON.parse((tc.function || {}).arguments || '{}'); } catch { input = {}; }
+      content.push({ type: 'tool_use', id: tc.id, name: (tc.function || {}).name, input });
+    }
+    if (msg.content) content.push({ type: 'text', text: msg.content });
+    const stop = (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) ? 'tool_use' : ((choice.finish_reason === 'length') ? 'max_tokens' : 'end_turn');
+    return {
+      id: 'msg_mock', type: 'message', role: 'assistant', model: obj.model,
+      content, stop_reason: stop, stop_sequence: null,
+      usage: { input_tokens: usage.prompt_tokens || 0, output_tokens: usage.completion_tokens || 0 },
+    };
+  };
+
   const sendJson = (code, obj, extra = {}) => {
     res.writeHead(code, { ...cors, 'content-type': 'application/json', ...extra });
-    res.end(JSON.stringify(obj));
+    res.end(JSON.stringify(toWire(obj), null, protocol === 'openai-completions' ? 0 : 2));
   };
 
   const okBody = (content) => ({
@@ -705,6 +804,8 @@ const server = http.createServer(async (req, res) => {
       lines: numbered.length,
       glossaryLines,
       context: { preceding: countContextBlock(userContent, '【参考上文】'), following: countContextBlock(userContent, '【参考下文】') },
+      assistantCount: (body.messages || []).filter((m) => m.role === 'assistant').length,
+      messages: (body.messages || []).map((m) => ({ role: m.role, content: String(m.content || '').slice(0, 160) })),
       system: String(((body.messages || []).find((m) => m.role === 'system') || {}).content || '').slice(0, 300),
       userHead: String(userContent || '').slice(0, 160),
     };
@@ -776,6 +877,18 @@ const server = http.createServer(async (req, res) => {
       sendJson(200, okBody(text));
       return;
     }
+    case 'thinktags': {
+      // 多标签兼容：<thinking> + [THINK] 内联在正文里，验证解析层全部剥离
+      sendJson(200, okBody('前言<thinking>思考A</thinking>正文一[THINK]思考B[/THINK]正文二'));
+      return;
+    }
+    case 'reasoning': {
+      // 只给 message.reasoning（没有 reasoning_content），验证字段回落
+      const out = okBody(buildJsonline(terms, { variant, noisy }));
+      out.choices[0].message.reasoning = '想过了';
+      sendJson(200, out);
+      return;
+    }
     case 'thinkbudget': {
       // 模拟「思考也算进 max_tokens」的上游（deepseek 新版 / o 系列之类）：
       // 只要客户端发了输出上限且不够大 → 思考吃满预算、正文为空（finish_reason=length）
@@ -838,5 +951,5 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, HOST, () => {
-  console.log(`[mock] listening on http://${HOST}:${PORT}  (chat: /v1/chat/completions, stats: /__stats)`);
+  console.log(`[mock] listening on http://${HOST}:${PORT}  (chat: /v1/chat/completions · /v1/responses · /v1/messages, stats: /__stats)`);
 });

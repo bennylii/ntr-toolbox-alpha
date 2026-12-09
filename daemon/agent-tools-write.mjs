@@ -1,8 +1,13 @@
-// daemon/agent-tools-write.mjs —— Agent 执行/写入工具（A3）：管线派发 + 术语写入/回滚 + 规则/提示词
+// daemon/agent-tools-write.mjs —— Agent 执行/写入工具（A3）：管线派发 + 术语写入/回滚 + 规则/提示词 + 审校提案
 // 审批：写站点或改本地配置的工具都带 requiresApproval（manual 模式下先出 decision，预览含真实 diff）；
-//       run_check/export_glossary/close_proposal 等只读或仅本地状态的操作自动执行。
-// 依赖注入：ctx.deps = { engine, makeClient, enqueue }
+//       只读 / 仅本地队列写入（propose_chapter_edits、close_proposal、run_check 等）自动执行。
+//       例外说明：propose_chapter_edits 只写本地 chapter_edits、不写站点，因此不加审批——
+//       这不是漏加，站点译文写入只发生在控制台审校页人工点「应用」之后。
+// 依赖注入：ctx.deps = { engine, makeClient, enqueue, crawler?, review? }
 import { planImport, applyImport, toLgGlossary, restoreSnapshot } from './glossary-io.mjs';
+import { CRAWLER_PROVIDER_IDS } from './crawler-service.mjs';
+import { acquireBookLock } from './book-lock.mjs';
+import { createReviewService } from './review-service.mjs';
 
 const cut = (text, n) => {
   const s = String(text == null ? '' : text);
@@ -20,12 +25,44 @@ export function createWriteTools() {
     if (!book) throw Object.assign(new Error(`book 不存在：${key || '(空)'}`), { code: 'book_not_found' });
     return book;
   };
+  // 审校服务：index.mjs 注入同一个实例；测试/CLI 没注入时按 ctx 惰性建一个（无需改装配）
+  const getReview = (ctx) => {
+    const deps = getDeps(ctx);
+    if (deps.review) return deps.review;
+    if (!ctx.__review) ctx.__review = createReviewService({ store: ctx.store, makeClient: deps.makeClient, log: (ctx.log || console) });
+    return ctx.__review;
+  };
   const runQueued = async (ctx, job, bookKey, options) => {
     const deps = getDeps(ctx);
     if (typeof deps.enqueue !== 'function') throw Object.assign(new Error('任务队列未装配'), { code: 'queue_unavailable' });
     const { id, done } = deps.enqueue({ bookKey, job, options });
     const item = await done;
     return { jobId: id, state: item.state, error: item.error || '', stats: item.stats || null };
+  };
+
+  // sync_source 共用守卫：web + 六源站 + 爬虫已装配；scope/chapterId/force 参数归一
+  const syncSourceArgs = (ctx, args) => {
+    const deps = getDeps(ctx);
+    const scope = String(args.scope || '').trim();
+    if (!['meta', 'chapter'].includes(scope)) {
+      throw Object.assign(new Error("scope 必须是 'meta' 或 'chapter'"), { code: 'bad_arguments' });
+    }
+    let chapterId = '';
+    if (scope === 'chapter') {
+      chapterId = String(args.chapterId || '').trim();
+      if (!chapterId) throw Object.assign(new Error("scope=chapter 时必须提供 chapterId（先用 list_chapters 拿到）"), { code: 'bad_arguments' });
+    } else if (args.chapterId !== undefined) {
+      throw Object.assign(new Error("scope=meta 时不接受 chapterId"), { code: 'bad_arguments' });
+    }
+    const book = getBook(ctx.store, args.book);
+    if (book.kind !== 'web' || !CRAWLER_PROVIDER_IDS.includes(String(book.providerId))) {
+      throw Object.assign(new Error(`sync_source 只支持 web 六源站（${CRAWLER_PROVIDER_IDS.join('/')}），当前书：${book.key}`), { code: 'bad_arguments' });
+    }
+    const crawler = deps.crawler;
+    if (!crawler || typeof crawler.syncChapter !== 'function') {
+      throw Object.assign(new Error('爬虫服务未装配（daemon 需配置 auto-novel 路径并重启）'), { code: 'crawler_unavailable' });
+    }
+    return { deps, scope, chapterId, book, crawler, force: args.force === true };
   };
 
   return [
@@ -47,6 +84,57 @@ export function createWriteTools() {
           propose: args.propose === true,
           limit: Math.min(50, Math.max(1, Math.floor(Number(args.limit) || 20))),
         });
+      },
+    },
+    {
+      name: 'propose_chapter_edits',
+      description: '把个别行的修句/补译作为审校提案写入本地队列（chapter_edits），等待人工在控制台「审校」页核对并应用。'
+        + '**不写站点**：本工具只读取站点旧译做校验快照，不上传任何译文；也没有 apply/write_chapter 工具。'
+        + '两种输入二选一：edits:[{n,text}] 定点修句（n 从 1 开始，可用 read_chapter 拿段号），或 full 整章译文（行数必须与原文段数一致，只对差异行建提案）。'
+        + '批量整章重译请用 run_translate，不要用本工具。',
+      parameters: {
+        type: 'object',
+        properties: {
+          book: { type: 'string', description: '书的 key（先用 list_books）' },
+          chapterId: { type: 'string', description: '章节 id（先用 list_chapters）' },
+          volumeId: { type: 'string', description: '文库必填：卷 id；web 忽略' },
+          translator: { type: 'string', description: '译者，默认 gpt' },
+          edits: {
+            type: 'array',
+            description: '定点修改（与 full 二选一）；text 是建议译文',
+            items: { type: 'object', properties: { n: { type: 'number' }, text: { type: 'string' } }, required: ['n', 'text'] },
+          },
+          full: { type: 'string', description: '整章译文（与 edits 二选一），按 \\n 分行；未改动的行不会进队列' },
+          note: { type: 'string', description: '可选：给审校人的备注（问题类型/依据）' },
+        },
+        required: ['book', 'chapterId'],
+      },
+      // 只写本地队列、不写站点 → 无需审批（站点写入只发生在人工应用时）
+      requiresApproval: false,
+      async execute(args, ctx) {
+        const svc = getReview(ctx);
+        const bookKey = String(args.book || '');
+        const r = await svc.propose({
+          book: bookKey,
+          chapterId: String(args.chapterId || ''),
+          volumeId: String(args.volumeId || ''),
+          translator: String(args.translator || 'gpt'),
+          edits: args.edits,
+          full: args.full,
+          note: String(args.note || ''),
+          source: 'agent',
+          agentSession: String((ctx && ctx.sessionId) || ''),
+        });
+        const deps = getDeps(ctx);
+        const uiBase = String((deps && deps.uiBase) || '');
+        return {
+          ok: true,
+          book: r.book, chapterId: r.chapterId, created: r.count, skipped: r.skipped,
+          ids: r.ids, pending: r.pending,
+          uiUrl: uiBase ? uiBase + '/ui#review' : '',
+          next: '提案已进入控制台「审校」页待审；请在页面上核对上下文后点「应用」。本工具不会写站点。'
+            + (uiBase ? '' : '（当前是 CLI 模式，打开控制台 /ui#review 查看）'),
+        };
       },
     },
     {
@@ -78,6 +166,67 @@ export function createWriteTools() {
           level,
           maxChapters: Math.max(0, Math.floor(Number(args.maxChapters) || 0)),
         });
+      },
+    },
+    {
+      name: 'sync_source',
+      description: '用官方爬虫同步源站原文到站点（只同步原文，不翻译不上传译文）：scope=meta 同步目录（仅追加），'
+        + 'scope=chapter 抓单章正文写回站点。写站点操作，需要用户审批。',
+      parameters: {
+        type: 'object',
+        properties: {
+          book: { type: 'string' },
+          scope: { type: 'string', description: 'meta（目录，仅追加）/ chapter（单章正文）' },
+          chapterId: { type: 'string', description: 'scope=chapter 必填：章节 id（先用 list_chapters 拿到）' },
+          force: { type: 'boolean', description: '仅 chapter：true=覆盖站点已有原文（先 PUT 后 POST），默认 false=已存在则跳过' },
+        },
+        required: ['book', 'scope'],
+      },
+      requiresApproval: true,
+      async preview(args, ctx) {
+        const { scope, chapterId, book, crawler, force } = syncSourceArgs(ctx, args);
+        const status = typeof crawler.status === 'function' ? crawler.status() : {};
+        return {
+          action: scope === 'chapter' ? `同步源站原文（章 ${chapterId}）` : '同步源站元数据/目录（仅追加）',
+          book: book.key, title: book.title || '', scope,
+          ...(scope === 'chapter' ? { chapterId, overwrite: force } : {}),
+          crawler: { transport: status.effectiveTransport || '?', addonConnected: status.addonConnected === true },
+          note: '只写原文，不上传译文；force=false 时站点已有源文则跳过。',
+          ...(force ? { warn: 'force=true 会覆盖站点已有原文' } : {}),
+        };
+      },
+      async execute(args, ctx) {
+        const { scope, chapterId, book, crawler, force } = syncSourceArgs(ctx, args);
+        const client = getDeps(ctx).makeClient(book);
+        // 书锁：与翻译/其它运行器同书互斥（agent-sync holder；异常路径 finally 释放）
+        const lock = acquireBookLock({ store: ctx.store, bookKey: book.key, role: 'agent-sync' });
+        try {
+          if (scope === 'chapter') {
+            const result = await crawler.syncChapter({ providerId: book.providerId, novelId: book.novelId, chapterId, client, force });
+            if (result.action === 'error') {
+              throw Object.assign(new Error(`源文写入失败（HTTP ${result.status || '?'}${result.reason ? `：${result.reason}` : ''}）`), { code: 'site_write_failed' });
+            }
+            return {
+              book: book.key, scope, chapterId,
+              action: result.action, changed: result.action === 'created' || result.action === 'updated',
+              paragraphs: result.paragraphs, force,
+              next: '用 read_chapter 重新读取核对原文；需要补翻时另调 run_translate（会再次审批）。',
+            };
+          }
+          const result = await crawler.syncMeta({ providerId: book.providerId, novelId: book.novelId, client });
+          if (result.action === 'error') {
+            throw Object.assign(new Error(`目录写入失败（HTTP ${result.status || '?'}${result.reason ? `：${result.reason}` : ''}）`), { code: 'site_write_failed' });
+          }
+          return {
+            book: book.key, scope,
+            action: result.action, changed: result.action === 'created' || result.action === 'updated',
+            tocCount: result.tocCount,
+            ...(result.reason ? { reason: result.reason } : {}),
+            next: '用 list_chapters 查看目录；新章需要原文时逐章 sync_source(scope=chapter)。',
+          };
+        } finally {
+          lock.release();
+        }
       },
     },
     {

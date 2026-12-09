@@ -32,9 +32,12 @@ const { GlossaryPipeline } = await imp('glossary-pipeline.mjs');
 const { CheckPipeline, samplesToTsv } = await imp('check-pipeline.mjs');
 const { parseLgGlossary, planImport, applyImport, toLgGlossary } = await imp('glossary-io.mjs');
 const { parseBookUrl } = await imp('book-url.mjs');
+const { migratePool, poolEnabled, resolveSelections, poolSummary, resolveWorkerId } = await imp('worker-pool.mjs');
+const { acquireInstanceLock } = await imp('instance-lock.mjs');
 const { collectChapters, buildSourceExport, manifestOf, splitResultLines, verifyImport, alignLgResult, exportBookSource, applyImportReport, createLgImportRunner, createLgReadbackRunner, readImportState } = await imp('lg-align.mjs');
 const { createAgentLlm } = await imp('agent-llm.mjs');
 const { createAgentLoop } = await imp('agent-loop.mjs');
+const { createReviewService } = await imp('review-service.mjs');
 const { doingTool, askUserTool } = await imp('agent-tools.mjs');
 const { createReadTools } = await imp('agent-tools-read.mjs');
 const { createWriteTools } = await imp('agent-tools-write.mjs');
@@ -43,6 +46,10 @@ const { createWorkspaceTools } = await imp('agent-workspace.mjs');
 const { createSkillCatalog } = await imp('agent-skills.mjs');
 const { createAgentEvents } = await imp('agent-events.mjs');
 const { createJobQueue } = await imp('job-queue.mjs');
+const { createWorkspaceRunner } = await imp('workspace-runner.mjs');
+const { BrowserBridge } = await imp('browser-bridge.mjs');
+const { createCrawlerService } = await imp('crawler-service.mjs');
+const { createAuthSession } = await imp('auth-session.mjs');
 const { templateFromStore, DEFAULT_TEMPLATE, PROMPT_SLOTS } = await imp('prompt.mjs');
 const { LlmScheduler } = await imp('scheduler.mjs');
 const { createProxyFetch, normalizeProxyConfig } = await imp('proxy.mjs');
@@ -64,18 +71,68 @@ for (let i = 1; i < args.length; i += 1) {
 }
 
 const DB_PATH = typeof flags.db === 'string' && flags.db !== 'true' ? path.resolve(flags.db) : path.join(here, 'daemon.db');
+// 单实例只约束 serve：同一 SQLite 不允许两个长驻控制面；CLI/JobQueue 仍靠书锁互斥。
+let serveLock = null;
+if (command === 'serve') {
+  try {
+    serveLock = acquireInstanceLock(DB_PATH);
+  } catch (e) {
+    log.error((e && e.message) || String(e));
+    process.exit(1);
+  }
+}
 const store = new Store(DB_PATH);
+if (serveLock) {
+  process.on('exit', () => {
+    try { serveLock.release(); } catch { /* 退出清理不能抛 */ }
+  });
+}
 const engine = await loadEngine();
 
-function getWorkers() {
-  const workers = store.getConfig('workers');
-  if (!Array.isArray(workers) || workers.length === 0) return [];
-  return workers.map((w, i) => ({ id: w.id || `w${i}`, model: w.model, endpoint: w.endpoint, key: w.key || '' }));
+// 端点池是一次性迁移过来的（旧的「翻译池 + 可选助手池」→ 单池）；config.poolMigrated 守卫保证只跑一次
+if (!store.getConfig('poolMigrated')) {
+  const cfgAgent = store.getConfig('agent') || {};
+  const migrated = migratePool({ workers: store.getConfig('workers'), agentWorkers: cfgAgent.workers });
+  store.setConfig('workers', migrated.workers);
+  store.setConfig('workerOff', migrated.off);
+  store.setConfig('agent', { ...cfgAgent, workers: [] });
+  store.setConfig('poolMigrated', true);
+  const summary = poolSummary(migrated.workers, migrated.off);
+  log.log(`[pool] 端点池已迁移：${summary.total} 个（启用 ${summary.enabled} / 停用 ${summary.off}）`);
 }
+
+// 端点选择：翻译/Agent 各一个，空/失效 = 第一个启用端点；工作区空 = 跟随翻译
+const applySelections = () => {
+  const workers = store.getConfig('workers');
+  const off = store.getConfig('workerOff');
+  const llmCfg = store.getConfig('llm') || {};
+  const cfgAgent = store.getConfig('agent') || {};
+  const agentLlmCfg = cfgAgent.llm || {};
+  const wsCfg = store.getConfig('workspace') || {};
+  const sel = resolveSelections({ workers, off, llm: llmCfg, agentLlm: agentLlmCfg, workspace: wsCfg });
+  if ((llmCfg.workerId || '') !== sel.translate) store.setConfig('llm', { ...llmCfg, workerId: sel.translate });
+  if ((agentLlmCfg.workerId || '') !== sel.agent) {
+    store.setConfig('agent', { ...cfgAgent, llm: { ...agentLlmCfg, workerId: sel.agent } });
+  }
+  if ((wsCfg.workerId || '') !== sel.workspaceOverride) {
+    store.setConfig('workspace', { ...wsCfg, workerId: sel.workspaceOverride });
+  }
+  return sel;
+};
+applySelections();
+
+// 两个调度器都拿全部启用端点；本次用哪个由调用点 workerId 决定（翻译/Agent/工作区可各选一个）
+const getWorkers = () => poolEnabled(store.getConfig('workers'), store.getConfig('workerOff'));
 
 // 出网代理：配置每次请求现读（控制台保存即生效）；站点 API 与两个模型池共用同一份配置
 const getProxy = () => store.getConfig('proxy');
 const proxyFetch = createProxyFetch({ getProxy, log: (m) => log.log(m) });
+
+// 站点账号自动续期（用户名密码 → auth refresh cookie）；access token 仍走 config.token
+const authSession = createAuthSession({ store, fetchImpl: proxyFetch, log });
+// addon 抓取通道 + 附属项目现成爬虫（外部模块可选加载）
+const browserBridge = new BrowserBridge({ log });
+const crawlerService = createCrawlerService({ store, proxyFetch, browserBridge, log, repoRoot });
 
 function makeClient(book) {
   const origin = book.origin || store.getConfig('origin') || 'https://n.novelia.cc';
@@ -85,6 +142,14 @@ function makeClient(book) {
     origin, token: store.getConfig('token') || '', engine, fetchImpl: proxyFetch, retries,
     // 传输层重试可观测（代理链路抖动：ECONNRESET / fetch failed / 超时）；次数在控制台「站点与凭据」可调
     onRetry: (e, n, label) => log.log(`  站点请求失败，重试 ${n}/${retries}：${(e && e.message) || e}（${String(label).slice(0, 80)}）`),
+    // 401 单次刷新重试：只有保存了账号才接管；否则保留原错误
+    onUnauthorized: async () => {
+      if (!authSession.status().configured) return '';
+      try { return await authSession.ensureFresh({ force: true }); } catch (err) {
+        log.error(`[auth] 401 续期失败：${(err && err.message) || err}`);
+        return '';
+      }
+    },
   });
 }
 
@@ -110,8 +175,7 @@ const scheduler = new LlmScheduler({
   },
 });
 
-// 助手/术语池（工具调用模型）：config.agent.workers 非空时独立成池（独立并发/限流，不与翻译互抢并发门）；
-// 空/缺省 = 跟随翻译池（/auth 推送与设置页编辑都会镜像过去）
+// 助手/术语池（工具调用模型）：同一份启用端点，按 Agent 选择点名（独立并发/限流，不与翻译互抢并发门）
 const agentCfg0 = store.getConfig('agent') || {};
 const agentLlmCfg = agentCfg0.llm || {};
 const agentScheduler = new LlmScheduler({
@@ -123,7 +187,7 @@ const agentScheduler = new LlmScheduler({
     transportRetries: pickNum(undefined, agentLlmCfg.transportRetries, 3),
     maxPromptChars: Math.max(1000, pickNum(undefined, agentLlmCfg.maxPromptChars, 12000)),
     strictPrompt: agentLlmCfg.strictPrompt === true,
-    workers: Array.isArray(agentCfg0.workers) && agentCfg0.workers.length > 0 ? agentCfg0.workers : getWorkers(),
+    workers: getWorkers(),
   },
 });
 
@@ -160,6 +224,9 @@ const glossaryPipeline = new GlossaryPipeline({
 
 const checkPipeline = new CheckPipeline({ store, engine, makeClient, log });
 
+// 移植的串行 GPT 工作区（站点快照只读同步；daemon 持久队列；不自动开跑）
+const workspaceRunner = createWorkspaceRunner({ store, pipeline, crawler: crawlerService, log });
+
 // Agent（助手池 = agentScheduler；与翻译池互不抢并发门）
 const lgImportRunner = createLgImportRunner({ store, makeClient, log });
 const lgReadbackRunner = createLgReadbackRunner({ store, makeClient, log });
@@ -174,8 +241,19 @@ const skillCatalog = createSkillCatalog({
   roots: [{ dir: skillsUserRoot, source: 'user' }, { dir: path.join(repoRoot, 'skills'), source: 'builtin' }],
   log,
 });
+// 审校队列：server 与 Agent 工具共用同一个实例（store/makeClient 同源）
+const reviewService = createReviewService({ store, makeClient, log });
 const readTools = createReadTools({ store, engine, makeClient, log });
-const agentLlm = createAgentLlm({ scheduler: agentScheduler, log });
+const agentLlm = createAgentLlm({
+  scheduler: agentScheduler,
+  log,
+  // 每次调用现读「Agent 端点」选择；端点被删/停用时 resolveWorkerId 自动落到第一个启用端点
+  getWorkerId: () => resolveWorkerId(
+    store.getConfig('workers'),
+    store.getConfig('workerOff'),
+    ((store.getConfig('agent') || {}).llm || {}).workerId,
+  ),
+});
 const agentEvents = createAgentEvents();
 const agentApprovalDefault = flags.auto === true
   ? 'auto'
@@ -197,12 +275,14 @@ const agentLoop = createAgentLoop({
     deps: {
       engine,
       makeClient,
+      review: reviewService,
       getProxy,
       skills: skillCatalog,
       skillsUserRoot,
       skillsBuiltinRoot: path.join(repoRoot, 'skills'),   // 内置技能根：沙箱只读（技能自带脚本可 import）
       enqueue: (payload) => jobQueue.enqueue(payload),
       queueBusy: () => jobQueue.busy(),
+      crawler: crawlerService,
       exportsDir: path.join(repoRoot, 'daemon', 'exports'),
       workspaceRoot: path.join(repoRoot, 'daemon', 'work'),
     },
@@ -500,17 +580,20 @@ switch (command) {
       resultLines: ioAligned.lines,
       manifest: ioManifest,
       getChapter: (chapterId, volumeId) => ioClient.getChapterTask(ioBook, chapterId, 'gpt', volumeId),
+      onFetchRetry: (round, total, pending) => log.log(`  连接失败 ${pending} 章，重试第 ${round}/${total} 轮…`),
     });
     if (ioReport.needAuth) { log.error(`${ioReport.globalError}——凭据重同步后重跑（GUI 的导入面板会按断点跳过已完成章）`); break; }
     if (ioReport.globalError) { log.error(ioReport.globalError); break; }
     for (const c of ioReport.chapters) {
-      log.log(`  ${c.ok ? '✓' : '✗'} ${c.title || c.chapterId}（${c.count} 段）${c.ok ? '' : '：' + c.reason}`);
+      log.log(`  ${c.ok ? '✓' : (c.status === 'fetch' ? '⚠' : '✗')} ${c.title || c.chapterId}（${c.count} 段）${c.ok ? '' : '：' + c.reason}`);
     }
-    log.log(`校验：${ioReport.okCount}/${ioReport.total} 章通过；疑似未翻译 ${ioReport.untranslated} 行`);
+    const ioConn = (ioReport.fetchFailed || []).length;
+    log.log(`校验：${ioReport.okCount}/${ioReport.total} 章通过；内容不符 ${ioReport.mismatchCount || 0}${ioConn ? `；连接失败 ${ioConn}（已重试 ${ioReport.fetchRounds || 0} 轮）` : ''}；疑似未翻译 ${ioReport.untranslated} 行`);
     if (flags.apply !== true) { log.log('dry-run：未提交（加 --apply 上传到 gpt 端）'); break; }
     const applied = await applyImportReport(ioClient, ioBook, ioReport, {
       limit: Math.max(0, Number(flags.limit) || 0),
       onProgress: (n, c) => log.log(`  已提交 ${n}：${c.title || c.chapterId}`),
+      onFetchRetry: (round, total, pending) => log.log(`  提交连接失败 ${pending} 章，重试第 ${round}/${total} 轮…`),
     });
     for (const r of applied.results) {
       if (r.status === 'failed') log.error(`  提交失败：${r.title || r.chapterId}：${r.error}`);
@@ -519,14 +602,17 @@ switch (command) {
       log.error(`提交中断：401 未授权（本批已停止，已提交 ${applied.uploaded} 章）——凭据重同步后重跑；GUI 的导入面板会按断点跳过已完成章`);
       break;
     }
-    log.log(`提交完成：成功 ${applied.uploaded}，失败 ${applied.failed}，未过校验 ${ioReport.total - ioReport.okCount}`);
+    log.log(`提交完成：成功 ${applied.uploaded}，失败 ${applied.failed}，内容不符 ${ioReport.mismatchCount || 0}${(applied.fetchFailed || []).length ? `，连接失败 ${applied.fetchFailed.length}（已重试 1 轮）` : ''}${(ioReport.fetchFailed || []).length ? `，校验连接失败 ${ioReport.fetchFailed.length}` : ''}`);
+    if (((ioReport.fetchFailed || []).length + (applied.fetchFailed || []).length) > 0) log.log('网络/代理问题：重跑即续传（已上传章不重复）');
     break;
   }
   case 'translate': {
+    authSession.start();
     await runBooks(flags.book);
     break;
   }
   case 'watch': {
+    authSession.start();
     const intervalMin = Math.max(1, Number(flags.interval) || 30);
     const watchJob = flags.job === 'glossary' ? 'glossary' : 'translate';
     log.log(`watch 模式（job=${watchJob}）：每 ${intervalMin} 分钟一次（Ctrl-C 退出）`);
@@ -548,7 +634,28 @@ switch (command) {
     const cfgServe = store.getConfig('serve') || {};
     const port = Math.max(1, Number(flags.port) || Number(cfgServe.port) || 7331);
     try { fs.writeFileSync(path.join(here, '.serve-port'), String(port), 'utf8'); } catch { }
-    await startServer({ store, pipeline, glossaryPipeline, checkPipeline, scheduler, agentScheduler, queue: jobQueue, makeClient, engine, agentLoop, agentEvents, port, log, lgImportRunner, lgReadbackRunner });
+    workspaceRunner.recover();   // 崩溃/重启遗留的 running → pending（仍需手动点开始）
+    // 审校队列：启动时清理 90 天前的终态行（pending 永不清理）
+    try { const n = store.pruneChapterEdits(90); if (n > 0) log.log(`[review] 清理 ${n} 条过期审校记录`); }
+    catch (e) { log.error(`[review] 清理失败：${(e && e.message) || e}`); }
+    // 运行锁 janitor：每 60s 清理死进程/过期锁；serve 本身有 HTTP 服务保活
+    const lockJanitor = setInterval(() => {
+      try {
+        const n = store.releaseLocksFromDeadProcesses() + store.releaseStaleLocks();
+        if (n > 0) log.log(`[workspace] 运行锁 janitor：清理 ${n} 个死进程/过期锁`);
+      } catch (e) {
+        log.error(`[workspace] 运行锁 janitor 失败：${(e && e.message) || e}`);
+      }
+    }, 60 * 1000);
+    if (lockJanitor.unref) lockJanitor.unref();
+    authSession.start();         // 自动续期（配置了用户名密码/refresh 才动作）
+    // 审校提案回执里的控制台深链：deps 是共享引用，工具在调用时读；port 只在 serve 分支可用
+    agentLoop.options.deps.uiBase = 'http://127.0.0.1:' + port;
+    await startServer({
+      store, pipeline, glossaryPipeline, checkPipeline, scheduler, agentScheduler, queue: jobQueue,
+      makeClient, engine, agentLoop, agentEvents, port, log, lgImportRunner, lgReadbackRunner,
+      workspaceRunner, authSession, crawlerService, browserBridge, reviewService,
+    });
     log.log('serve 模式：Ctrl-C 退出');
     await new Promise(() => { });
   }
@@ -560,16 +667,29 @@ switch (command) {
       log.log(`  ${b.key}  [${b.state}] ${b.title || ''}  已译章节=${prog.length}`);
     });
     log.log(`open proposals: ${store.listProposals().filter((x) => x.status === 'open').length}`);
-    log.log(`workers: ${getWorkers().length} 个（auth / 油猴同步写入）`);
+    log.log(`workers: ${getWorkers().length} 个启用端点（auth / 油猴同步写入）`);
+    const poolSum = poolSummary(store.getConfig('workers'), store.getConfig('workerOff'));
+    log.log(`端点池: 共 ${poolSum.total} 个（启用 ${poolSum.enabled}${poolSum.off ? ` / 停用 ${poolSum.off}` : ''}）`);
+    const sel = resolveSelections({
+      workers: store.getConfig('workers'),
+      off: store.getConfig('workerOff'),
+      llm: store.getConfig('llm'),
+      agentLlm: (store.getConfig('agent') || {}).llm,
+      workspace: store.getConfig('workspace'),
+    });
+    log.log(`端点选择: 翻译=${sel.translate || '—'} / Agent=${sel.agent || '—'} / 工作区=${sel.workspaceOverride || '跟随翻译'}（生效 ${sel.workspace || '—'}）`);
     const llm = scheduler.stats();
     log.log(`llm: maxInFlight=${llm.maxInFlight} workers=${llm.workers} 请求=${llm.requests} 传输重试=${llm.transportRetries} 在途峰值=${llm.maxObservedInFlight}`);
     const ag = agentScheduler.stats();
-    const agExplicit = (store.getConfig('agent') || {}).workers || [];
-    log.log(`llm(助手/术语池): maxInFlight=${ag.maxInFlight} workers=${ag.workers}${agExplicit.length > 0 ? `（显式 ${agExplicit.length} 个）` : '（跟随翻译池）'} 请求=${ag.requests} 在途峰值=${ag.maxObservedInFlight}`);
+    log.log(`llm(助手/术语池): maxInFlight=${ag.maxInFlight} workers=${ag.workers}（用途含 Agent 的） 请求=${ag.requests} 在途峰值=${ag.maxObservedInFlight}`);
     const u = store.usageTotals();
     log.log(`usage: 轮次=${u.rows} 请求=${u.requests} prompt=${u.promptTokens} completion=${u.completionTokens}`);
     const px = normalizeProxyConfig(getProxy());
     log.log(`proxy: ${px.enabled && px.url ? `已启用 ${px.url}（直连列表 ${px.noProxy}）` : '未启用（全部直连）'}`);
+    const auth = authSession.status();
+    log.log(`auth: ${auth.configured ? `用户 ${auth.username || '—'} / token ${auth.tokenExp ? new Date(auth.tokenExp).toLocaleString() : '无'} / 自动续期 ${auth.autoRefresh ? '开' : '关'}` : '未配置用户名密码'}${auth.lastError ? ` / 最近错误：${auth.lastError}` : ''}`);
+    const crawler = crawlerService.status();
+    log.log(`crawler: ${crawler.loaded ? `已加载 ${crawler.providers.length} 个源站（${crawler.modulePath}）` : '未加载（浏览器爬虫任务将回退站点服务端同步）'} / addon ${crawler.addonConnected ? `已连接 ${crawler.addonVersion || ''}` : '未连接'}`);
     log.log('控制台: node daemon/index.mjs serve 后打开 http://127.0.0.1:7331/ui（设置/规则/提示词/任务都在页面里）');
     break;
   }

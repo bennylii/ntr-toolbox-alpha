@@ -7,6 +7,7 @@ extensions/
 chrome-test-profile/
 chrome-measure-profile/
 chrome-e2e-profile/
+chrome-e2e-profile2/
 
 # 运行产物 / 日志 / 临时文件
 *.log
@@ -33,6 +34,9 @@ tools/.sakura-real-jp.txt
 daemon/.engine.mjs
 daemon/*.db
 daemon/*.db-*
+# 站点账号自动续期：本机 AES-256-GCM 密钥（丢失需重新输入密码）
+daemon/.auth-key
+daemon/.auth-key.*
 
 # A/B 度量工具的草稿产物
 tools/.ab-report.json
@@ -41,6 +45,8 @@ daemon/work/
 daemon/skills-user/   # 用户技能根（面板可编辑 / agent 沙箱可写；内置技能在 repo 根 skills/，入库）
 daemon/.tmp-ws-root/
 daemon/.serve-port
+daemon/*.serve.lock
+daemon/*.serve.lock.stale-*
 daemon/uploads/
 daemon/.tmp-*/
 daemon/exports/

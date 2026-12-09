@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { buildSourceExport, manifestOf, splitResultLines, verifyImport, convertSiteFormat, convertSiteFormatLoose, splitBlocks, looksLikeSiteFormat, alignLgResult, applyImportReport, verifySubmitted, manifestFingerprint, chapterContentSha, createLgImportRunner, createLgReadbackRunner, fetchSiteExportLines, isMissingTranslationMarker, LG_IMPORT_STATE_KEY, MANIFEST_VERSION } from './lg-align.mjs';
+import { buildSourceExport, manifestOf, splitResultLines, verifyImport, convertSiteFormat, convertSiteFormatLoose, splitBlocks, looksLikeSiteFormat, alignLgResult, applyImportReport, verifySubmitted, manifestFingerprint, chapterContentSha, createLgImportRunner, createLgReadbackRunner, fetchSiteExportLines, isMissingTranslationMarker, isRetryableFetchError, collectChapters, FETCH_RETRY_ROUNDS, LG_IMPORT_STATE_KEY, MANIFEST_VERSION } from './lg-align.mjs';
 
 let pass = 0;
 let fail = 0;
@@ -43,6 +43,38 @@ await t('manifest 结构与书绑定', () => {
   assert.equal(manifest.version, MANIFEST_VERSION);
   assert.equal(manifest.book.key, 'web:mock/x');
   assert.ok(manifest.chapters[0].jpSha1.length === 40);
+});
+await t('collectChapters：5xx 抖动按轮次重拉；401/403 不重试', async () => {
+  let calls = 0;
+  const flaky = {
+    getTranslateTasks: async () => [{ volumeId: '', toc: [{ chapterId: 't1', titleJp: '一' }, { chapterId: 't2', titleJp: '二' }] }],
+    getChapterTask: async (book, id) => {
+      calls += 1;
+      if (id === 't2' && calls < 4) throw Object.assign(new Error('HTTP 520 chapter-task'), { code: 'bad_gateway', noRetry: true });
+      return { paragraphJp: chapterStore.get(id), glossaryId: GLOSSARY_ID };
+    },
+  };
+  const chapters = await collectChapters(flaky, {}, null, { fetchRetryRounds: 2, fetchRetryDelayMs: 0 });
+  assert.equal(chapters.length, 2);
+  assert.deepEqual(chapters.map((c) => c.chapterId), ['t1', 't2']);
+  assert.equal(calls, 4, 't2 两次失败（首轮 + 第 1 轮重试），第 2 轮重试成功');
+  // wantZh：站点 DTO 用 oldParagraphZh（mock 用 paragraphZh），回读基准必须能读到
+  let zhCalls = 0;
+  const withZh = {
+    getTranslateTasks: async () => [{ volumeId: '', toc: [{ chapterId: 't1', titleJp: '一' }] }],
+    getChapterTask: async () => { zhCalls += 1; return { paragraphJp: chapterStore.get('t1'), oldParagraphZh: ['旧译一', '', '旧译三'], glossaryId: GLOSSARY_ID }; },
+  };
+  const [zhChapter] = await collectChapters(withZh, {}, null, { wantZh: true });
+  assert.deepEqual(zhChapter.paragraphsZh, ['旧译一', '', '旧译三']);
+  assert.equal(zhChapter.glossaryId, GLOSSARY_ID);
+  assert.equal(zhCalls, 1);
+  let denied = 0;
+  const forbidden = {
+    getTranslateTasks: async () => [{ volumeId: '', toc: [{ chapterId: 't1', titleJp: '一' }] }],
+    getChapterTask: async () => { denied += 1; throw Object.assign(new Error('401 未授权'), { code: 'unauthorized' }); },
+  };
+  await assert.rejects(() => collectChapters(forbidden, {}, null, { fetchRetryRounds: 3, fetchRetryDelayMs: 0 }));
+  assert.equal(denied, 1, '凭据问题重试无意义，只打一次');
 });
 
 console.log('== LG 对齐：结果行解析 ==');
@@ -250,12 +282,60 @@ await t('convertSiteFormatLoose：折叠空行译文 → 折回契约行（空�
   assert.equal(conv.chapters[0].count, 6);
   assert.equal(conv.untranslated, 0);
 });
-await t('convertSiteFormatLoose：块数不一致 → 拒绝', () => {
+await t('convertSiteFormatLoose：块数不一致（译文比原文多）→ 拒绝', () => {
   const jp = siteFormat((ch) => ch.paragraphs, ['t2']);
-  const zh = collapseBlanks(siteFormat((ch) => translate(ch.paragraphs)));
-  const conv = convertSiteFormatLoose({ zhLines: zh, jpLines: jp, manifest: MANIFEST });
+  // 译文比原文多一块 = 中途错位（尾部缺失走 missing 分支，不进这个拒绝分支）
+  const zh = collapseBlanks(siteFormat((ch) => translate(ch.paragraphs), ['t2']));
+  const zhExtra = [...zh, '# 多出来的块', '', 'これは余分。'];
+  const conv = convertSiteFormatLoose({ zhLines: zhExtra, jpLines: jp, manifest: MANIFEST });
   assert.equal(conv.ok, false, JSON.stringify(conv));
   assert.ok(/块数不一致/.test(conv.reason), conv.reason);
+});
+await t('convertSiteFormatLoose：站点尾部新增章（译文没有）→ 已译章照常对齐，新章铺空行并上报', () => {
+  // 真实来路：LG 译文下载后站点又连载了新章 → 译文块数 < 原文块数
+  //（夹具：原文在 t3 后多出一个清单里没有的第 4 块——清单仍只含 t1/t2/t3）
+  const jp = siteFormat((ch) => ch.paragraphs, ['t2']);
+  const newCh = ['# 新章（站点新增）', '', 'あたらしい章。', '', 'おわり。', '', '', ''];
+  const jpWithNew = [...jp, ...newCh];
+  const zh = collapseBlanks(siteFormat((ch) => translate(ch.paragraphs), ['t2']));
+  const conv = convertSiteFormatLoose({ zhLines: zh, jpLines: jpWithNew, manifest: MANIFEST });
+  assert.equal(conv.ok, true, JSON.stringify(conv));
+  assert.equal(conv.chapters.length, 3, '清单 3 章全部对上');
+  assert.deepEqual(conv.lines, translate(splitResultLines(BUILT.text)), '已有译文不受新章影响');
+  assert.equal(conv.truncated, true, '上报 truncated（译文未覆盖全部原文块）');
+});
+await t('convertSiteFormatLoose：尾部新章落在清单内（清单比译文多章）→ 多余章铺空行、missing 上报', () => {
+  // 清单 3 章、译文只覆盖到 t2：t3 按无译文处理（verifyImport 会判「该章没有译文」跳过上传）
+  //（夹具：完整译文截到 t3 标题行——t3 只剩一个正文为空的标题块，等价于「译文耗尽」）
+  const jp = siteFormat((ch) => ch.paragraphs, ['t2']);
+  const zhFull = collapseBlanks(siteFormat((ch) => translate(ch.paragraphs), ['t2']));
+  const t3Title = zhFull.findIndex((l) => /^#\s.*章 三/.test(l));
+  assert.ok(t3Title > 0, '找到 t3 标题');
+  const zh = zhFull.slice(0, t3Title + 1);
+  const conv = convertSiteFormatLoose({ zhLines: zh, jpLines: jp, manifest: MANIFEST });
+  assert.equal(conv.ok, true, JSON.stringify(conv));
+  const t3 = conv.chapters.find((c) => c.chapterId === 't3');
+  assert.equal(t3.missing, true, JSON.stringify(t3));
+  assert.deepEqual(conv.lines.slice(10), ['', '', ''], 't3 铺空行');
+  assert.equal(conv.untranslated, 2, 't3 的 2 个非空段计入未译');
+});
+await t('convertSiteFormatLoose：countMismatch:skip —— 译者拆行章铺空行跳过，其余章照常', () => {
+  // 真实来路（Midnight Fur Reaper n8024hk）：个别章译者把一行拆成两行 → 该章非空行数差 1。
+  // 夹具：t2 译文多一行（拆行）；skip 模式下 t2 铺空行交 verifyImport 跳过，t1/t3 照常导入。
+  const jp = siteFormat((ch) => ch.paragraphs, ['t2']);
+  const zh = collapseBlanks(siteFormat((ch) => (ch.chapterId === 't2'
+    ? [...translate(ch.paragraphs).slice(0, 2), '　多出来的一行（译者拆行）。', ...translate(ch.paragraphs).slice(2)]
+    : translate(ch.paragraphs)), ['t2']));
+  const strictFail = convertSiteFormatLoose({ zhLines: zh, jpLines: jp, manifest: MANIFEST });
+  assert.equal(strictFail.ok, false, '默认仍整本拒绝');
+  const conv = convertSiteFormatLoose({ zhLines: zh, jpLines: jp, manifest: MANIFEST, countMismatch: 'skip' });
+  assert.equal(conv.ok, true, JSON.stringify(conv));
+  const t2 = conv.chapters.find((c) => c.chapterId === 't2');
+  assert.equal(t2.missing, true, JSON.stringify(t2));
+  assert.equal(t2.countMismatch, true);
+  assert.deepEqual(conv.lines.slice(6, 10), ['', '', '', ''], 't2 铺空行');
+  assert.deepEqual(conv.lines.slice(0, 6), translate(CHAPTERS[0].paragraphs), 't1 不受影响');
+  assert.deepEqual(conv.lines.slice(10), translate(CHAPTERS[2].paragraphs), 't3 不受影响');
 });
 await t('convertSiteFormatLoose：某章非空行数不符 → 拒绝并指出章节', () => {
   const jp = siteFormat((ch) => ch.paragraphs, ['t2']);
@@ -432,6 +512,150 @@ await t('verifyImport：401 抖动 → 退避重试后继续（不误判为凭�
   assert.equal(report.okCount, 3);
   assert.equal(report.needAuth, undefined);
 });
+console.log('== 连接失败（链路抖动）vs 内容不符：分账与重试 ==');
+await t('isRetryableFetchError：5xx/429 与传输层错误重试；4xx/凭据/权限不重试', () => {
+  assert.equal(isRetryableFetchError(new Error('HTTP 500 服务器错误')), true);
+  assert.equal(isRetryableFetchError(new Error('HTTP 502 Bad Gateway')), true);
+  assert.equal(isRetryableFetchError(new Error('HTTP 429 Too Many Requests')), true);
+  assert.equal(isRetryableFetchError(new Error('HTTP 404 Not Found')), false, '4xx 确定性错误不该重试');
+  assert.equal(isRetryableFetchError(new Error('HTTP 400 翻译文本长度不匹配')), false);
+  const e401 = new Error('401 未授权：token 失效'); e401.code = 'unauthorized';
+  assert.equal(isRetryableFetchError(e401), false, '凭据问题重试没用（由退避/need-auth 收口）');
+  const eForbidden = new Error('401 无权限：账号被限制'); eForbidden.code = 'forbidden';
+  assert.equal(isRetryableFetchError(eForbidden), false);
+  const eNet = new Error('fetch failed'); eNet.noRetry = false;
+  assert.equal(isRetryableFetchError(eNet), true, '传输层耗尽（fetch failed / ECONNRESET）外层兜');
+  const eTimeout = new Error('This operation was aborted'); eTimeout.name = 'AbortError';
+  assert.equal(isRetryableFetchError(eTimeout), true);
+  const eNoRetry = new Error('奇怪的错误'); eNoRetry.noRetry = true;
+  assert.equal(isRetryableFetchError(eNoRetry), false);
+  assert.equal(isRetryableFetchError(null), false);
+  assert.equal(FETCH_RETRY_ROUNDS, 2, '默认 2 轮');
+});
+await t('verifyImport：连接失败 → 只重拉失败章，成功后不计内容不符', async () => {
+  let t2Calls = 0;
+  const rounds = [];
+  const report = await verifyImport({
+    resultLines: translate(splitResultLines(BUILT.text)),
+    manifest: MANIFEST,
+    getChapter: async (id) => {
+      if (id === 't2' && t2Calls === 0) { t2Calls += 1; throw new Error('fetch failed（代理 ECONNRESET）'); }
+      if (id === 't2') t2Calls += 1;
+      return { paragraphJp: chapterStore.get(id), glossaryId: GLOSSARY_ID };
+    },
+    fetchRetryRounds: 2, fetchRetryDelayMs: 0,
+    onFetchRetry: (round, total, pending) => rounds.push([round, total, pending]),
+  });
+  assert.equal(report.ok, true, JSON.stringify(report.chapters.filter((c) => !c.ok)));
+  assert.equal(report.okCount, 3);
+  assert.equal(report.mismatchCount, 0, '链路抖动不该算成内容不符');
+  assert.equal(report.fetchFailed.length, 0);
+  assert.equal(report.fetchRounds, 1, '第一轮重试即恢复');
+  assert.deepEqual(rounds, [[1, 2, 1]], JSON.stringify(rounds));
+  assert.equal(t2Calls, 2, '只重拉失败的那一章（成功章不重拉）');
+});
+await t('verifyImport：连接失败持续 → status:fetch、reason 说明、不计内容不符', async () => {
+  let t2Calls = 0;
+  const report = await verifyImport({
+    resultLines: translate(splitResultLines(BUILT.text)),
+    manifest: MANIFEST,
+    getChapter: async (id) => {
+      if (id === 't2') { t2Calls += 1; throw new Error('HTTP 502 Bad Gateway'); }
+      return { paragraphJp: chapterStore.get(id), glossaryId: GLOSSARY_ID };
+    },
+    fetchRetryRounds: 2, fetchRetryDelayMs: 0,
+  });
+  const t2 = report.chapters.find((c) => c.chapterId === 't2');
+  assert.equal(t2.ok, false);
+  assert.equal(t2.status, 'fetch');
+  assert.ok(/连接失败（已重试 2 轮）/.test(t2.reason), t2.reason);
+  assert.equal(report.mismatchCount, 0);
+  assert.equal(report.fetchFailed.length, 1);
+  assert.equal(report.fetchFailed[0].chapterId, 't2');
+  assert.equal(report.fetchFailed[0].retryable, true);
+  assert.equal(report.fetchRounds, 2);
+  assert.equal(t2Calls, 3, '首轮 + 2 轮重试');
+  assert.equal(report.okCount, 2);
+  assert.equal(report.ok, false);
+});
+await t('verifyImport：内容不符（sha 漂移）不触发抓取重试；HTTP 404 也不重试', async () => {
+  let t3Calls = 0;
+  const drift = await verifyImport({
+    resultLines: translate(splitResultLines(BUILT.text)),
+    manifest: MANIFEST,
+    getChapter: async (id) => {
+      if (id === 't3') t3Calls += 1;
+      return { paragraphJp: id === 't3' ? chapterStore.get(id).map((l) => l + '！') : chapterStore.get(id), glossaryId: GLOSSARY_ID };
+    },
+    fetchRetryRounds: 2, fetchRetryDelayMs: 0,
+  });
+  const t3 = drift.chapters.find((c) => c.chapterId === 't3');
+  assert.equal(t3.status, 'mismatch', JSON.stringify(t3));
+  assert.equal(t3Calls, 1, '内容不符重拉也没用，不该重试');
+  assert.equal(drift.fetchRounds, 0);
+  assert.equal(drift.mismatchCount, 1);
+  assert.equal(drift.fetchFailed.length, 0);
+  let t2Calls = 0;
+  const notFound = await verifyImport({
+    resultLines: translate(splitResultLines(BUILT.text)),
+    manifest: MANIFEST,
+    getChapter: async (id) => {
+      if (id === 't2') { t2Calls += 1; throw new Error('HTTP 404 章节不存在'); }
+      return { paragraphJp: chapterStore.get(id), glossaryId: GLOSSARY_ID };
+    },
+    fetchRetryRounds: 2, fetchRetryDelayMs: 0,
+  });
+  const t2 = notFound.chapters.find((c) => c.chapterId === 't2');
+  assert.equal(t2Calls, 1, '4xx 是确定性错误，不重试');
+  assert.equal(notFound.fetchRounds, 0);
+  assert.ok(/不可重试/.test(t2.reason), t2.reason);
+  assert.equal(notFound.fetchFailed[0].retryable, false);
+});
+await t('applyImportReport：上传连接失败 → 收尾重试 1 轮后成功（PUT 幂等）', async () => {
+  let t2Attempts = 0;
+  const ok = [];
+  const client = {
+    uploadChapter: async (book, id) => {
+      if (id === 't2' && t2Attempts === 0) { t2Attempts += 1; throw new Error('fetch failed（代理 ECONNRESET）'); }
+      ok.push(id);
+    },
+  };
+  const chapters = ['t1', 't2', 't3'].map((id) => ({ chapterId: id, ok: true, glossaryId: 'g', paragraphsZh: [`z-${id}`], count: 1 }));
+  const rounds = [];
+  const r = await applyImportReport(client, {}, { chapters }, {
+    fetchRetryRounds: 1, fetchRetryDelayMs: 0,
+    onFetchRetry: (round, total, pending) => rounds.push([round, total, pending]),
+  });
+  assert.equal(r.uploaded, 3, JSON.stringify(r.results));
+  assert.equal(r.failed, 0);
+  assert.equal(r.stopped, '');
+  assert.deepEqual([...ok].sort(), ['t1', 't2', 't3']);
+  assert.deepEqual(rounds, [[1, 1, 1]], JSON.stringify(rounds));
+  assert.equal(r.fetchFailed.length, 0);
+  assert.equal(r.fetchRounds, 1);
+});
+await t('applyImportReport：上传连接持续失败 → failed=1 且 fetchFailed 单列', async () => {
+  const client = { uploadChapter: async (book, id) => { if (id === 't2') throw new Error('HTTP 503 Service Unavailable'); } };
+  const chapters = ['t1', 't2', 't3'].map((id) => ({ chapterId: id, ok: true, glossaryId: 'g', paragraphsZh: [`z-${id}`], count: 1 }));
+  const r = await applyImportReport(client, {}, { chapters }, { fetchRetryRounds: 1, fetchRetryDelayMs: 0 });
+  assert.equal(r.uploaded, 2);
+  assert.equal(r.failed, 1);
+  assert.equal(r.fetchFailed.length, 1);
+  assert.equal(r.fetchFailed[0].chapterId, 't2');
+  assert.ok(/503/.test(r.fetchFailed[0].error), r.fetchFailed[0].error);
+  assert.equal(r.results.find((x) => x.chapterId === 't2').fetch, true);
+});
+await t('applyImportReport：4xx 上传失败不重试（确定性错误）', async () => {
+  let attempts = 0;
+  const client = { uploadChapter: async (book, id) => { if (id === 't2') { attempts += 1; throw new Error('HTTP 400 翻译文本长度不匹配'); } } };
+  const chapters = ['t1', 't2'].map((id) => ({ chapterId: id, ok: true, glossaryId: 'g', paragraphsZh: [`z-${id}`], count: 1 }));
+  const r = await applyImportReport(client, {}, { chapters }, { fetchRetryRounds: 1, fetchRetryDelayMs: 0 });
+  assert.equal(attempts, 1, '4xx 只尝试一次');
+  assert.equal(r.fetchRounds, 0);
+  assert.equal(r.failed, 1);
+  assert.equal(r.fetchFailed.length, 0, '4xx 不算连接失败');
+});
+console.log('== 401 收口：提交阶段 ==');
 await t('applyImportReport：401 → 停止本批（stopped=need-auth），后续章不再发请求', async () => {
   const uploadedIds = [];
   const client = {
@@ -480,6 +704,19 @@ await t('verifySubmitted：站点格式本地文件 vs 站点译文 → 全一�
   assert.equal(r.mode, 'site-format');
   // 夹具的「译文」是【译】+原文（仍含假名）→ 假名残留计数应等于站点侧非空行数（指标本身工作）
   assert.equal(r.kanaLines, 9);
+});
+await t('verifySubmitted：假名残留只数假名字母（・/ー 等排版符号不算）', async () => {
+  // 中文译名里的 ・(U+30FB) 与长音符 ー(U+30FC) 是正常排版（迷宫・海斯洛斯 / 啦ー），
+  // 只有真正的假名字母（あ行 / カタカナ）才算残留——否则整本报警全是误报。
+  const siteLines = ['# 章一', '迷宫・海斯洛斯', '啦ー', 'あいうえお', ''];
+  const client = { getBookZhText: async () => siteLines.join('\n'), getTranslateTasks: async () => [] };
+  const manifest = { version: 1, linesTotal: 3, chapters: [{ chapterId: 'k1', title: '章一', start: 0, count: 3, jpSha1: '' }] };
+  const r = await verifySubmitted({
+    client, book: { key: 'web:mock/x', kind: 'web', providerId: 'mock', novelId: 'x' },
+    resultLines: ['迷宫・海斯洛斯', '啦ー', 'あいうえお'], manifest,
+  });
+  assert.equal(r.ok, true);
+  assert.equal(r.kanaLines, 1, '只有含平假名的那一行计入');
 });
 await t('verifySubmitted：本地某章被改 → 只报该章不一致（带首差行）', async () => {
   const siteZh = siteFormat((ch) => translate(ch.paragraphs));
@@ -530,6 +767,19 @@ await t('verifySubmitted：两侧都是缺译标记但标记不同（百度 vs G
   assert.equal(r2.ok, true, JSON.stringify(r2.mismatches));
   assert.equal(r2.okCount, 3);
 });
+await t('verifySubmitted：缺译标记大小写不同（站点 Gpt / 本地 GPT）→ 仍算一致', async () => {
+  const book = { key: 'web:mock/x', kind: 'web', providerId: 'mock', novelId: 'x' };
+  const siteZh = siteFormat((ch) => translate(ch.paragraphs), [], { missing: ['t2'] })
+    .map((l) => (l === 'GPT翻译缺失。' ? 'Gpt翻译缺失。' : l));
+  const local = siteFormat((ch) => translate(ch.paragraphs), [], { missing: ['t2'] });
+  const r = await verifySubmitted({ client: readbackClient(siteZh), book, resultLines: local });
+  assert.equal(r.ok, true, JSON.stringify(r.mismatches));
+  assert.equal(r.okCount, 3);
+  // 站点 TranslatorId 的 Kotlin 枚举名就是 Gpt（makeTxt.kt 直接拼 `${translation}翻译缺失。`）→ 标记识别大小写无关
+  assert.equal(isMissingTranslationMarker('Gpt翻译缺失。'), true);
+  assert.equal(isMissingTranslationMarker('gpt翻译缺失。'), true);
+  assert.equal(isMissingTranslationMarker('GPT翻译缺失。'), true);
+});
 
 console.log('== runner：断点续跑 / 401 need-auth ==');
 const runnerTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'lg-align-runner-'));
@@ -549,6 +799,7 @@ const fakeStore = () => {
     finishRun: (id, state, stats) => { runs[id - 1].state = state; runs[id - 1].stats = stats; },
     getBook: (k) => ({ ...LG_BOOK, state: books[k] || '' }),
     setBookState: (k, s) => { books[k] = s; },
+    getConfig: (k) => cfg[k],
     setConfig: (k, v) => { cfg[k] = v; },
   };
 };
@@ -614,6 +865,39 @@ await t('createLgImportRunner：校验阶段 401 → need-auth（不再逐章发
   assert.equal(calls, 2, '校验到 t2 即中止（t1、t2 各一次），不再请求 t3');
   assert.equal(store.books['web:mock/x'], 'need-auth');
 });
+await t('createLgImportRunner：校验连接失败 → run=failed，文案说「连接失败」且可续传', async () => {
+  const store = fakeStore();
+  const client = {
+    ...lgClient(),
+    getChapterTask: async (book, id) => {
+      if (id === 't2') throw new Error('HTTP 502 Bad Gateway');
+      return { paragraphJp: chapterStore.get(id), glossaryId: GLOSSARY_ID };
+    },
+  };
+  const logs = [];
+  const prog = [];
+  const r = await createLgImportRunner({ store, makeClient: () => client, log: { log: (m) => logs.push(m), error: (m) => logs.push(m) } })
+    .runBook('web:mock/x', { options: { txtPath: lgTxt, manifestPath: lgManifestFile, fetchRetryRounds: 1, fetchRetryDelayMs: 0 }, progress: (p) => prog.push(p) });
+  assert.equal(r.stats.uploaded, 2, JSON.stringify(r.stats));
+  assert.equal(r.stats.mismatch, 0, '连接失败不该记成内容不符');
+  assert.equal(r.stats.fetchFailed.count, 1, JSON.stringify(r.stats.fetchFailed));
+  assert.equal(r.stats.fetchFailed.chapters[0].chapterId, 't2');
+  assert.equal(r.stats.fetchFailed.rounds, 1);
+  assert.equal(store.runs[0].state, 'failed', '连接失败应让 run 标 failed（不是 done）');
+  const done = prog.find((p) => p.phase === 'done');
+  assert.ok(/连接失败 1/.test(done.message), done.message);
+  assert.ok(/重跑即续传/.test(done.message), done.message);
+  assert.ok(!/未过校验/.test(done.message), done.message);
+  assert.ok(logs.some((m) => /⚠/.test(m) && /连接失败/.test(m)), JSON.stringify(logs));
+  // 续跑：链路恢复后只补上那一章
+  const store2 = fakeStore();
+  for (const [k, v] of store.chunks) store2.chunks.set(k, v);
+  const r2 = await createLgImportRunner({ store: store2, makeClient: () => lgClient(), log: { log: () => { }, error: () => { } } })
+    .runBook('web:mock/x', { options: { txtPath: lgTxt, manifestPath: lgManifestFile } });
+  assert.equal(r2.stats.uploaded, 1, JSON.stringify(r2.stats));
+  assert.equal(r2.stats.skipped, 2);
+  assert.equal(store2.runs[0].state, 'done');
+});
 await t('createLgReadbackRunner：全一致 → runs done；401 → need-auth + 自动请求重推', async () => {
   const store = fakeStore();
   const siteZh = siteFormat((ch) => translate(ch.paragraphs));
@@ -636,6 +920,43 @@ await t('createLgReadbackRunner：全一致 → runs done；401 → need-auth + 
   assert.equal(store2.books['web:mock/x'], 'need-auth');
   assert.ok(store2.cfg.authRequest && store2.cfg.authRequest.at);
   assert.equal(store2.runs[0].state, 'failed');
+});
+// 跨模块契约：401 自愈写入的必须是「仅凭据」请求，且不能把已挂起的「导入翻译器」请求降级。
+// 这是 auth-request.mjs「withWorkers 取或」的唯一外部依赖方，改回 store.setConfig 会在这里失败。
+await t('lg-import / lg-readback 的 401 自愈不降级已挂起的「凭据 + 翻译器清单」请求', async () => {
+  // 状况 A：lg-import 上传 401，此时用户刚点了「从站点导入翻译器」
+  const store = fakeStore();
+  store.cfg.authRequest = { at: Date.now(), ua: 'ui', withWorkers: true };
+  const runner = createLgImportRunner({ store, makeClient: () => lgClient({ failUpload: 't2' }), log: { log: () => { }, error: () => { } } });
+  await assert.rejects(
+    () => runner.runBook('web:mock/x', { options: { txtPath: lgTxt, manifestPath: lgManifestFile, authRetryAttempts: 0 } }),
+    /401/,
+  );
+  assert.equal(store.cfg.authRequest.withWorkers, true, '401 自愈不得把导入请求降级为仅凭据：' + JSON.stringify(store.cfg.authRequest));
+  assert.equal(store.cfg.authRequest.ua, 'daemon/lg-import', '写入方 UA 更新为实际发起者');
+
+  // 状况 B：lg-readback 401，同样不得降级
+  const store2 = fakeStore();
+  store2.cfg.authRequest = { at: Date.now(), ua: 'ui', withWorkers: true };
+  const badRunner = createLgReadbackRunner({
+    store: store2, log: { log: () => { }, error: () => { } },
+    makeClient: () => ({
+      getTranslateTasks: async () => [{ volumeId: '', toc: CHAPTERS.map((c) => ({ chapterId: c.chapterId, titleJp: c.title })) }],
+      getBookZhText: async () => { const e = new Error('401 未授权：token 失效'); e.code = 'unauthorized'; throw e; },
+    }),
+  });
+  await assert.rejects(() => badRunner.runBook('web:mock/x', { options: { txtPath: lgTxt } }), /401/);
+  assert.equal(store2.cfg.authRequest.withWorkers, true, 'lg-readback 401 自愈同样不得降级：' + JSON.stringify(store2.cfg.authRequest));
+});
+await t('lg-import / lg-readback 的 401 自愈在无挂起请求时只写「仅凭据」（不连带清单）', async () => {
+  const store = fakeStore();
+  const runner = createLgImportRunner({ store, makeClient: () => lgClient({ failUpload: 't2' }), log: { log: () => { }, error: () => { } } });
+  await assert.rejects(
+    () => runner.runBook('web:mock/x', { options: { txtPath: lgTxt, manifestPath: lgManifestFile, authRetryAttempts: 0 } }),
+    /401/,
+  );
+  assert.equal(store.cfg.authRequest.withWorkers, false, '默认不得带清单（否则会整表覆盖 daemon 端点池）：' + JSON.stringify(store.cfg.authRequest));
+  assert.ok(store.cfg.authRequest.at > 0);
 });
 
 console.log(`\n通过 ${pass}，失败 ${fail}`);

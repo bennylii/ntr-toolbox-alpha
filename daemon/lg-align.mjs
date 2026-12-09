@@ -5,6 +5,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { requestAuth } from './auth-request.mjs';
 
 const sha1 = (text) => crypto.createHash('sha1').update(String(text == null ? '' : text), 'utf8').digest('hex');
 
@@ -16,6 +17,27 @@ const isUnauthorized = (e) => !!(e && (e.code === 'unauthorized'
 const sleep = (ms) => new Promise((r) => setTimeout(r, Math.max(0, Number(ms) || 0)));
 const AUTH_RETRY_ATTEMPTS = 2;
 const AUTH_RETRY_DELAY_MS = 8000;
+// 连接类失败的外层重试：SiteClient 传输层只按「站点请求重试」（config.site.retries）兜过一轮，
+// 且 HTTP 状态错误（含 5xx/429）被标 noRetry 不再重试；重试耗尽后这里只重拉失败章（几章，秒级），
+// 不能让它冒充「内容不符」——那种说法会让人以为译文错了，实际只是链路抖了一下。
+export const FETCH_RETRY_ROUNDS = 2;
+export const FETCH_RETRY_DELAY_MS = 2000;
+// 「还值不值得在外层再兜一轮」：
+//   · 凭据/权限（unauthorized / forbidden）：重试无意义
+//   · HTTP 5xx / 429：传输层按 noRetry 跳过了，外层兜
+//   · 其余带 noRetry 的（400/404 等）：确定性错误，不重试
+//   · 不带 noRetry 的（fetch failed / ECONNRESET / AbortError 超时 / 代理错误）：传输层已耗尽，外层兜
+export function isRetryableFetchError(e) {
+  if (!e) return false;
+  if (isUnauthorized(e)) return false;
+  if (e.code === 'forbidden') return false;
+  const msg = String(e.message || e);
+  if (/^HTTP\s+(?:5\d\d|429)\b/.test(msg)) return true;
+  // 其余 HTTP 状态码（400/404 等）都是确定性错误：重试只是白等
+  if (/^HTTP\s+\d{3}\b/.test(msg)) return false;
+  if (e.noRetry) return false;
+  return true;
+}
 // 断点续跑的稳定性口径：清单指纹（章 id/段数/原文 sha1）+ 逐章译文内容 sha
 export function manifestFingerprint(manifest) {
   const entries = (manifest && manifest.chapters) || [];
@@ -28,19 +50,42 @@ export function chapterContentSha(paragraphsZh) {
 export const MANIFEST_VERSION = 1;
 
 // 收集逐章原文（需要 SiteClient；translatorId 固定 gpt——段落与翻译器无关）
-export async function collectChapters(client, book, onProgress = null) {
-  const tasks = await client.getTranslateTasks(book, 'gpt');
+// wantZh：顺带保留站点现有译文（同一份 chapter-task 响应里就有，不额外发请求）——
+// 站点 DTO 的字段是 `oldParagraphZh`（mock 用 `paragraphZh`，两个都认），
+// `.lg` 导入用它给「本地没有译文的章」铺回读基准，回读面板才能整本比对而不是把跳过章报成不一致。
+// 站点 5xx/429 很多（520 尤甚：一次整本要连打上百个 chapter-task），SiteClient 传输层对 HTTP 状态错误
+// 不重试，所以准备阶段自己兜几轮——否则一个 520 就让整本放弃（真机踩过）。
+export async function collectChapters(client, book, onProgress = null, {
+  wantZh = false, fetchRetryRounds = FETCH_RETRY_ROUNDS, fetchRetryDelayMs = FETCH_RETRY_DELAY_MS, onFetchRetry = null,
+} = {}) {
+  const maxRounds = Math.max(0, Number(fetchRetryRounds) || 0);
+  const withFetchRetry = async (fn, label) => {
+    for (let round = 0; ; round += 1) {
+      try { return await fn(); } catch (e) {
+        if (round >= maxRounds || !isRetryableFetchError(e)) throw e;
+        if (onFetchRetry) { try { onFetchRetry(round + 1, maxRounds, label, e); } catch { } }
+        await sleep((Number(fetchRetryDelayMs) || 0) * (round + 1));
+      }
+    }
+  };
+  const tasks = await withFetchRetry(() => client.getTranslateTasks(book, 'gpt'), 'toc');
   const chapters = [];
   for (const task of tasks) {
     for (const item of task.toc || []) {
       if (!item.chapterId) continue;
-      const dto = await client.getChapterTask(book, item.chapterId, 'gpt', task.volumeId);
-      chapters.push({
+      const dto = await withFetchRetry(
+        () => client.getChapterTask(book, item.chapterId, 'gpt', task.volumeId),
+        item.titleJp || item.chapterId,
+      );
+      const chapter = {
         chapterId: item.chapterId,
         volumeId: task.volumeId || '',
         title: item.titleJp || '',
         paragraphs: (dto.paragraphJp || []).map((p) => String(p == null ? '' : p)),
-      });
+      };
+      if (wantZh) chapter.paragraphsZh = ((dto.paragraphZh || dto.oldParagraphZh) || []).map((p) => String(p == null ? '' : p));
+      if (wantZh) chapter.glossaryId = dto.glossaryId || '';
+      chapters.push(chapter);
       if (onProgress) onProgress(chapters.length, item.titleJp || item.chapterId);
     }
   }
@@ -106,7 +151,9 @@ export function looksLikeSiteFormat(lines) {
 //   文库（WenkuNovelVolumeRepository.kt）：整章无译文 → `// 该分段翻译缺失。`（一行顶掉整章）
 // 命中即按「该章译文全空」处理：按清单 count 行原位铺空串，未译章不再把整本对齐带崩
 // （随后 verifyImport 的空/非空模式校验会把它判成不可提交，只跳过这一章）。
-const MISSING_TRANSLATION_MARKER = /^(?:(?:百度|有道|GPT|Sakura)翻译缺失。|该章节缺失。|\/\/\s*该分段翻译缺失。)$/;
+// 大小写不敏感：站点 `TranslatorId` 的 Kotlin 枚举名是 `Gpt`（`makeTxt.kt` 直接写 `"${translation}翻译缺失。"`），
+// 真机导出的标记就是 `Gpt翻译缺失。`——只认大写 `GPT` 会让整本站点格式对齐因「非空行数不一致」被拒。
+const MISSING_TRANSLATION_MARKER = /^(?:(?:百度|有道|GPT|Sakura)翻译缺失。|该章节缺失。|\/\/\s*该分段翻译缺失。)$/i;
 export const isMissingTranslationMarker = (line) => MISSING_TRANSLATION_MARKER.test(String(line == null ? '' : line).trim());
 
 // 文库没有整本原文导出（站点禁用 mode=jp、下载逐卷、导出无标题块结构）——站点格式自动对齐对它不成立
@@ -219,7 +266,7 @@ export function splitBlocks(lines) {
 //   要求两侧非空行数一致，再把译文非空行按序铺回原文段落数组（空段落原位回填空串）。
 // 硬校验不打折：块数一致、逐章原文 sha1、逐章非空行数一致、重建行数 == 清单行数；任一章不过即整体拒绝。
 // 返回 { ok:true, lines, chapters, untranslated, blankCollapsed:true } | { ok:false, reason }
-export function convertSiteFormatLoose({ zhLines, jpLines, manifest }) {
+export function convertSiteFormatLoose({ zhLines, jpLines, manifest, countMismatch = 'fail' }) {
   const zh = zhLines || [];
   const jp = jpLines || [];
   const entries = (manifest && manifest.chapters) || [];
@@ -228,9 +275,17 @@ export function convertSiteFormatLoose({ zhLines, jpLines, manifest }) {
   const jpBlocks = splitBlocks(jp);
   const zhBlocks = splitBlocks(zh);
   if (jpBlocks.length === 0) return fail('站点原文里没有「# 」标题行（不是 mode=jp 整本导出？）');
-  if (zhBlocks.length !== jpBlocks.length) {
-    return fail(`块数不一致：译文 ${zhBlocks.length} 块 / 站点原文 ${jpBlocks.length} 块（译文与站点原文不是同一份导出？）`);
+  if (zhBlocks.length > jpBlocks.length) {
+    return fail(`块数不一致：译文 ${zhBlocks.length} 块 / 站点原文 ${jpBlocks.length} 块（译文比原文块还多，不是同一份导出？）`);
   }
+  // 译文块数 ≤ 原文块数：尾部多出的原文块 = 译文下载后站点又连载的新章。
+  // 已译章照常对齐；耗尽后的清单章按「无译文」铺空行（verifyImport 会判「该章没有译文…跳过上传」，
+  // 不会污染已译章）；truncated=true 让报告注明「译文未覆盖全部章」。
+  const truncated = zhBlocks.length < jpBlocks.length;
+  // countMismatch:'skip'（真实来路：个别章译者把一行拆成两行 / 多写一行，非空行数差 ±N）——
+  // 这类章无法自动归位（错一行则全章逐行错位），铺空行交 verifyImport 判「该章没有译文」跳过上传，
+  // 其余章照常导入，不再整本拒绝。默认 'fail' 保持宁可拒绝的硬校验。
+  const driftSkip = countMismatch === 'skip';
   const nonEmpty = (arr) => (arr || []).filter((l) => String(l).trim() !== '');
   // 块内锚定：标题后第 1/2 行起（第 1 行是结构空行，若首段本身是空段则要退到第 2 行），
   // 取 count 行且 sha1 命中，并要求块内剩余行全空（否则说明探进了下一块——卷标题块正文为空，窗口搜索会越界）。
@@ -252,21 +307,38 @@ export function convertSiteFormatLoose({ zhLines, jpLines, manifest }) {
   let ei = 0;
   for (let k = 0; k < jpBlocks.length && ei < entries.length; k += 1) {
     const entry = entries[ei];
+    // 译文块已耗尽（尾部新章）：该章按无译文铺空行（missing 上报，提交侧跳过）
+    if (k >= zhBlocks.length) {
+      lines.push(...new Array(entry.count).fill(''));
+      untranslated += jpBlocks[k].lines.filter((l) => String(l).trim() !== '').length;
+      chapters.push({ chapterId: entry.chapterId, title: entry.title || '', count: entry.count, fileStart: -1, titlePos: jpBlocks[k].titlePos, untranslated, missing: true, noZhBlock: true });
+      ei += 1;
+      continue;
+    }
     const jpBlock = matchChapterBlock(jpBlocks[k], entry);
     if (!jpBlock) continue;   // 不对应章节的块（卷/分组标题）；整本对不齐时由下面的「还有 N 章没找到」兜住
-    const zhBody = zhBlocks[k].lines;
+    const zhBody = k < zhBlocks.length ? zhBlocks[k].lines : [];
+    const zhExhausted = k >= zhBlocks.length || nonEmpty(zhBody).length === 0;   // 译文耗尽或该块正文全空（截断尾部）
     const zhNE = nonEmpty(zhBody);
     const jpNE = nonEmpty(jpBlock);
-    // 该块整章是「缺译标记」→ 视为零行译文，按原文段落数原位铺空串
-    const marked = zhNE.length === 1 && isMissingTranslationMarker(zhNE[0]);
+    // 该块整章是「缺译标记」（或译文侧根本没有正文）→ 视为零行译文，按原文段落数原位铺空串
+    const marked = zhExhausted || (zhNE.length === 1 && isMissingTranslationMarker(zhNE[0]));
     if (!marked && zhNE.length !== jpNE.length) {
+      if (driftSkip) {
+        // 译者拆行章：铺空行、missing 上报（提交侧跳过），不整本拒绝
+        lines.push(...new Array(entry.count).fill(''));
+        untranslated += jpNE.length;
+        chapters.push({ chapterId: entry.chapterId, title: entry.title || '', count: entry.count, fileStart: -1, titlePos: jpBlocks[k].titlePos, untranslated, missing: true, countMismatch: true });
+        ei += 1;
+        continue;
+      }
       return fail(`清单第 ${entry.chapterId} 章（${entry.title || ''}）译文非空行数 ${zhNE.length} 与原文非空段落数 ${jpNE.length} 不符（译文与站点原文不是同一份导出？）`);
     }
     if (marked) untranslated += jpNE.length;
     else for (let i = 0; i < zhNE.length; i += 1) if (zhNE[i] === jpNE[i]) untranslated += 1;
     let cur = 0;
     for (const p of jpBlock) lines.push(String(p).trim() === '' || marked ? '' : zhNE[cur++]);
-    chapters.push({ chapterId: entry.chapterId, title: entry.title || '', count: entry.count, fileStart: zhBlocks[k].titlePos, titlePos: jpBlocks[k].titlePos, untranslated, missing: marked });
+    chapters.push({ chapterId: entry.chapterId, title: entry.title || '', count: entry.count, fileStart: k < zhBlocks.length ? zhBlocks[k].titlePos : -1, titlePos: jpBlocks[k].titlePos, untranslated, missing: marked, ...(zhExhausted ? { noZhBlock: true } : {}) });
     ei += 1;
   }
   if (ei !== entries.length) {
@@ -276,7 +348,7 @@ export function convertSiteFormatLoose({ zhLines, jpLines, manifest }) {
   if (manifest.linesTotal && lines.length !== manifest.linesTotal) {
     return fail(`对齐后行数 ${lines.length} 与清单 ${manifest.linesTotal} 不符`);
   }
-  return { ok: true, lines, chapters, untranslated, blankCollapsed: true };
+  return { ok: true, lines, chapters, untranslated, blankCollapsed: true, ...(truncated ? { truncated: true } : {}) };
 }
 
 // 站点整本原文（mode=jp）→ 行数组（站点格式译文的对齐基准）
@@ -296,7 +368,9 @@ export async function fetchSiteExportLines(client, book) {
 // 抓整本原文是一次 2MB 级请求，代理链路抖动时容易整场失败——用 rounds 轮次 + 轮间歇再试，
 // 全轮失败时把原因放进 alignError（调用方拼进错误消息，别让用户只看到「行数不符」）。
 // 返回 { lines, converted, convertMode:'strict'|'loose'|'', note, sitefmt?, fatal?, alignError? }
-export async function alignLgResult({ client, book, manifest, resultLines, log = null, rounds = 3, roundDelayMs = 2000 }) {
+// countMismatch:'skip' 透传给折叠空行版对齐：个别章译者拆行（非空行数不符）时铺空行跳过该章，
+// 其余章照常导入（默认整本拒绝——宁可拒绝不错位；真实来路见 lg-align-test「译者拆行章」用例）。
+export async function alignLgResult({ client, book, manifest, resultLines, log = null, rounds = 3, roundDelayMs = 2000, countMismatch = 'fail' }) {
   const lines = resultLines || [];
   const say = (m) => { try { log && log(m); } catch { } };
   const expectedKey = manifest && manifest.book && manifest.book.key;
@@ -320,7 +394,7 @@ export async function alignLgResult({ client, book, manifest, resultLines, log =
         return { lines: conv.lines, converted: true, convertMode: 'strict', note, sitefmt: { chapters: conv.chapters.length, untranslated: conv.untranslated } };
       }
       // 严格模式按绝对行号切片；折叠空行版译文（连续空行被并成 1 个）必然错位 → 回落块序对齐
-      const loose = convertSiteFormatLoose({ zhLines: lines, jpLines, manifest });
+      const loose = convertSiteFormatLoose({ zhLines: lines, jpLines, manifest, countMismatch });
       if (loose.ok) {
         say(`  · 严格对齐未通过（${conv.reason}），改用折叠空行版块序对齐`);
         const note = `已识别站点导出格式（折叠空行版）：按块序 + 非空行映射对齐 ${loose.chapters.length} 章`;
@@ -340,8 +414,15 @@ export async function alignLgResult({ client, book, manifest, resultLines, log =
 // 校验 + 行号映射：
 //   getChapter(chapterId, volumeId) → 章节 DTO（paragraphJp + glossaryId）
 //   401 抖动自动退避重试（authRetryAttempts/authRetryDelayMs），仍 401 立即中止并返回 needAuth:true
-//   返回 { ok, globalError, needAuth?, chapters:[{...entry, ok, reason, paragraphsZh, glossaryId}], untranslated, okCount, total }
-export async function verifyImport({ resultLines, manifest, getChapter, authRetryAttempts = AUTH_RETRY_ATTEMPTS, authRetryDelayMs = AUTH_RETRY_DELAY_MS, onRetry = null }) {
+//   连接类失败（传输层重试已耗尽 / 5xx / 429）→ 只重拉失败章 fetchRetryRounds 轮，仍失败记 status:'fetch'
+//   （与「内容不符」分开：前者是可重跑的链路问题，后者是译文/清单真的对不上）
+//   返回 { ok, globalError, needAuth?, chapters:[{...entry, ok, status, reason, paragraphsZh, glossaryId}],
+//          untranslated, okCount, total, mismatchCount, fetchFailed, fetchRounds }
+export async function verifyImport({
+  resultLines, manifest, getChapter,
+  authRetryAttempts = AUTH_RETRY_ATTEMPTS, authRetryDelayMs = AUTH_RETRY_DELAY_MS, onRetry = null,
+  fetchRetryRounds = FETCH_RETRY_ROUNDS, fetchRetryDelayMs = FETCH_RETRY_DELAY_MS, onFetchRetry = null,
+}) {
   const lines = resultLines || [];
   const total = manifest.linesTotal || 0;
   if (lines.length !== total) {
@@ -349,70 +430,151 @@ export async function verifyImport({ resultLines, manifest, getChapter, authRetr
     const wenkuHint = ((manifest.book && manifest.book.kind) || '') === 'wenku'
       ? '（若是站点导出的文库 txt：站点对文库禁用 mode=jp、下载按卷且未译章写成「// 该分段翻译缺失。」——请改用本工具「导出原文」得到的契约格式 txt）'
       : '';
-    return { ok: false, globalError: `行数不符：结果 ${lines.length} 行，清单 ${total} 行（行号无法对齐，拒绝导入）${wenkuHint}`, chapters: [], untranslated: 0, okCount: 0, total: (manifest.chapters || []).length };
+    return { ok: false, globalError: `行数不符：结果 ${lines.length} 行，清单 ${total} 行（行号无法对齐，拒绝导入）${wenkuHint}`, chapters: [], untranslated: 0, okCount: 0, total: (manifest.chapters || []).length, mismatchCount: 0, fetchFailed: [], fetchRounds: 0 };
   }
-  const out = [];
-  let untranslated = 0;
-  let okCount = 0;
   const entries = manifest.chapters || [];
-  for (let ei = 0; ei < entries.length; ei += 1) {
-    const entry = entries[ei];
+  const authRounds = Math.max(0, Number(authRetryAttempts) || 0);
+  const maxFetchRounds = Math.max(0, Number(fetchRetryRounds) || 0);
+  let fetchRounds = 0;
+
+  // 单章抓取（401 退避重试）；返回 { dto } | { err } | { needAuth:true }
+  const fetchOne = async (entry) => {
+    for (let attempt = 0; attempt <= authRounds; attempt += 1) {
+      try {
+        return { dto: await getChapter(entry.chapterId, entry.volumeId) };
+      } catch (e) {
+        if (!isUnauthorized(e)) return { err: e };
+        if (attempt >= authRounds) return { needAuth: true };
+        if (onRetry) { try { onRetry(attempt + 1, e, entry); } catch { } }
+        await sleep(authRetryDelayMs);
+      }
+    }
+    return { err: new Error('章节获取失败（未知）') };
+  };
+
+  // 内容校验（纯函数式：dto 已在手，不碰网络）
+  const evaluate = (entry, dto) => {
     const range = lines.slice(entry.start, entry.start + entry.count);
     let reason = '';
-    let dto = null;
-    for (let attempt = 0; attempt <= Math.max(0, Number(authRetryAttempts) || 0); attempt += 1) {
-      try {
-        dto = await getChapter(entry.chapterId, entry.volumeId);
-        reason = '';
-        break;
-      } catch (e) {
-        if (isUnauthorized(e)) {
-          if (attempt < Math.max(0, Number(authRetryAttempts) || 0)) {
-            if (onRetry) { try { onRetry(attempt + 1, e, entry); } catch { } }
-            await sleep(authRetryDelayMs);
-            continue;
-          }
-          return {
-            ok: false, needAuth: true, chapters: out, untranslated, okCount, total: out.length,
-            globalError: `401 未授权：站点凭据失效（已校验 ${out.length}/${entries.length} 章）——重新同步凭据后可续跑`,
-          };
+    let untranslated = 0;
+    const jp = (dto && dto.paragraphJp) || null;
+    if (!Array.isArray(jp) || jp.length !== entry.count) {
+      reason = `段落行数不符：站点 ${jp ? jp.length : '?'} 段，清单 ${entry.count} 段`;
+    } else if (sha1(jp.join('\n')) !== entry.jpSha1) {
+      reason = '站点原文与导出时不一致（源站更新/漂移）';
+    } else {
+      let dstAllEmpty = true;
+      let srcHasContent = false;
+      // 清单可以声明「有意留空」的槽位（EPUB 导入：站点作者后加的前書き/後記、并段后的后续槽位）。
+      // 只放行清单里声明过的行——没声明的照旧严格判错，别让这个白名单变成通用豁免。
+      const blank = new Set(Array.isArray(entry.blankSlots) ? entry.blankSlots : []);
+      for (let i = 0; i < entry.count; i += 1) {
+        const srcEmpty = String(jp[i] || '').trim() === '';
+        const dstEmpty = String(range[i] || '').trim() === '';
+        if (!dstEmpty) dstAllEmpty = false;
+        if (!srcEmpty) srcHasContent = true;
+        if (srcEmpty !== dstEmpty) {
+          if (!srcEmpty && dstEmpty && blank.has(i)) continue;
+          reason = `第 ${entry.start + i + 1} 行空/非空模式不一致（疑似行错位）`; break;
         }
-        reason = `章节获取失败：${String((e && e.message) || e).slice(0, 160)}`;
-        break;
+        if (!srcEmpty && range[i] === jp[i]) untranslated += 1;
       }
-    }
-    if (!reason) {
-      const jp = (dto && dto.paragraphJp) || null;
-      if (!Array.isArray(jp) || jp.length !== entry.count) {
-        reason = `段落行数不符：站点 ${jp ? jp.length : '?'} 段，清单 ${entry.count} 段`;
-      } else if (sha1(jp.join('\n')) !== entry.jpSha1) {
-        reason = '站点原文与导出时不一致（源站更新/漂移）';
-      } else {
-        let dstAllEmpty = true;
-        let srcHasContent = false;
-        for (let i = 0; i < entry.count; i += 1) {
-          const srcEmpty = String(jp[i] || '').trim() === '';
-          const dstEmpty = String(range[i] || '').trim() === '';
-          if (!dstEmpty) dstAllEmpty = false;
-          if (!srcEmpty) srcHasContent = true;
-          if (srcEmpty !== dstEmpty) { reason = `第 ${entry.start + i + 1} 行空/非空模式不一致（疑似行错位）`; break; }
-          if (!srcEmpty && range[i] === jp[i]) untranslated += 1;
-        }
-        // 整章都没译文（站点导出里就是一行「X翻译缺失。」占位）：说清楚，别报成行错位
-        if (reason && dstAllEmpty && srcHasContent) reason = '该章没有译文（站点导出里是「翻译缺失」标记），跳过上传';
-      }
+      // 整章都没译文（站点导出里就是一行「X翻译缺失。」占位）：说清楚，别报成行错位
+      if (reason && dstAllEmpty && srcHasContent) reason = '该章没有译文（站点导出里是「翻译缺失」标记），跳过上传';
     }
     const ok = reason === '';
-    if (ok) okCount += 1;
-    out.push({
-      ...entry,
-      ok,
-      reason,
+    return {
+      ...entry, ok, status: ok ? 'ok' : 'mismatch', reason,
       glossaryId: dto && dto.glossaryId ? dto.glossaryId : '',
       paragraphsZh: ok ? range : null,
-    });
+      untranslated,
+    };
+  };
+
+  // 抓取失败的槽位 → 章记录（连接类失败与不可重试的获取失败文案分开）
+  // 判据是槽位上有没有 err（不是 dto 是否为真：客户端返回 undefined/空对象也算拿到了响应，交给内容校验去报不符）
+  const materialize = (slots) => slots.map((slot) => {
+    if (slot && !('err' in slot)) return evaluate(slot.entry, slot.dto);
+    const entry = slot.entry;
+    const err = slot.err || new Error('章节获取失败（未知）');
+    const msg = String((err && err.message) || err).slice(0, 160);
+    const retryable = isRetryableFetchError(err);
+    const reason = retryable
+      ? `连接失败${fetchRounds ? `（已重试 ${fetchRounds} 轮）` : ''}：${msg}`
+      : `获取失败（不可重试）：${msg}`;
+    return {
+      ...entry, ok: false, status: 'fetch', retryable, reason,
+      glossaryId: '', paragraphsZh: null, untranslated: 0,
+    };
+  });
+
+  const summarize = (chapters) => {
+    let okCount = 0;
+    let untranslated = 0;
+    for (const c of chapters) {
+      if (c.ok) okCount += 1;
+      untranslated += Number(c.untranslated) || 0;
+    }
+    return {
+      okCount, untranslated,
+      mismatchCount: chapters.filter((c) => c.status === 'mismatch').length,
+      fetchFailed: chapters.filter((c) => c.status === 'fetch')
+        .map((c) => ({ chapterId: c.chapterId, title: c.title || '', reason: c.reason, retryable: c.retryable !== false })),
+    };
+  };
+
+  const slots = new Array(entries.length).fill(null);
+  for (let ei = 0; ei < entries.length; ei += 1) {
+    const entry = entries[ei];
+    const r = await fetchOne(entry);
+    if (r.needAuth) {
+      const done = materialize(slots.slice(0, ei).filter(Boolean));
+      const s = summarize(done);
+      return {
+        ok: false, needAuth: true, chapters: done, untranslated: s.untranslated, okCount: s.okCount, total: done.length,
+        mismatchCount: s.mismatchCount, fetchFailed: s.fetchFailed, fetchRounds,
+        globalError: `401 未授权：站点凭据失效（已校验 ${done.length}/${entries.length} 章）——重新同步凭据后可续跑`,
+      };
+    }
+    slots[ei] = r.err ? { entry, err: r.err } : { entry, dto: r.dto };
   }
-  return { ok: okCount === out.length, globalError: '', chapters: out, untranslated, okCount, total: out.length };
+
+  // 只重拉「连接类失败」的章（内容不符不重试：那是译文/清单问题，重拉一百次也一样）
+  for (let round = 1; round <= maxFetchRounds; round += 1) {
+    const pending = [];
+    for (let ei = 0; ei < slots.length; ei += 1) {
+      const slot = slots[ei];
+      if (slot && slot.err && isRetryableFetchError(slot.err)) pending.push(ei);
+    }
+    if (!pending.length) break;
+    fetchRounds = round;
+    if (onFetchRetry) { try { onFetchRetry(round, maxFetchRounds, pending.length); } catch { } }
+    await sleep((Number(fetchRetryDelayMs) || 0) * round);
+    let needAuth = false;
+    for (const ei of pending) {
+      const entry = entries[ei];
+      const r = await fetchOne(entry);
+      if (r.needAuth) { needAuth = true; break; }
+      slots[ei] = r.err ? { entry, err: r.err } : { entry, dto: r.dto };
+    }
+    if (needAuth) {
+      const done = materialize(slots.filter(Boolean));
+      const s = summarize(done);
+      return {
+        ok: false, needAuth: true, chapters: done, untranslated: s.untranslated, okCount: s.okCount, total: done.length,
+        mismatchCount: s.mismatchCount, fetchFailed: s.fetchFailed, fetchRounds,
+        globalError: `401 未授权：站点凭据失效（已校验 ${done.length}/${entries.length} 章）——重新同步凭据后可续跑`,
+      };
+    }
+  }
+
+  const chapters = materialize(slots);
+  const s = summarize(chapters);
+  return {
+    ok: s.okCount === chapters.length, globalError: '', chapters,
+    untranslated: s.untranslated, okCount: s.okCount, total: chapters.length,
+    mismatchCount: s.mismatchCount, fetchFailed: s.fetchFailed, fetchRounds,
+  };
 }
 
 // ---- GUI / CLI 共用：导出 / 应用 / 队列 runner ----
@@ -435,16 +597,19 @@ export async function exportBookSource(client, book, { outFile = '', exportsDir 
 
 // 逐章提交（只传 ok 章；limit>0 限量）；上传契约与站点 GPT 工作区一致。
 // 401：原地退避重试几次，仍失败即停止本批（stopped:'need-auth'，不再逐章发无效请求）；
+// 连接类失败：本批跑完后只对失败章再兜 fetchRetryRounds 轮（PUT 幂等，重传安全），仍失败才算 failed。
 // onUploaded(c) 在每章提交成功后回调（runner 用它落断点状态）。
 export async function applyImportReport(client, book, report, {
   limit = 0, onProgress = null, onUploaded = null,
   authRetryAttempts = AUTH_RETRY_ATTEMPTS, authRetryDelayMs = AUTH_RETRY_DELAY_MS, onRetry = null,
+  fetchRetryRounds = 1, fetchRetryDelayMs = FETCH_RETRY_DELAY_MS, onFetchRetry = null,
 } = {}) {
   let uploaded = 0;
   let failed = 0;
   let stopped = '';
   const results = [];
   const okTotal = report.chapters.filter((c) => c.ok).length;
+  const byId = new Map(report.chapters.map((c) => [c.chapterId, c]));
   for (const c of report.chapters) {
     if (!c.ok) continue;
     if (limit > 0 && uploaded >= limit) break;
@@ -465,8 +630,9 @@ export async function applyImportReport(client, book, report, {
           results.push({ chapterId: c.chapterId, title: c.title || '', status: 'failed', error: '401 未授权（已停止本批，同步凭据后可续跑）' });
           break;
         }
+        const retryable = isRetryableFetchError(e);
         failed += 1;
-        results.push({ chapterId: c.chapterId, title: c.title || '', status: 'failed', error: String((e && e.message) || e).slice(0, 200) });
+        results.push({ chapterId: c.chapterId, title: c.title || '', status: 'failed', fetch: retryable, error: String((e && e.message) || e).slice(0, 200) });
         if (onProgress) onProgress(uploaded, { ...c, failed: true }, { failed });
         break;
       }
@@ -478,7 +644,43 @@ export async function applyImportReport(client, book, report, {
     if (onUploaded) { try { onUploaded(c); } catch { } }
     if (onProgress) onProgress(uploaded, c, { failed });
   }
-  return { uploaded, failed, pending: okTotal - uploaded - failed, stopped, results };
+  // 连接类失败收尾重试：只重传失败的章（PUT chapter 幂等）
+  const maxRounds = Math.max(0, Number(fetchRetryRounds) || 0);
+  let fetchRounds = 0;
+  for (let round = 1; round <= maxRounds && !stopped; round += 1) {
+    const targets = results.filter((r) => r.status === 'failed' && r.fetch);
+    if (!targets.length) break;
+    fetchRounds = round;
+    if (onFetchRetry) { try { onFetchRetry(round, maxRounds, targets.length); } catch { } }
+    await sleep((Number(fetchRetryDelayMs) || 0) * round);
+    for (const r of targets) {
+      const c = byId.get(r.chapterId);
+      if (!c) continue;
+      try {
+        await client.uploadChapter(book, c.chapterId, { glossaryId: c.glossaryId, paragraphsZh: c.paragraphsZh }, 'gpt', c.volumeId);
+        r.status = 'uploaded';
+        r.error = '';
+        r.count = c.count;
+        r.fetch = false;
+        uploaded += 1;
+        failed -= 1;
+        if (onUploaded) { try { onUploaded(c); } catch { } }
+        if (onProgress) onProgress(uploaded, c, { failed });
+      } catch (e) {
+        if (isUnauthorized(e)) {
+          stopped = 'need-auth';
+          r.error = '401 未授权（已停止本批，同步凭据后可续跑）';
+          break;
+        }
+        r.error = String((e && e.message) || e).slice(0, 200);
+        r.fetch = isRetryableFetchError(e);
+      }
+    }
+  }
+  const fetchFailed = results
+    .filter((r) => r.status === 'failed' && r.fetch)
+    .map((r) => ({ chapterId: r.chapterId, title: r.title || '', error: r.error || '' }));
+  return { uploaded, failed, pending: Math.max(0, okTotal - uploaded - failed), stopped, results, fetchFailed, fetchRounds };
 }
 
 // 断点状态（chunks 表；forgetBook 会一并清掉）：{ manifestId, done:{ [chapterId]: {sha, at} }, updatedAt }
@@ -510,7 +712,8 @@ export function createLgImportRunner({ store, makeClient, log = console }) {
       // 凭据失效收口：状态落库 + 帮用户发起「从站点同步」+ 进度打 need-auth，然后抛错让队列标 failed
       const finishNeedAuth = (message, stats) => {
         store.setBookState(bookKey, 'need-auth');
-        try { store.setConfig('authRequest', { at: Date.now(), ua: 'daemon/lg-import' }); } catch { }
+        // 仅凭据自愈：不连带翻译器清单（否则会把设置页里改过的端点池覆盖回站点旧清单）
+        try { requestAuth(store, { ua: 'daemon/lg-import' }); } catch { }
         const full = { ...stats, needAuth: true, message };
         report({ phase: 'need-auth', uploaded: stats.uploaded || 0, skipped: stats.skipped || 0, total: stats.total || 0, message: `${message}；已请求站点侧重推凭据（站点页面开着时几秒内到位），同步后点「继续提交」续跑` });
         store.finishRun(runId, 'failed', full);
@@ -532,9 +735,18 @@ export function createLgImportRunner({ store, makeClient, log = console }) {
           getChapter: (chapterId, volumeId) => client.getChapterTask(book, chapterId, 'gpt', volumeId),
           authRetryAttempts: options.authRetryAttempts,
           authRetryDelayMs: options.authRetryDelayMs,
+          fetchRetryRounds: options.fetchRetryRounds,
+          fetchRetryDelayMs: options.fetchRetryDelayMs,
           onRetry: (n, e) => {
             log.log(`  401 抖动，重试 ${n}：${(e && e.message) || e}`);
             report({ phase: 'verify', message: `凭据 401（抖动），${Math.round(AUTH_RETRY_DELAY_MS / 1000)}s 后重试 ${n}/${AUTH_RETRY_ATTEMPTS}…` });
+          },
+          onFetchRetry: (round, totalRounds, pending) => {
+            log.log(`  连接失败 ${pending} 章，重试第 ${round}/${totalRounds} 轮…`);
+            report({
+              phase: 'verify',
+              message: `连接失败 ${pending} 章（网络/代理），重试第 ${round}/${totalRounds} 轮…`,
+            });
           },
         });
         if (verified.needAuth) return finishNeedAuth(verified.globalError, { total: verified.total, ok: verified.okCount, uploaded: 0, skipped: 0 });
@@ -544,7 +756,8 @@ export function createLgImportRunner({ store, makeClient, log = console }) {
             : verified.globalError);
         }
         for (const c of verified.chapters) {
-          if (!c.ok) log.log(`  ✗ ${c.title || c.chapterId}：${c.reason}`);
+          if (c.ok) continue;
+          log.log(`  ${c.status === 'fetch' ? '⚠' : '✗'} ${c.title || c.chapterId}：${c.reason}`);
         }
         // 断点续跑：该章已按同一内容提交过 → 跳过（内容变了 sha 变，自然重传）
         state.manifestId = state.manifestId || manifestFingerprint(manifest);
@@ -558,14 +771,21 @@ export function createLgImportRunner({ store, makeClient, log = console }) {
         }
         const okTotal = verified.chapters.filter((c) => c.ok).length;
         const effectiveTotal = limit > 0 ? Math.min(limit, todo.length) : todo.length;
+        const verifyNote = [
+          verified.mismatchCount ? `内容不符 ${verified.mismatchCount} 章` : '',
+          verified.fetchFailed.length ? `连接失败 ${verified.fetchFailed.length} 章` : '',
+        ].filter(Boolean).join('，');
         report({
           phase: 'apply', uploaded: 0, failed: 0, total: effectiveTotal, okTotal, skipped, untranslated: verified.untranslated,
-          message: `校验通过 ${verified.okCount}/${verified.total} 章，待提交 ${todo.length} 章${skipped ? `（断点跳过已完成 ${skipped} 章）` : ''}…`,
+          message: `校验通过 ${verified.okCount}/${verified.total} 章${verifyNote ? `（${verifyNote}）` : ''}，待提交 ${todo.length} 章${skipped ? `（断点跳过已完成 ${skipped} 章）` : ''}…`,
         });
+        let uploadProgress = { uploaded: 0, failed: 0 };
         const applied = await applyImportReport(client, book, { chapters: todo }, {
           limit: Math.max(0, Number(limit) || 0),
           authRetryAttempts: options.authRetryAttempts,
           authRetryDelayMs: options.authRetryDelayMs,
+          fetchRetryRounds: options.uploadFetchRetryRounds === undefined ? 1 : options.uploadFetchRetryRounds,
+          fetchRetryDelayMs: options.fetchRetryDelayMs,
           onUploaded: (c) => {
             state.done[c.chapterId] = { sha: chapterContentSha(c.paragraphsZh), at: Date.now() };
             state.updatedAt = Date.now();
@@ -573,10 +793,18 @@ export function createLgImportRunner({ store, makeClient, log = console }) {
           },
           onRetry: (n, e) => {
             log.log(`  401 抖动，重试 ${n}：${(e && e.message) || e}`);
-            report({ phase: 'apply', uploaded: 0, failed: 0, total: effectiveTotal, okTotal, skipped, message: `凭据 401（抖动），${Math.round(AUTH_RETRY_DELAY_MS / 1000)}s 后重试 ${n}/${AUTH_RETRY_ATTEMPTS}…` });
+            report({ phase: 'apply', uploaded: uploadProgress.uploaded, failed: uploadProgress.failed, total: effectiveTotal, okTotal, skipped, message: `凭据 401（抖动），${Math.round(AUTH_RETRY_DELAY_MS / 1000)}s 后重试 ${n}/${AUTH_RETRY_ATTEMPTS}…` });
+          },
+          onFetchRetry: (round, totalRounds, pending) => {
+            log.log(`  提交连接失败 ${pending} 章，重试第 ${round}/${totalRounds} 轮…`);
+            report({
+              phase: 'apply', uploaded: uploadProgress.uploaded, failed: uploadProgress.failed, total: effectiveTotal, okTotal, skipped,
+              message: `提交连接失败 ${pending} 章（网络/代理），重试第 ${round}/${totalRounds} 轮…`,
+            });
           },
           onProgress: (n, c, extra) => {
             const processed = n + ((extra && extra.failed) || 0);
+            uploadProgress = { uploaded: n, failed: (extra && extra.failed) || 0 };
             log.log(`  已提交 ${n}：${c.title || c.chapterId}${c.failed ? '（失败）' : ''}`);
             report({
               phase: 'apply', uploaded: n, failed: (extra && extra.failed) || 0, processed, total: effectiveTotal, okTotal, skipped,
@@ -585,14 +813,30 @@ export function createLgImportRunner({ store, makeClient, log = console }) {
             });
           },
         });
+        const connCount = verified.fetchFailed.length + applied.fetchFailed.length;
         const stats = {
           total: verified.total, ok: verified.okCount, untranslated: verified.untranslated,
           uploaded: applied.uploaded, failed: applied.failed, pending: applied.pending,
           skipped, converted: aligned.converted,
+          mismatch: verified.mismatchCount,
+          fetchFailed: { count: verified.fetchFailed.length, rounds: verified.fetchRounds, chapters: verified.fetchFailed.slice(0, 50) },
+          uploadFetchFailed: { count: applied.fetchFailed.length, rounds: applied.fetchRounds, chapters: applied.fetchFailed.slice(0, 50) },
         };
         if (applied.stopped === 'need-auth') return finishNeedAuth(`401 未授权：站点凭据失效（本批已停止，已提交 ${applied.uploaded} 章）`, stats);
-        report({ phase: 'done', uploaded: applied.uploaded, failed: applied.failed, total: effectiveTotal, okTotal, skipped, untranslated: verified.untranslated, message: `完成：上传 ${applied.uploaded}，失败 ${applied.failed}，断点跳过 ${skipped}，未过校验 ${verified.total - verified.okCount}` });
-        store.finishRun(runId, applied.uploaded === 0 && applied.failed > 0 ? 'failed' : 'done', stats);
+        const parts = [
+          `上传 ${applied.uploaded}`, `失败 ${applied.failed}`, `断点跳过 ${skipped}`,
+          `内容不符 ${verified.mismatchCount}`,
+        ];
+        if (verified.fetchFailed.length) parts.push(`连接失败 ${verified.fetchFailed.length}${verified.fetchRounds ? `（校验已重试 ${verified.fetchRounds} 轮）` : ''}`);
+        if (applied.fetchFailed.length) parts.push(`提交连接失败 ${applied.fetchFailed.length}${applied.fetchRounds ? `（已重试 ${applied.fetchRounds} 轮）` : ''}`);
+        const ids = [...verified.fetchFailed, ...applied.fetchFailed].slice(0, 12).map((r) => `#${r.chapterId}`).join(' ');
+        const suffix = connCount ? ` —— 网络/代理问题，重跑即续传（已上传章不重复）${ids ? `：${ids}` : ''}` : '';
+        report({
+          phase: 'done', uploaded: applied.uploaded, failed: applied.failed, total: effectiveTotal, okTotal, skipped,
+          untranslated: verified.untranslated, mismatch: verified.mismatchCount, connectionFailed: connCount,
+          message: `完成${connCount ? '（部分）' : ''}：${parts.join('，')}${suffix}`,
+        });
+        store.finishRun(runId, (connCount > 0 || (applied.uploaded === 0 && applied.failed > 0)) ? 'failed' : 'done', stats);
         if (book.state === 'need-auth') store.setBookState(bookKey, 'done');
         return {
           stats: { ...stats, results: applied.results.slice(0, 100) },
@@ -642,13 +886,19 @@ export async function verifySubmitted({ client, book, resultLines, manifest = nu
       return empty({ globalError: `本地文件的章节块数 ${localChapters.length} 与章节数 ${entries.length} 不符，无法逐章比对` });
     }
   }
-  const kana = /[\u3040-\u309f\u30a0-\u30ff]/;
+  // 假名残留指标：只数「假名字母」（平假名 U+3041-3096 / 片假名 U+30A1-30FA）。
+  // 不能用 U+30A0-30FF 整段：・(U+30FB 中点)、ー(U+30FC 长音)、ヽヾ(U+30FD/FE) 在中文
+  // 译名/拟声里是正常排版符号（如「迷宫・海斯洛斯」「啦〜」），整段会让指标全是误报
+  // （实测 n5731ie：2646 行报警里 2516 行只是・/ー，真假名 130 行）。
+  const kana = /[\u3041-\u3096\u30a1-\u30fa]/;
   const ne = (a) => (a || []).filter((l) => String(l).trim() !== '');
   // 整章只有一行「翻译缺失」标记 == 该章没有译文：保留标记文本再比（同标记才算一致；
-  // 「本地百度翻译缺失。 vs 站点 GPT翻译缺失。」这类不同标记要如实报不一致，不折叠成空蒙混过关）
+  // 「本地百度翻译缺失。 vs 站点 GPT翻译缺失。」这类不同标记要如实报不一致，不折叠成空蒙混过关）。
+  // 但大小写要归一：站点枚举名是 `Gpt`，导出写 `Gpt翻译缺失。`；本地/LG 侧通常是 `GPT翻译缺失。`。
+  const canonicalMarker = (line) => String(line).trim().replace(/^gpt(?=翻译缺失)/i, 'GPT').replace(/^sakura(?=翻译缺失)/i, 'Sakura');
   const neNoMarker = (a) => {
     const list = ne(a);
-    return (list.length === 1 && isMissingTranslationMarker(list[0])) ? [String(list[0]).trim()] : list;
+    return (list.length === 1 && isMissingTranslationMarker(list[0])) ? [canonicalMarker(list[0])] : list;
   };
   const chapters = [];
   const mismatches = [];
@@ -709,7 +959,7 @@ export function createLgReadbackRunner({ store, makeClient, log = console }) {
         const msg = (e && e.message) || String(e);
         if (isUnauthorized(e)) {
           store.setBookState(bookKey, 'need-auth');
-          try { store.setConfig('authRequest', { at: Date.now(), ua: 'daemon/lg-readback' }); } catch { }
+          try { requestAuth(store, { ua: 'daemon/lg-readback' }); } catch { }
           report({ phase: 'need-auth', message: `${msg}；已请求站点侧重推凭据，同步后重跑` });
         } else {
           report({ phase: 'error', message: '失败：' + msg });

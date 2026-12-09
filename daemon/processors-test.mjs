@@ -1,6 +1,6 @@
 // daemon/processors-test.mjs —— 预处理/后处理链纯函数单测（无需 mock）
 import assert from 'node:assert/strict';
-import { createProcessor } from './processors.mjs';
+import { createProcessor, PROC_TOKEN_RE, stripProcessTokens } from './processors.mjs';
 
 let pass = 0;
 let fail = 0;
@@ -26,6 +26,35 @@ t('资源占位符丢失 → 回退原文', () => {
   const r = p.post('完全丢掉了占位符的译文。', ctx);
   assert.equal(r.fellBack, true, JSON.stringify(r));
   assert.ok(r.warnings.length > 0);
+});
+
+console.log('== 处理链：占位符编码单一来源（PROC_TOKEN_RE / stripProcessTokens） ==');
+t('stripProcessTokens 剥掉资源与保留段两类占位符，其余文本逐字保留', () => {
+  assert.equal(stripProcessTokens('\uE0000\uE001'), '');
+  assert.equal(stripProcessTokens('a\uE00012\uE001b'), 'ab');
+  assert.equal(stripProcessTokens('\uE1003\uE101'), '');
+  assert.equal(stripProcessTokens('※\uE0007\uE001※'), '※※');
+  // 多位数序号（>=10）也要能剥：编码是十进制 index，不是单字符
+  assert.equal(stripProcessTokens('\uE00010\uE001\uE10011\uE101'), '');
+  // 不误伤：普通数字、其它 PUA 字符（不在编码区间内）原样保留
+  assert.equal(stripProcessTokens('1234'), '1234');
+  assert.equal(stripProcessTokens('\uE002x\uE101'), '\uE002x\uE101');
+  // null/undefined 归一成空串，不抛
+  assert.equal(stripProcessTokens(null), '');
+  assert.equal(stripProcessTokens(undefined), '');
+});
+t('PROC_TOKEN_RE 是全局正则但可安全复用（replace 不残留 lastIndex）', () => {
+  assert.equal(PROC_TOKEN_RE.lastIndex, 0);
+  stripProcessTokens('\uE0000\uE001');
+  assert.equal(stripProcessTokens('\uE0001\uE001'), '', '第二次调用仍能匹配（不是 lastIndex 卡住）');
+  assert.equal(PROC_TOKEN_RE.lastIndex, 0, 'replace 会把 lastIndex 归零');
+});
+t('pre() 产出的每一类占位符都能被 stripProcessTokens 剥干净（两处编码同源）', () => {
+  const p = createProcessor({ rules: [{ id: 1, kind: 'text_preserve', pattern: '<ruby>[^<]*</ruby>', regex: 1, replacement: '', enabled: 1, priority: 10 }] });
+  const { text } = p.pre('看 https://a.example/x 与 <ruby>注音</ruby> 结束。');
+  const stripped = stripProcessTokens(text);
+  assert.ok(!/\uE000|\uE001|\uE100|\uE101/.test(stripped), '不应残留任何占位符标记：' + JSON.stringify(stripped));
+  assert.ok(stripped.includes('看') && stripped.includes('与') && stripped.includes('结束'), stripped);
 });
 
 console.log('== 处理链：保留段（text_preserve） ==');

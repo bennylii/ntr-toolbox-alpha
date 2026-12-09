@@ -198,6 +198,64 @@ export const UI_HTML = `<!doctype html>
   .proj-actions { margin-top: 6px; display: flex; gap: 4px; flex-wrap: wrap; }
   .proj-detail { margin-top: 6px; border-top: 1px solid var(--line); padding-top: 6px; font-size: 12px; cursor: default; }
   .proj-detail table { font-size: 11.5px; }
+  /* ---- GPT 工作区（移植的旧串行队列） ---- */
+  .ws-bar { display: inline-block; width: 110px; height: 9px; background: var(--window); border: 1px solid var(--line); vertical-align: middle; margin-right: 4px; }
+  .ws-bar > i { display: block; height: 100%; background: var(--hl); }
+  .ws-badge { display: inline-block; border: 1px solid var(--line); background: var(--face); padding: 0 4px; margin-right: 4px; font-size: 11px; }
+  .ws-badge.bad { color: var(--bad); }
+  .ws-badge.ok { color: var(--ok); }
+  .ws-current { margin-top: 6px; border: 1px solid var(--line); background: var(--window); padding: 5px 7px; }
+  .ws-logs { margin: 4px 0 0; padding: 4px 6px; background: var(--window); border: 1px solid var(--line); max-height: 240px; overflow: auto; font-size: 11px; }
+  .ws-actions { display: flex; gap: 3px; flex-wrap: wrap; }
+  .ws-task { font-family: var(--mono); font-size: 11px; word-break: break-all; }
+  /* 队列区：工具条 + 固定高度表格（行多时不撑爆页面；操作列吸附右侧） */
+  .ws-queue-toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 6px; }
+  .ws-queue-toolbar .muted { margin-left: auto; }
+  .ws-table-wrap { max-height: 460px; overflow: auto; border: 1px solid var(--line); background: var(--window); }
+  .ws-table-wrap table { min-width: 760px; }
+  .ws-drag { cursor: grab; color: var(--faint); user-select: none; padding-right: 4px; }
+  .ws-drag:active { cursor: grabbing; }
+  tr.ws-drop { outline: 2px solid var(--hl); outline-offset: -2px; }
+  td.ws-act-cell { position: sticky; right: 0; background: var(--window); border-left: 1px solid var(--line); }
+  tr:hover > td.ws-act-cell { background: var(--hl-soft); }
+  .ws-link { color: var(--link); }
+  .ws-link:hover { text-decoration: underline; }
+  .ws-job-log { max-height: 280px; overflow: auto; background: var(--window); border: 1px solid var(--line); padding: 4px 6px; font-size: 11px; }
+  /* ---- 审校队列（Agent 提案 → 人审 → 应用） ---- */
+  .rv-toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 6px; }
+  .rv-toolbar .spacer { flex: 1 1 auto; }
+  .rv-table-wrap { max-height: 460px; overflow: auto; border: 1px solid var(--line); background: var(--window); }
+  .rv-table-wrap table { min-width: 860px; }
+  .rv-table-wrap td { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .rv-table-wrap tr.rv-current > td { background: var(--hl-soft); }
+  .rv-detail { margin-top: 8px; border: 1px solid var(--line); background: var(--window); padding: 8px 10px; }
+  .rv-detail h3 { margin: 0 0 6px; font-size: 12.5px; }
+  .rv-ctx { border-collapse: collapse; margin-bottom: 8px; }
+  .rv-ctx td { padding: 2px 6px; border: 1px solid var(--line); font-size: 11.5px; white-space: pre-wrap; word-break: break-word; }
+  .rv-ctx tr.rv-hit td { background: var(--hl-soft); font-weight: 700; }
+  .rv-ctx .jp { color: var(--muted); width: 42%; }
+  .rv-apply-box { margin-top: 8px; border: 1px solid var(--hl); background: var(--face); padding: 8px 10px; }
+  .rv-apply-box .muted { display: block; margin: 4px 0; }
+  .rv-warn { color: #8a5a00; }
+  .rv-badge-count { margin-left: 4px; }
+  .ws-log-line { white-space: pre-wrap; word-break: break-word; line-height: 1.45; }
+  .ws-log-line .t { color: var(--muted); margin-right: 4px; }
+  .ws-log-line .s { display: inline-block; min-width: 52px; color: var(--navy, #1f3864); font-weight: 700; }
+  .ws-log-line.warn { color: #8a5a00; }
+  .ws-log-line.error { color: var(--bad); }
+  .ws-log-empty { color: var(--muted); }
+  /* 端点卡片：标题行 + 字段行（设置页编辑用；工作区页只读卡片用 .pool-card.ro） */
+  .pool-card { border: 1px solid var(--line); background: var(--window); padding: 6px 8px; margin: 6px 0; }
+  .pool-card.off { background: var(--face); opacity: .72; }
+  .pool-card .pool-head { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 4px; }
+  .pool-card .pool-name { font-weight: 700; }
+  .pool-card .pool-fields { display: flex; gap: 6px 12px; align-items: center; flex-wrap: wrap; }
+  .pool-card .pool-fields input[type=text] { width: 210px; }
+  .pool-card .pool-fields input[type=password] { width: 130px; }
+  .pool-card .pool-fields label { margin: 2px 0; }
+  .pool-card .pool-spacer { flex: 1 1 auto; }
+  .pool-badge { border: 1px solid var(--line); background: var(--hl-soft); padding: 0 5px; font-size: 11px; }
+  .pool-badge.off { background: var(--face-lo); }
   fieldset { border: 1px solid var(--line); background: var(--face); margin: 0 0 10px; padding: 8px 10px 10px; }
   legend { font-size: 11.5px; padding: 0 4px; background: var(--face); color: var(--text); font-weight: 700; }
   label { display: inline-flex; gap: 5px; align-items: center; margin: 3px 12px 3px 0; }
@@ -375,6 +433,8 @@ export const UI_HTML = `<!doctype html>
     <nav id="side-nav">
       <button data-tab="agent" data-title="助手" class="active"><span class="ico" data-icon="0xE8BD"></span>助手</button>
       <button data-tab="jobs" data-title="任务"><span class="ico" data-icon="0xE823"></span>任务</button>
+      <button data-tab="review" data-title="审校"><span class="ico" data-icon="0xE70F"></span>审校<span id="review-badge" class="ws-badge" style="display:none"></span></button>
+      <button data-tab="workspace" data-title="GPT 工作区"><span class="ico" data-icon="0xE8F4"></span>GPT 工作区</button>
       <button data-tab="settings" data-title="设置"><span class="ico" data-icon="0xE713"></span>设置</button>
       <button data-tab="rules" data-title="规则"><span class="ico" data-icon="0xE71C"></span>规则</button>
       <button data-tab="prompts" data-title="提示词"><span class="ico" data-icon="0xE8A5"></span>提示词</button>
@@ -475,6 +535,102 @@ export const UI_HTML = `<!doctype html>
     <fieldset><legend>最近 run（SQLite）</legend><div id="runs"></div></fieldset>
   </div>
 
+  <div class="page" id="tab-workspace" data-title="GPT 工作区">
+    <div class="muted" style="margin:0 0 8px">任务来自站点 <code>workspace-gpt</code> 快照，也可以在下方新建 daemon 原生任务，或从 n.novelia.cc 的 NTR ToolBox「排队GPT v2 / 加入 Daemon 队列」直投本机 daemon。原生任务只进 daemon 队列，不写站点。两个端点各跑一个任务（最多 2 个同时运行）；任务内章/段严格串行；同一本书不会同时被两个端点执行；暂停只停当前端点，未到上传点的章不会上传。</div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <fieldset id="ws-lane-a" style="flex:1;min-width:340px">
+        <legend>端点 1 · 主端点</legend>
+        <label>端点 <select id="ws-worker" aria-label="端点 1 端点"></select></label>
+        <div class="muted" id="ws-worker-info" style="margin:4px 0 6px"></div>
+        <div class="ws-actions">
+          <button class="btn primary" id="ws-start-a">开始端点 1</button>
+          <button class="btn" id="ws-pause-a">暂停端点 1</button>
+          <button class="btn" id="ws-stop-after-a" title="当前任务跑完后不再领取下一个，自动停下（不中断当前任务）">跑完即停</button>
+          <span class="muted" id="ws-lane-a-state">空闲</span>
+        </div>
+        <div id="ws-current-a"></div>
+      </fieldset>
+      <fieldset id="ws-lane-b" style="flex:1;min-width:340px">
+        <legend>端点 2 · 并行任务</legend>
+        <label>端点 <select id="ws-worker2" aria-label="端点 2 端点"></select></label>
+        <div class="muted" id="ws-worker2-info" style="margin:4px 0 6px"></div>
+        <div class="ws-actions">
+          <button class="btn primary" id="ws-start-b">开始端点 2</button>
+          <button class="btn" id="ws-pause-b">暂停端点 2</button>
+          <button class="btn" id="ws-stop-after-b" title="当前任务跑完后不再领取下一个，自动停下（不中断当前任务）">跑完即停</button>
+          <span class="muted" id="ws-lane-b-state">未配置端点</span>
+        </div>
+        <div id="ws-current-b"></div>
+      </fieldset>
+    </div>
+    <fieldset><legend>共享操作</legend>
+      <div class="ws-actions">
+        <button class="btn ghost" id="ws-retry-all" title="Ctrl/Cmd + 点击 = 置顶重试">重试未完成</button>
+        <button class="btn ghost" id="ws-clear-done">清空已完成</button>
+        <button class="btn" id="ws-sync">手动同步工作区</button>
+        <button class="btn ghost" id="ws-fetch-new" title="请求站点页面推送一次；到达后只补抓队列里没有的任务/记录，已有行与顺序一概不动（测试车道页面应答无效，重试即可）">从站点抓取新任务</button>
+        <button class="btn ghost" id="ws-sync-done" title="请求站点页面推送一次；到达后双向对齐完成状态：拉回站点已完成（pending/失败→已完成）+ 重发已完成行的完成写回；不打墓碑、不重排">同步已完成·双向</button>
+        <button class="btn ghost" id="ws-reimport">按最近快照重新导入</button>
+        <button class="btn ghost" id="ws-revive-tombstones" title="把「站点任务已删除（同步墓碑）」的行恢复为待处理；保留章节进度，不自动开跑">恢复墓碑任务</button>
+        <button class="btn ghost" id="ws-pool-manage">端点池（设置）→</button>
+        <a href="#" id="ws-auth-link">账号续期：—</a>
+      </div>
+      <div class="muted" id="ws-run-state" style="margin-top:4px"></div>
+      <div class="muted" id="ws-ops-info" style="margin-top:2px"></div>
+      <div class="muted" id="ws-crawler-info" style="margin-top:2px"></div>
+    </fieldset>
+    <fieldset><legend>分段与关联上下文（旧 Sakura 工作区方式）</legend>
+      <label>分段字符数 segLength <input type="number" id="ws-seglen" min="100" max="50000"></label>
+      <label>每段最多行数 <input type="number" id="ws-seglines" min="1" max="200"></label>
+      <label>前文对照最多段数 <input type="number" id="ws-prevcount" min="0" max="20"></label>
+      <label>后文参考段数 <input type="number" id="ws-nextcount" min="0" max="20"></label>
+      <label>前文预算 prevSegLength <input type="number" id="ws-prevlen" min="0" max="100000"></label>
+      <label><input type="checkbox" id="ws-autoimport"> 自动导入站点未完成任务（不会自动开跑）</label>
+      <button class="btn" id="ws-config-save">保存</button>
+      <div class="muted" style="margin-top:4px">默认 1500 字 / 20 行，最后一段按剩余行截断；普通「任务」页翻译仍是 1500 字 / 30 行。前文以「原文 + 译文」成对提交，最多 2 段（0 = 不限段数）、单段预算 3000（0 = 关闭）；后文参考下 1 段原文（0 = 关闭）；每章重置。</div>
+    </fieldset>
+    <fieldset><legend>任务日志</legend><div id="ws-job-log" class="ws-job-log"></div></fieldset>
+    <fieldset><legend>新建 daemon 原生任务（不写站点）</legend>
+      <label>任务串（每行一个；可写 <code>task | 说明</code>）<textarea id="ws-add-tasks" rows="3" placeholder="web/syosetu/n123?level=all&amp;startIndex=0&amp;endIndex=65536&#10;wenku/123/v1 | 第一卷"></textarea></label>
+      <label>通用说明（可选） <input type="text" id="ws-add-desc" size="30"></label>
+      <label><input type="checkbox" id="ws-add-top"> 置顶</label>
+      <button class="btn" id="ws-add-submit">加入队列</button>
+      <span class="muted" id="ws-add-info"></span>
+      <div class="muted" style="margin-top:4px">原生任务只进 daemon 队列，不写 <code>workspace-gpt</code>；不会自动开跑。local/personal 任务不可执行。</div>
+    </fieldset>
+    <fieldset><legend>daemon 工作区队列（共享 FIFO · 最多 2 个运行）</legend>
+      <div class="ws-queue-toolbar">
+        <label>筛选 <select id="ws-queue-filter" aria-label="队列筛选">
+          <option value="active">待处理 + 运行 + 失败</option>
+          <option value="all">全部</option>
+          <option value="pending">待处理 + 运行</option>
+          <option value="failed">失败</option>
+          <option value="done">已完成</option>
+          <option value="ignored">不可执行</option>
+          <option value="daemon">仅 Daemon 原生</option>
+        </select></label>
+        <button class="btn ghost" id="ws-clear-queue" title="删除待处理/失败/不可执行的任务（运行中不动）">清空队列</button>
+        <button class="btn ghost" id="ws-clear-records" title="删除已完成的记录">清空完成记录</button>
+        <span class="muted" id="ws-queue-info"></span>
+      </div>
+      <div class="ws-table-wrap"><div id="ws-queue"></div></div>
+    </fieldset>
+    <fieldset><legend>运行锁（同书互斥）</legend>
+      <div class="muted" id="ws-locks-info"></div>
+      <div id="ws-locks" style="margin-top:4px"></div>
+      <div style="margin-top:6px"><button class="btn ghost" id="ws-clear-dead-locks" title="只清理 PID 已退出的锁与无 PID 且超过 TTL 的锁">清理死锁/过期锁</button></div>
+      <div class="muted" style="margin-top:4px">锁由 translate/glossary/check 共用；活进程的锁需要「强制清理」才会删除。</div>
+    </fieldset>
+    <fieldset id="ws-mirror-fold">
+      <legend>站点快照（workspace-gpt）</legend>
+      <details id="ws-mirror-details">
+        <summary class="muted" style="cursor:pointer">展开查看最近一次站点推送的原始快照（只读；可能与上方执行队列暂时不一致）<span id="ws-mirror-age"></span></summary>
+        <div class="muted" id="ws-mirror-info" style="margin-top:6px"></div>
+        <div id="ws-mirror"></div>
+      </details>
+    </fieldset>
+  </div>
+
   <div class="page" id="tab-settings" data-title="设置">
     <div class="muted" style="margin:0 0 10px">以下均为全局设置，作用于所有项目（规则可按项目覆盖，见「规则」页）。</div>
     <fieldset><legend>连接（端口 / 跨域白名单 / 上次同步）</legend>
@@ -484,24 +640,31 @@ export const UI_HTML = `<!doctype html>
       <textarea id="conn-origins" style="min-height:56px" placeholder="例：novelia.cc 或 https://mirror.example.com"></textarea>
       <div class="muted" id="conn-info" style="margin-top:6px"></div>
     </fieldset>
-    <fieldset><legend>翻译模型池（translate · 站点上传用；保存后立即生效）</legend>
-      <div id="pool-tl"></div>
-      <div><button class="btn ghost" id="tl-add">＋ 添加端点</button> <button class="btn" id="tl-save">保存翻译池</button></div>
-      <div class="muted">key 留空 = 保持原值（只回显掩码，明文不出本机）；站点页面「同步 Daemon」的推送会整表覆盖此列表。</div>
+    <fieldset><legend>端点池（每行一个端点 / 模型 / Key；保存后立即生效）</legend>
+      <div id="pool-bulk" style="border:1px dashed var(--line);padding:8px;border-radius:4px;margin-bottom:8px">
+        <div class="muted" style="margin-bottom:6px">批量添加：模型 × Key 笛卡尔积，每个组合生成一个端点（接口格式在下面逐个改）。</div>
+        <label>接口格式 <select id="bulk-profile" aria-label="批量添加接口格式"></select></label>
+        <label>API端点 <input type="text" id="bulk-endpoint" size="34" placeholder="按接口格式自动填默认端点"></label>
+        <div style="display:flex;gap:8px;margin-top:6px">
+          <label style="flex:1 1 0">模型（每行一个）<textarea id="bulk-models" rows="2" placeholder="deepseek-chat&#10;gpt-5"></textarea></label>
+          <label style="flex:1 1 0">Key（每行一个）<textarea id="bulk-keys" rows="2" placeholder="sk-xxxx&#10;sk-yyyy"></textarea></label>
+        </div>
+        <div style="margin-top:6px"><button class="btn ghost" id="pool-bulk-add">生成端点</button> <span class="muted" id="bulk-hint"></span></div>
+      </div>
+      <div id="pool-list"></div>
+      <div class="muted" id="pool-empty">还没有端点。用上面的「生成端点」批量添加，或点「＋ 空端点」手工填一个。</div>
+      <div><button class="btn ghost" id="pool-add">＋ 空端点</button> <button class="btn" id="pool-save">保存端点池</button> <button class="btn ghost" id="pool-import-workers">从站点导入翻译器</button> <span class="muted" id="pool-import-hint"></span></div>
+      <div class="muted">key 留空 = 保持原值（只回显掩码，明文不出本机）。端点池只负责保存配置；在下面的「翻译设置」「Agent 设置」里各选一个端点使用。停用 = 不进入下拉与调度池。站点页面的自动同步只刷新凭据，<b>不会再把站点侧翻译器清单推回来</b>（否则这里改过的端点/模型会被整表覆盖）；需要从站点导入翻译器时，点站点面板的「Daemon 连接」，或这里的「从站点导入翻译器」——两者都会整表覆盖端点/模型/key/接口格式（停用状态与三处选择按 id 沿用）。</div>
     </fieldset>
-    <fieldset><legend>助手 / 术语模型池（agent+glossary · 工具调用模型）</legend>
-      <div id="pool-ag"></div>
-      <div><button class="btn ghost" id="ag-add">＋ 添加端点</button> <button class="btn" id="ag-save">保存助手池</button> <button class="btn ghost" id="ag-clear">清空（跟随翻译池）</button></div>
-      <div class="muted">独立并发/限流，与翻译池互不抢并发门；建议助手/术语走支持 tools 的模型，翻译仍走逆向 Gemini 单线程。</div>
-    </fieldset>
-    <fieldset><legend>翻译池调度与限流</legend>
+    <fieldset><legend>翻译设置（端点 / 调度与限流）</legend>
+      <label>翻译端点 <select id="llm-worker" aria-label="翻译端点"></select></label>
       <label>并发上限 maxInFlight <input type="number" id="llm-max" min="0"></label>
       <label>RPM <input type="number" id="llm-rpm" min="0"></label>
       <label>传输重试 <input type="number" id="llm-retries" min="0"></label>
       <label>提示词上限(字符) <input type="number" id="llm-prompt" min="1000"></label>
       <label><input type="checkbox" id="llm-strict"> 超限直接失败（strictPrompt）</label>
       <div><button class="btn" id="settings-save">保存</button></div>
-      <div class="muted">单线程 Gemini：maxInFlight=1；填 0 = 自动伸缩（起步 4，连续成功逐步 +1，429/503 减半，上限 16）。</div>
+      <div class="muted">翻译端点用于普通翻译任务与工作区默认值；单线程 Gemini：maxInFlight=1；填 0 = 自动伸缩（起步 4，连续成功逐步 +1，429/503 减半，上限 16）。</div>
     </fieldset>
     <fieldset><legend>翻译上下文（相邻段参考；保存后下一轮翻译生效）</legend>
       <label>参考上文行数 <input type="number" id="tx-ctx-before" min="0" max="20"></label>
@@ -509,14 +672,15 @@ export const UI_HTML = `<!doctype html>
       <div><button class="btn" id="tx-ctx-save">保存</button></div>
       <div class="muted" id="tx-ctx-info">填 0 = 关闭（与旧行为逐字一致）。上文照 LinguaGacha 的「句末标点门槛」语义：从上一段末尾往前收以句末标点结尾的连续行，遇到不达标的行就停——所以有时一行都不带；下文是对称设计（LG 没有）。上下文行本身不会被翻译，只作语境提示。</div>
     </fieldset>
-    <fieldset><legend>助手池调度与限流</legend>
+    <fieldset><legend>Agent 设置（端点 / 调度与限流）</legend>
+      <label>Agent 端点 <select id="ag-worker" aria-label="Agent 端点"></select></label>
       <label>并发上限 maxInFlight <input type="number" id="ag-max" min="0"></label>
       <label>RPM <input type="number" id="ag-rpm" min="0"></label>
       <label>传输重试 <input type="number" id="ag-retries" min="0"></label>
       <label>提示词上限(字符) <input type="number" id="ag-prompt" min="1000"></label>
       <label><input type="checkbox" id="ag-strict"> 超限直接失败（strictPrompt）</label>
       <div><button class="btn" id="ag-llm-save">保存</button></div>
-      <div class="muted">默认与翻译池默认值相同；多 key 池在此直接配置即可，不必经油猴。填 0 = 自动伸缩（起步 4，429/503 减半，上限 16）。</div>
+      <div class="muted">Agent 端点同时用于助手会话与术语管线；调度额度与翻译设置独立。填 0 = 自动伸缩（起步 4，429/503 减半，上限 16）。</div>
     </fieldset>
     <fieldset><legend>助手参数（审批 / 步数 / 上下文预算）</legend>
       <label><input type="checkbox" id="ag-auto-mode"> 自动批准写入（auto；默认 manual 逐次审批）</label>
@@ -530,11 +694,24 @@ export const UI_HTML = `<!doctype html>
       <div class="muted">超压缩阈值时旧对话摘要化；审批模式也可在「助手」页顶部切换。追问超时（默认 300 秒）到点后按默认项继续，无人值守也能自推进。</div>
     </fieldset>
     <fieldset><legend>站点与凭据</legend>
+      <div id="auth-block" style="border:1px solid var(--line);background:var(--window);padding:8px;margin-bottom:10px">
+        <div><b>自动续期（用户名密码 → auth.novelia.cc）</b> <span class="muted" id="auth-state-badge"></span></div>
+        <label>用户名 <input type="text" id="auth-username" size="24" autocomplete="username"></label>
+        <label>密码 <input type="password" id="auth-password" size="24" autocomplete="current-password" placeholder="留空 = 不修改"></label>
+        <label><input type="checkbox" id="auth-auto"> 自动续期（每 15 分钟检查，到期前 20 分钟刷新）</label>
+        <div style="margin-top:4px">
+          <button class="btn" id="auth-login">保存并登录</button>
+          <button class="btn ghost" id="auth-refresh">立即刷新</button>
+          <button class="btn ghost" id="auth-clear">清除凭据</button>
+        </div>
+        <div class="muted" id="auth-info" style="margin-top:4px"></div>
+        <div class="muted">密码与 refresh cookie 用本机 AES-256-GCM 加密保存（daemon/.auth-key）；页面只显示状态，不回显任何密钥。access token 仍是 2 小时短命 JWT，过期时站点 401 会自动刷新并重试一次。</div>
+      </div>
       <label>origin <input type="text" id="set-origin" size="40"></label>
       <button class="btn ghost" id="origin-save">保存 origin</button>
       <div style="margin-top:6px">
         <button class="btn" id="token-sync">从站点同步</button>
-        <span class="muted" id="token-sync-hint">从站点页面（油猴）取当前 token；需站点页面开着且已登录</span>
+        <span class="muted" id="token-sync-hint">从站点页面（油猴）取当前 token（只刷新凭据，不改端点池）；需站点页面开着且已登录</span>
       </div>
       <div style="margin-top:6px">
         <label>token <input type="password" id="set-token" size="40" placeholder="或手工粘贴站点 token（只写不回显）"></label>
@@ -545,6 +722,21 @@ export const UI_HTML = `<!doctype html>
         <label>站点请求重试 <input type="number" id="site-retries" min="0" max="8" size="3" style="width:56px"></label>
         <button class="btn ghost" id="site-retries-save">保存</button>
         <div class="muted" id="site-retries-info" style="margin-top:4px"></div>
+      </div>
+      <div style="margin-top:10px;border-top:1px dashed var(--line);padding-top:8px">
+        <div><b>浏览器爬虫（工作区 useBrowserCrawler）</b></div>
+        <label>crawler 模块 <input type="text" id="crawler-path" size="52" placeholder="留空 = 自动探测 auto-novel/packages/crawler/dist/index.js"></label>
+        <label>传输 <select id="crawler-transport">
+          <option value="auto">auto（有 Addon 走浏览器）</option>
+          <option value="direct">direct（Node 直连/代理）</option>
+          <option value="browser">browser（必须 Addon）</option>
+        </select></label>
+        <div style="margin-top:4px">
+          <button class="btn" id="crawler-save">保存并加载</button>
+          <button class="btn ghost" id="crawler-reload">重新加载</button>
+        </div>
+        <div class="muted" id="crawler-info" style="margin-top:4px"></div>
+        <div class="muted">解析器来自本机 auto-novel 的 crawler 包（GPL，不入本库、不打包），只做动态 import；加载不到时工作区回退到站点服务端同步（chapter-task?sync=true）。Addon 通道需要打开 n.novelia.cc 标签页。</div>
       </div>
     </fieldset>
     <fieldset><legend>网络代理（出网 · 站点与模型接口统一走代理；保存后立即生效）</legend>
@@ -596,6 +788,36 @@ export const UI_HTML = `<!doctype html>
     <fieldset><legend>项目列表（点卡片展开详情）</legend><div id="books-table"></div></fieldset>
   </div>
 
+  <div class="page" id="tab-review" data-title="审校">
+    <div class="muted" style="margin-bottom:8px">助手的修句提案先进这里（本地队列，不写站点）：核对上下文、可改新译、驳回或恢复；站点译文只在点「应用」后才写入。原文变化或旧译被改过的提案会标为失效，需重新提案。</div>
+    <fieldset><legend>筛选与操作</legend>
+      <div class="rv-toolbar">
+        <label>书 <select id="rv-book"><option value="">全部</option></select></label>
+        <label>状态 <select id="rv-state">
+          <option value="pending">待审</option><option value="applied">已应用</option>
+          <option value="rejected">已驳回</option><option value="stale">失效</option>
+          <option value="failed">失败</option><option value="superseded">被取代</option>
+          <option value="all">全部</option></select></label>
+        <label>来源 <select id="rv-source"><option value="">全部</option><option value="agent">agent</option><option value="check">check</option><option value="manual">manual</option></select></label>
+        <label>关键词 <input type="text" id="rv-q" size="18" placeholder="旧译/新译/章节 id"></label>
+        <span class="spacer"></span>
+        <label><input type="checkbox" id="rv-select-all"> 全选</label>
+        <button class="btn" id="rv-reject">驳回选中</button>
+        <button class="btn" id="rv-reopen">重新待审</button>
+        <button class="btn primary" id="rv-apply">应用选中（0）</button>
+        <button class="btn" id="rv-refresh">刷新</button>
+      </div>
+      <div class="muted" id="rv-info">—</div>
+    </fieldset>
+    <fieldset><legend>提案列表</legend>
+      <div class="rv-table-wrap" id="rv-table-wrap"><table id="rv-table"><thead><tr>
+        <th></th><th>书</th><th>章节</th><th>行</th><th>旧译</th><th>新译</th><th>来源</th><th>状态</th><th>时间</th>
+      </tr></thead><tbody id="rv-tbody"></tbody></table></div>
+      <div class="muted" id="rv-more" style="display:none;margin-top:4px"></div>
+    </fieldset>
+    <div id="rv-detail"></div>
+  </div>
+
   <div class="page" id="tab-status" data-title="状态">
     <fieldset><legend>概览</legend><div id="status-box"></div></fieldset>
   </div>
@@ -615,6 +837,17 @@ const api = async (path, options) => {
   return data;
 };
 const post = (path, body) => api(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+// 二进制直传（.lg 工程库几十 MB）：base64 要先把整个文件读进内存再膨胀 4/3，浏览器里不划算。
+// 走 ?raw=1 + application/octet-stream，服务端流式落盘。
+const rawUpload = async (file) => {
+  const res = await fetch('/lg/upload?raw=1&filename=' + encodeURIComponent(file.name), {
+    method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file,
+  });
+  let data = null;
+  try { data = await res.json(); } catch (e) { data = { ok: false, error: 'HTTP ' + res.status }; }
+  if (!res.ok || data.ok === false) throw new Error((data && data.error) || ('HTTP ' + res.status));
+  return data;
+};
 const toast = (msg, bad) => {
   const el = $('toast');
   el.textContent = msg;
@@ -642,7 +875,11 @@ document.querySelectorAll('#side-nav button').forEach((btn) => btn.addEventListe
   document.querySelectorAll('.page').forEach((s) => s.classList.toggle('active', s.id === 'tab-' + btn.dataset.tab));
   $('page-title').textContent = btn.dataset.title || btn.textContent.trim();
   setContentMode(btn.dataset.tab);
+  if (btn.dataset.tab === 'workspace') { wsStartPolling(); return; }
+  wsStopPolling();
   if (btn.dataset.tab === 'agent') { agentInit(); return; }
+  if (btn.dataset.tab === 'settings') { if (!POOL_DIRTY) loadSettings(); refresh(); return; }
+  if (btn.dataset.tab === 'review') { refresh(); rvRefresh(true); return; }
   refresh();
 }));
 // 助手页要精确填满内容区（自己管滚动），靠这个类把内容区的内边距与滚动条让开；
@@ -678,10 +915,11 @@ async function refresh() {
     STATE.queue = q;
     renderProjectSelect();
     const hdrParts = [];
+    hdrParts.push('v' + (status.version || '?'));
     if (PROJECT) hdrParts.push('项目 ' + String(((STATE.books || []).find((b) => b.key === PROJECT) || {}).title || PROJECT).slice(0, 18));
     hdrParts.push('队列 ' + q.filter((x) => x.state === 'running' || x.state === 'queued').length);
     hdrParts.push('在途 ' + ((status.llm && status.llm.inFlightNow) || 0) + '/' + ((status.llm && status.llm.maxInFlight) || '?'));
-    hdrParts.push('workers ' + ((status.llm && status.llm.workers) || 0));
+    hdrParts.push('端点 ' + ((status.llm && status.llm.workers) || 0));
     hdrParts.push('用量 ' + ((status.usage && status.usage.requests) || 0) + ' req / ' + ((status.usage && (status.usage.promptTokens + status.usage.completionTokens)) || 0) + ' tok');
     $('hdr').textContent = hdrParts.join(' · ');
     $('side-status').textContent = '队列 ' + q.filter((x) => x.state !== 'done' && x.state !== 'failed').length +
@@ -717,7 +955,7 @@ function renderStatus(status) {
     if (!s) return kv(name, '未装配');
     const cooling = Object.values(s.byWorker || {}).filter((w) => (w.coolingMs || 0) > 0).length;
     return kv(name, (s.auto ? '并发自动（当前 ' + (s.maxInFlight == null ? '?' : s.maxInFlight) + '）' : '并发上限 ' + (s.maxInFlight == null ? '?' : s.maxInFlight)) + ' · 在途 ' + (s.inFlightNow || 0) +
-      ' · workers ' + (s.workers || 0) + ' · 请求 ' + (s.requests || 0) + ' · 冷却 ' + cooling +
+      ' · 端点 ' + (s.workers || 0) + ' · 请求 ' + (s.requests || 0) + ' · 冷却 ' + cooling +
       ' · 传输重试 ' + (s.transportRetries || 0) +
       (s.maxObservedInFlight ? ' · 峰值 ' + s.maxObservedInFlight : '') +
       (s.lastError ? ' · 最近错误 ' + String(s.lastError).slice(0, 40) : ''));
@@ -736,14 +974,536 @@ function renderStatus(status) {
   const u = status.usage || {};
   $('status-box').innerHTML = pj +
     '<fieldset><legend>模型池</legend><table>' +
-    pool('翻译池', status.llm) +
-    pool('助手/术语池', status.llmAgent) +
+    pool('翻译端点', status.llm) +
+    pool('Agent/术语端点', status.llmAgent) +
     '</table></fieldset>' +
     '<fieldset><legend>用量与内存</legend><table>' +
     kv('用量', '请求 ' + (u.requests || 0) + ' · prompt ' + (u.promptTokens || 0) + ' · completion ' + (u.completionTokens || 0) + (u.rows ? ' · 轮次 ' + u.rows : '')) +
     kv('RSS 最近采样', m || '—') +
     '</table></fieldset>';
 }
+// ---- GPT 工作区（移植的旧串行队列；面板轮询只在页面激活时进行） ----
+let WS = null;
+let WS_TIMER = null;
+function wsStopPolling() {
+  if (WS_TIMER) { clearInterval(WS_TIMER); WS_TIMER = null; }
+}
+function wsStartPolling() {
+  wsStopPolling();
+  wsRefresh();
+  WS_TIMER = setInterval(function () {
+    const page = $('tab-workspace');
+    if (!page || !page.classList.contains('active')) { wsStopPolling(); return; }
+    wsRefresh();
+  }, 1500);
+}
+async function wsRefresh() {
+  try {
+    const data = await api('/workspace');
+    WS = data;
+    renderWorkspace(data);
+  } catch (e) {
+    const box = $('ws-run-state');
+    if (box) box.textContent = '工作区不可用：' + e.message;
+  }
+}
+// 进度语义对齐旧 GPT 工作区：完成度 = (finished + error) / total；total=0 视为 100%
+function wsBar(p) {
+  if (!p || (!p.total && !p.finished && !p.error)) return '<span class="ws-bar"><i style="width:0%"></i></span>—';
+  const total = Number(p && p.total) || 0;
+  const finished = Number(p && p.finished) || 0;
+  const error = Number(p && p.error) || 0;
+  const done = finished + error;
+  const pct = total > 0 ? Math.max(0, Math.min(100, Math.round(done * 100 / total))) : 100;
+  const label = total > 0 ? (done + '/' + total) : '100%';
+  return '<span class="ws-bar"><i style="width:' + pct + '%"></i></span>' + label;
+}
+function wsProgressLine(p) {
+  if (!p) return '';
+  const parts = [];
+  if (p.phase) parts.push(p.phase);
+  if (p.chapterIndex || p.chaptersTotal) parts.push('章 ' + (Number(p.chapterIndex) || 0) + '/' + (Number(p.chaptersTotal) || 0));
+  if (p.segmentIndex || p.segmentsTotal) parts.push('段 ' + (Number(p.segmentIndex) || 0) + '/' + (Number(p.segmentsTotal) || 0));
+  if (p.requests) parts.push('请求 ' + p.requests);
+  if (p.message) parts.push(p.message);
+  return parts.join(' · ');
+}
+let WS_LOG_TASK = '';
+function wsLogItem(line) {
+  if (line == null) return null;
+  if (typeof line === 'string') return { at: 0, level: 'info', scope: 'run', msg: line };
+  return {
+    at: Number(line.at) || 0,
+    level: line.level || 'info',
+    scope: line.scope || 'run',
+    msg: String(line.msg == null ? '' : line.msg),
+    chapter: line.chapter,
+    chapterIndex: line.chapterIndex,
+    chapterTotal: line.chapterTotal,
+  };
+}
+function wsLogHtml(line, limit) {
+  const item = wsLogItem(line);
+  if (!item) return '';
+  const time = item.at ? new Date(item.at).toLocaleTimeString() : '';
+  const cls = item.level === 'error' ? ' error' : (item.level === 'warn' ? ' warn' : '');
+  const scope = item.scope || 'run';
+  return '<div class="ws-log-line' + cls + '"><span class="t">' + esc(time) + '</span><span class="s">' + esc(scope) + '</span>' + esc(String(item.msg).slice(0, limit || 500)) + '</div>';
+}
+function wsLink(row, text) {
+  if (!row) return esc(text || '');
+  if (row.url) return '<a href="' + esc(row.url) + '" target="_blank" rel="noopener noreferrer">' + esc(text || row.url) + '</a>';
+  return esc(text || '');
+}
+// 端点卡片：每张卡各自显示当前任务/进度/当前章/请求数/最近 60 条日志
+function renderWsLaneCard(s, laneIndex) {
+  const key = laneIndex === 0 ? 'a' : 'b';
+  const lane = (s.lanes || [])[laneIndex] || null;
+  const stateEl = $('ws-lane-' + key + '-state');
+  if (stateEl) {
+    let text = '空闲';
+    if (!lane) text = '状态不可用';
+    else if (!lane.configured) text = '未配置端点';
+    else if (lane.stopping) text = '正在暂停…';
+    else if (lane.stopAfterBook) text = '跑完即停：当前任务结束后不再领取';
+    else if (lane.running) text = lane.currentTask ? '运行中' : '运行中（等待任务）';
+    if (lane && lane.workerId) text += ' · ' + lane.workerId;
+    stateEl.textContent = text;
+  }
+  const start = $('ws-start-' + key);
+  if (start) start.disabled = !lane || !lane.configured || !!lane.running || !!lane.stopping;
+  const pause = $('ws-pause-' + key);
+  if (pause) pause.disabled = !lane || !lane.running;
+  const stopAfter = $('ws-stop-after-' + key);
+  if (stopAfter) {
+    stopAfter.disabled = !lane || !lane.running;
+    stopAfter.classList.toggle('primary', !!lane && lane.running && !lane.stopAfterBook && !lane.stopping);
+  }
+  const box = $('ws-current-' + key);
+  if (!box) return;
+  const row = lane && lane.currentTask
+    ? (s.queue || []).find(function (r) { return r.task === lane.currentTask; })
+    : null;
+  if (!row) {
+    if (lane && lane.running) box.innerHTML = '<div class="ws-current muted">等待下一个任务…</div>';
+    else if (lane && !lane.configured) box.innerHTML = '<div class="ws-current muted">端点 2 未配置：先在设置页启用第二个端点，再在上方选择。</div>';
+    else box.innerHTML = '';
+    return;
+  }
+  const p = row.progress || {};
+  const logId = 'ws-current-logs-' + key;
+  const oldLog = $(logId);
+  const stick = oldLog ? (oldLog.scrollTop + oldLog.clientHeight >= oldLog.scrollHeight - 24) : true;
+  const logs = (row.logs || []).slice(-60).map(function (line) { return wsLogHtml(line, 500); }).join('');
+  box.innerHTML = '<div class="ws-current">' +
+    '<div><b>' + wsLink(row, row.description || row.task) + '</b> <span class="ws-badge">' + esc(row.state) + '</span></div>' +
+    '<div class="ws-task">' + wsLink(row, row.task) + '</div>' +
+    '<div style="margin-top:2px">' + wsBar(p) + ' · ' + esc(wsProgressLine(p)) + ' · 请求 ' + (Number(lane.requests) || Number(p.requests) || 0) + '</div>' +
+    (row.currentChapter ? '<div class="muted">当前章：' + esc(row.currentChapter) + '</div>' : '') +
+    (logs ? '<div class="ws-logs" id="' + logId + '">' + logs + '</div>' : '') +
+    '</div>';
+  if (stick) { const el = $(logId); if (el) el.scrollTop = el.scrollHeight; }
+}
+function renderWsJobLog(s) {
+  const box = $('ws-job-log');
+  if (!box) return;
+  if (!WS_LOG_TASK) {
+    box.innerHTML = '<span class="ws-log-empty">点队列行的「日志」查看该任务完整日志（两条端点卡各自显示当前任务最近 60 条）。</span>';
+    return;
+  }
+  const row = (s.queue || []).find(function (r) { return r.task === WS_LOG_TASK; });
+  if (!row) { WS_LOG_TASK = ''; box.innerHTML = '<span class="ws-log-empty">任务已不在队列。</span>'; return; }
+  const atBottom = box.scrollTop + box.clientHeight >= box.scrollHeight - 24;
+  const logs = (row.logs || []).map(function (line) { return wsLogHtml(line, 500); }).join('');
+  box.innerHTML = '<div style="margin-bottom:4px"><b>' + wsLink(row, row.description || row.task) + '</b> <span class="muted">' + esc(row.task) + '</span> <button class="btn ghost" data-ws-act="close-log">关闭</button></div>' +
+    (logs || '<span class="ws-log-empty">暂无日志</span>');
+  if (atBottom) box.scrollTop = box.scrollHeight;
+}
+// ---- 队列渲染：全量渲染 + 签名跳过 + 拖拽排序（旧 GPT 工作区靠拖拽排序，这里对齐） ----
+let WS_QUEUE_SIG = '';
+let WS_QUEUE_ALL = [];
+let WS_QUEUE_ROWS = [];
+let WS_DRAG_TASK = '';
+const wsFilterMatch = (row, filter) => {
+  const st = String(row.state || '');
+  if (filter === 'all') return true;
+  if (filter === 'active') return st === 'pending' || st === 'running' || st === 'failed';
+  if (filter === 'pending') return st === 'pending' || st === 'running';
+  if (filter === 'failed') return st === 'failed';
+  if (filter === 'done') return st === 'done';
+  if (filter === 'ignored') return st === 'ignored';
+  if (filter === 'daemon') return row.origin === 'daemon';
+  return true;
+};
+function wsQueueSignature(rows, filter) {
+  let sig = filter + '|' + rows.length + '|';
+  for (const r of rows) {
+    const p = r.progress || r.siteProgress || {};
+    sig += r.task + ':' + r.state + ':' + (r.origin || '') + ':' + (r.sortOrder || 0) + ':' + (p.finished || 0) + '/' + (p.total || 0) + '/' + (p.error || 0) +
+      ':' + (r.error || '') + ':' + (r.currentChapter || '') + '|';
+  }
+  return sig;
+}
+function renderWsQueue(s) {
+  const box = $('ws-queue');
+  if (!box) return;
+  const all = s.queue || [];
+  WS_QUEUE_ALL = all;
+  const filter = ($('ws-queue-filter') && $('ws-queue-filter').value) || 'active';
+  const rows = all.filter(function (row) { return wsFilterMatch(row, filter); });
+  WS_QUEUE_ROWS = rows;
+  const info = $('ws-queue-info');
+  if (info) info.textContent = '共 ' + rows.length + ' 条（全量 ' + all.length + '）';
+  if (rows.length === 0) {
+    WS_QUEUE_SIG = '';
+    box.innerHTML = '<span class="muted">' + (all.length ? '当前筛选下没有任务。' : '队列为空：等站点快照自动导入、在上方新建 daemon 原生任务，或从 n.novelia.cc 的 NTR ToolBox 加入。') + '</span>';
+    return;
+  }
+  // 内容没变就不重建表格：几百行时 1.5s 轮询整表重绘会吞掉点击
+  const sig = wsQueueSignature(rows, filter);
+  if (sig === WS_QUEUE_SIG) return;
+  WS_QUEUE_SIG = sig;
+  const wrap = box.parentElement;
+  const keepTop = wrap && wrap.scrollTop ? wrap.scrollTop : 0;
+  const body = rows.map(function (row) {
+    const running = row.state === 'running';
+    const p = row.progress || row.siteProgress || {};
+    const tags = [row.origin === 'daemon' ? 'daemon 原生' : '站点', row.kind, row.level, row.volumeId ? '卷 ' + row.volumeId : '', row.kind === 'web' ? '区间 [' + row.startIndex + ',' + row.endIndex + ')' : '', row.fromRecord ? '站点记录' : ''].filter(Boolean).join(' · ');
+    let actions = '<button class="btn ghost" title="上移一行" data-ws-act="move-up" data-task="' + esc(row.task) + '"' + (running ? ' disabled' : '') + '>↑</button>' +
+      '<button class="btn ghost" title="下移一行" data-ws-act="move-down" data-task="' + esc(row.task) + '"' + (running ? ' disabled' : '') + '>↓</button>' +
+      '<button class="btn ghost" title="移到队首" data-ws-act="move-top" data-task="' + esc(row.task) + '"' + (running ? ' disabled' : '') + '>置顶</button>' +
+      '<button class="btn ghost" title="移到队尾" data-ws-act="move-bottom" data-task="' + esc(row.task) + '"' + (running ? ' disabled' : '') + '>置底</button>';
+    if (row.state === 'failed' || row.state === 'ignored' || row.state === 'done') {
+      actions += '<button class="btn" title="Ctrl/Cmd + 点击 = 置顶重试" data-ws-act="retry" data-task="' + esc(row.task) + '"' + (running ? ' disabled' : '') + '>重试</button>';
+    }
+    actions += '<button class="btn ghost" data-ws-act="logs" data-task="' + esc(row.task) + '">日志</button>' +
+      '<button class="btn danger" data-ws-act="delete" data-task="' + esc(row.task) + '"' + (running ? ' disabled' : '') + '>删除</button>';
+    const stateCls = row.state === 'done' ? ' ok' : (row.state === 'failed' ? ' bad' : '');
+    const handle = running
+      ? '<span class="ws-drag" style="cursor:not-allowed" title="运行中不能调整顺序">≡</span>'
+      : '<span class="ws-drag" draggable="true" data-ws-drag="' + esc(row.task) + '" title="拖动排序">≡</span>';
+    return '<tr data-ws-task="' + esc(row.task) + '">' +
+      '<td style="width:22px">' + handle + '</td>' +
+      '<td style="width:70px"><span class="ws-badge' + stateCls + '">' + esc(row.state) + '</span></td>' +
+      '<td><div><b>' + wsLink(row, row.description || row.task) + '</b></div><div class="ws-task">' + wsLink(row, row.task) + '</div><div class="muted">' + esc(tags) + '</div></td>' +
+      '<td style="width:230px">' + wsBar(p) + '<div class="muted">' + esc(wsProgressLine(p)) + '</div>' +
+      (row.currentChapter ? '<div class="muted">当前章：' + esc(row.currentChapter) + '</div>' : '') +
+      (row.error ? '<div class="bad">' + esc(row.error) + '</div>' : '') + '</td>' +
+      '<td class="ws-act-cell" style="width:230px"><div class="ws-actions">' + actions + '</div></td></tr>';
+  }).join('');
+  box.innerHTML = '<table><tr><th style="width:22px"></th><th style="width:70px">状态</th><th>任务</th><th style="width:230px">进度</th><th style="width:230px">操作</th></tr>' + body + '</table>';
+  if (wrap && keepTop) wrap.scrollTop = keepTop;
+}
+// 拖拽落点 → 提交完整顺序（不受筛选影响；服务端只调整未列出的相对顺序）
+async function wsDropReorder(dragTask, targetTask, after) {
+  const all = (WS_QUEUE_ALL || []).map(function (r) { return r.task; });
+  const from = all.indexOf(dragTask);
+  if (from < 0 || dragTask === targetTask) return;
+  all.splice(from, 1);
+  let to = all.indexOf(targetTask);
+  if (to < 0) return;
+  if (after) to += 1;
+  all.splice(to, 0, dragTask);
+  try {
+    const r = await post('/workspace/control', { action: 'reorder', tasks: all });
+    if (r.state) { WS = r.state; renderWorkspace(r.state); } else { wsRefresh(); }
+    toast('顺序已更新并写回站点');
+  } catch (e) { toast(e.message, true); }
+}
+function renderWsMirror(s) {
+  const info = $('ws-mirror-info');
+  const box = $('ws-mirror');
+  const age = $('ws-mirror-age');
+  const snap = s.snapshot;
+  if (age) age.textContent = snap ? ' · 最近推送 ' + new Date(snap.at).toLocaleString() : ' · 尚未收到';
+  if (!info || !box) return;
+  if (!snap) {
+    info.textContent = '还没有收到站点快照：打开 n.novelia.cc 页面并保持油猴「Daemon 连接 → 自动同步」开启，或点上方「手动同步工作区」。';
+    box.innerHTML = '';
+    return;
+  }
+  const li = s.lastImport || {};
+  const bits = [
+    '快照 ' + new Date(snap.at).toLocaleString(),
+    snap.origin || '?',
+    snap.page || '',
+    'workers ' + (snap.workersCount || 0),
+    '站点记录/已完成 ' + (snap.uncompletedCount || 0) + '（快照 ' + (snap.records || 0) + '）',
+    snap.truncated ? '已截断（仅前 500 条）' : '',
+    snap.readable ? '' : '不可读（只更新镜像，不做导入/墓碑）',
+    li.at ? '上次导入：新增 ' + (li.imported || 0) + ' / 更新 ' + (li.updated || 0) + ' / 复活 ' + (li.revived || 0) + ' / 站点已完成 ' + (li.finished || 0) + ' / 墓碑 ' + (li.tombstoned || 0) + ' / 不可执行 ' + (li.unsupported || 0) + ' / 原生保留 ' + (li.nativeSkipped || 0) : '',
+    li.originSkipped ? '本次快照 origin 不可信（模式标记已保留，等可信站点页面推送）' : '',
+  ].filter(Boolean);
+  const modeBits = [];
+  if (li.additive) modeBits.push('补抓导入：新增 ' + (li.imported || 0) + ' / 记录新增 ' + (li.records || 0) + ' / 跳过已有 ' + (li.skippedExisting || 0) + ' / 不可执行 ' + (li.unsupported || 0));
+  if (li.doneSync) modeBits.push('完成同步：站点已完成→done ' + (li.doneMarked || 0) + ' / 完成写回 ' + (li.completeResent || 0) + ' / 跳过已有 ' + (li.skippedExisting || 0));
+  if (modeBits.length && li.at) bits[bits.length ? bits.length - 1 : 0] = modeBits.join(' · ') + ' · 快照时间 ' + new Date(li.at).toLocaleString();
+  else if (modeBits.length) bits.push(modeBits.join(' · '));
+  info.textContent = bits.join(' · ');
+  const jobs = s.siteJobs || [];
+  if (jobs.length === 0) { box.innerHTML = '<span class="muted">站点队列为空。</span>'; return; }
+  const shown = jobs.slice(0, 200);
+  const body = shown.map(function (job) {
+    const p = job.progress || {};
+    let status = '';
+    if (!job.supported) status = '<span class="ws-badge bad">不可执行</span>' + esc(job.reason || '');
+    else if (job.daemonState) status = '<span class="ws-badge ok">daemon ' + esc(job.daemonState) + '</span>';
+    else if (job.finished) status = '<span class="ws-badge">站点已完成</span>';
+    else status = '<span class="ws-badge">未导入</span>';
+    return '<tr><td><div class="ws-task">' + wsLink(job, job.task) + '</div><div class="muted">' + wsLink(job, job.description || '') + '</div></td>' +
+      '<td>' + wsBar(p) + '<div class="muted">' + esc(wsProgressLine(p)) + '</div></td>' +
+      '<td>' + (job.finishAt ? new Date(job.finishAt).toLocaleString() : '—') + '</td>' +
+      '<td>' + status + (job.bookKey ? '<div class="muted">' + esc(job.bookKey) + '</div>' : '') + '</td></tr>';
+  }).join('');
+  box.innerHTML = '<table><tr><th>任务</th><th style="width:160px">站点进度</th><th style="width:140px">完成时间</th><th style="width:200px">导入状态</th></tr>' + body + '</table>' +
+    (jobs.length > shown.length ? '<div class="muted" style="margin-top:4px">只显示前 ' + shown.length + ' 条（共 ' + jobs.length + '）。</div>' : '');
+  const recs = s.siteRecords || [];
+  if (recs.length > 0) {
+    box.innerHTML += '<div class="muted" style="margin-top:8px">站点完成记录（uncompletedJobs，共 ' + recs.length + '）：</div>' +
+      '<table><tr><th>任务</th><th style="width:160px">进度</th><th style="width:140px">完成时间</th></tr>' +
+      recs.slice(0, 200).map(function (rec) {
+        return '<tr><td><div class="ws-task">' + wsLink(rec, rec.task) + '</div><div class="muted">' + wsLink(rec, rec.description || '') + '</div></td>' +
+          '<td>' + wsBar(rec.progress || {}) + '</td>' +
+          '<td>' + (rec.finishAt ? new Date(rec.finishAt).toLocaleString() : '—') + '</td></tr>';
+      }).join('') + '</table>';
+  }
+}
+// 端点下拉：按 lane 渲染；选项签名不变时不重建，避免 1.5s 轮询打断操作
+const WS_WORKER_SIGS = ['', ''];
+function renderWsWorker(s, laneIndex) {
+  const el = $(laneIndex === 0 ? 'ws-worker' : 'ws-worker2');
+  if (!el) return;
+  const pool = (s.pool || []).filter(function (w) { return !w.off; });
+  const sel = s.selection || {};
+  const cfg = s.config || {};
+  const primary = sel.workspace || '';
+  const override = laneIndex === 0 ? (cfg.workerId || '') : (cfg.secondaryWorkerId || '');
+  const options = laneIndex === 0 ? pool : pool.filter(function (w) { return w.id !== primary; });
+  const emptyLabel = laneIndex === 0
+    ? '跟随翻译设置（当前：' + (sel.translate || '无') + '）'
+    : '未配置端点（只跑端点 1）';
+  const sig = laneIndex + '|' + emptyLabel + '|' + options.map(function (w) { return w.id + ':' + (w.model || ''); }).join(',') + '|' + override;
+  if (sig !== WS_WORKER_SIGS[laneIndex]) {
+    WS_WORKER_SIGS[laneIndex] = sig;
+    el.innerHTML = '';
+    const empty = document.createElement('option');
+    empty.value = '';
+    empty.textContent = emptyLabel;
+    el.appendChild(empty);
+    options.forEach(function (w) {
+      const o = document.createElement('option');
+      o.value = w.id;
+      o.textContent = w.model ? w.id + '（' + w.model + '）' : w.id;
+      el.appendChild(o);
+    });
+    el.value = (override && options.some(function (w) { return w.id === override; })) ? override : '';
+  }
+  el.disabled = options.length === 0 || (laneIndex === 1 && !primary);
+  const info = $(laneIndex === 0 ? 'ws-worker-info' : 'ws-worker2-info');
+  if (info) {
+    const bits = [];
+    if (laneIndex === 0) {
+      bits.push(override
+        ? '当前覆盖：' + override + '（仅工作区队列；下一个任务生效）'
+        : '默认跟随「翻译设置」的端点' + (sel.translate ? '（当前：' + sel.translate + '）' : '') + '；只影响工作区队列。');
+      if (cfg.secondaryWorkerId) bits.push('端点 2 同时运行另一个任务。');
+    } else if (cfg.secondaryWorkerId) {
+      bits.push('端点 2：' + cfg.secondaryWorkerId + '（与端点 1 各跑一个任务；任务内串行）');
+    } else {
+      bits.push('未配置端点：只由端点 1 串行跑队列。');
+    }
+    if (cfg.secondaryWorkerId && s.llm && Number(s.llm.maxInFlight) === 1) {
+      bits.push('全局并发上限 1，两端点会被串行。');
+    }
+    info.textContent = bits.join(' ');
+  }
+}
+function renderWsLocks(s) {
+  const box = $('ws-locks');
+  if (!box) return;
+  const locks = Array.isArray(s.locks) ? s.locks : [];
+  const info = $('ws-locks-info');
+  if (info) info.textContent = locks.length ? ('当前 ' + locks.length + ' 个书锁') : '当前没有书锁。';
+  if (locks.length === 0) {
+    box.innerHTML = '<span class="muted">没有运行中的书锁。</span>';
+    return;
+  }
+  const body = locks.map(function (lock) {
+    const alive = lock.alive === true ? '进程存活' : (lock.alive === false ? '进程已退出' : '无 PID');
+    const tags = [alive, lock.stale ? '超过 TTL' : '', lock.current ? '本进程运行中' : ''].filter(Boolean).join(' · ');
+    const actions = '<button class="btn ghost" data-ws-act="clear-lock" data-task="' + esc(lock.bookKey) + '">清理</button>' +
+      (lock.alive === true && !lock.current
+        ? '<button class="btn danger" data-ws-act="clear-lock" data-force="1" data-task="' + esc(lock.bookKey) + '" title="持有进程仍存活，确认卡死再强制清理">强制</button>'
+        : '');
+    return '<tr><td>' + esc(lock.bookKey) + '</td><td class="muted">' + esc(lock.holder) + '</td><td>' + Math.round((Number(lock.ageMs) || 0) / 1000) + 's</td><td>' + esc(tags) + '</td><td class="ws-act-cell"><div class="ws-actions">' + actions + '</div></td></tr>';
+  }).join('');
+  box.innerHTML = '<table><tr><th>书</th><th>holder</th><th style="width:80px">持锁</th><th style="width:180px">状态</th><th style="width:130px">操作</th></tr>' + body + '</table>';
+}
+function renderWorkspace(s) {
+  const run = $('ws-run-state');
+  if (run) {
+    const stats = s.stats || {};
+    const lanes = Array.isArray(s.lanes) ? s.lanes : [];
+    const active = lanes.filter(function (l) { return l.currentTask; });
+    const bits = [s.running ? ('运行中 ' + Math.max(1, active.length) + ' 个任务') : (s.stopping ? '正在停止…' : '空闲（未开跑）')];
+    bits.push('待处理 ' + (stats.pending || 0) + ' / 运行 ' + (stats.running || 0) + ' / 失败 ' + (stats.failed || 0) + ' / 完成 ' + (stats.done || 0) + ' / 忽略 ' + (stats.ignored || 0));
+    if (Number(s.tombstones) > 0) bits.push('同步墓碑 ' + s.tombstones + ' 条（可点「恢复墓碑任务」还原）');
+    if (active.length > 0) bits.push(active.map(function (l) { return l.label + '：' + l.currentTask; }).join(' · '));
+    if ((s.config || {}).secondaryWorkerId && s.llm && Number(s.llm.maxInFlight) === 1) bits.push('全局并发上限 1，两端点会被串行');
+    if (s.pendingSyncAt) bits.push('已请求站点强推，等待油猴探测（≤5s）');
+    run.textContent = bits.join(' · ');
+  }
+  const ops = s.ops || {};
+  const opsInfo = $('ws-ops-info');
+  if (opsInfo) {
+    const bits = ['站点写回：待同步 ' + (ops.pending || 0) + ' / 进行中 ' + (ops.inflight || 0) + ' / 失败 ' + (ops.failed || 0)];
+    if (ops.lastError) bits.push('最近错误：' + ops.lastError);
+    if ((ops.failed || 0) > 0) bits.push('<button class="btn ghost" data-ws-act="ops-retry">重试失败写回</button>');
+    opsInfo.innerHTML = bits.join(' · ');
+  }
+  const crawlerInfo = $('ws-crawler-info');
+  if (crawlerInfo) {
+    const cr = s.crawler || {};
+    const bits = [
+      '浏览器爬虫：' + (cr.loaded ? '已加载 ' + ((cr.providers || []).length || 0) + ' 个源站' : '未加载（回退站点服务端同步）'),
+      'Addon 通道：' + (cr.addonConnected ? '已连接' + (cr.addonVersion ? ' v' + cr.addonVersion : '') : '未连接（打开 n.novelia.cc 可启用）'),
+    ];
+    if (cr.effectiveTransport) bits.push('传输：' + cr.effectiveTransport);
+    if (cr.lastError) bits.push('错误：' + cr.lastError);
+    crawlerInfo.textContent = bits.join(' · ');
+  }
+  const cfg = s.config || {};
+  const idle = function (id) { return document.activeElement !== $(id); };
+  if (idle('ws-seglen')) $('ws-seglen').value = cfg.segLength == null ? 1500 : cfg.segLength;
+  if (idle('ws-seglines')) $('ws-seglines').value = cfg.segMaxLines == null ? 20 : cfg.segMaxLines;
+  if (idle('ws-prevlen')) $('ws-prevlen').value = cfg.prevSegLength == null ? 3000 : cfg.prevSegLength;
+  if (idle('ws-prevcount')) $('ws-prevcount').value = cfg.prevSegCount == null ? 2 : cfg.prevSegCount;
+  if (idle('ws-nextcount')) $('ws-nextcount').value = cfg.nextSegCount == null ? 1 : cfg.nextSegCount;
+  if (idle('ws-autoimport')) $('ws-autoimport').checked = cfg.autoImport !== false;
+  renderWsWorker(s, 0);
+  renderWsWorker(s, 1);
+  renderWsLaneCard(s, 0);
+  renderWsLaneCard(s, 1);
+  renderWsJobLog(s);
+  renderWsQueue(s);
+  renderWsLocks(s);
+  renderWsMirror(s);
+  renderWsAuthLink(s);
+}
+async function wsAction(action, task, opts) {
+  const top = !!(opts && opts.top);
+  const force = !!(opts && opts.force);
+  const lane = opts && Number.isInteger(opts.lane) ? opts.lane : null;
+  if (action === 'logs') {
+    WS_LOG_TASK = task || '';
+    if (WS) renderWsJobLog(WS);
+    const box = $('ws-job-log');
+    if (box) box.scrollIntoView({ block: 'nearest' });
+    return;
+  }
+  if (action === 'close-log') {
+    WS_LOG_TASK = '';
+    if (WS) renderWsJobLog(WS);
+    return;
+  }
+  if (action === 'ops-retry') {
+    try {
+      const r = await post('/workspace/ops/retry', {});
+      toast('已重置 ' + (r.retried || 0) + ' 条失败写回为待同步');
+      wsRefresh();
+    } catch (e) { toast(e.message, true); }
+    return;
+  }
+  if (action === 'start' && lane === 1 && WS && WS.config && !WS.config.secondaryWorkerId) {
+    toast('端点 2 未配置端点：先在卡片里选择第二个端点', true);
+    return;
+  }
+  if (action === 'stop-after-book' && lane !== null && WS && WS.lanes) {
+    const l = (WS.lanes || [])[lane];
+    if (!l || !l.running) { toast('端点 ' + (lane + 1) + ' 未在运行', true); return; }
+  }
+  try {
+    const body = { action: action, task: task || '', top: top };
+    if (lane !== null) body.lane = lane;
+    if (force) body.force = true;
+    const r = await post('/workspace/control', body);
+    if (r.state) { WS = r.state; renderWorkspace(r.state); } else { wsRefresh(); }
+    const done = {
+      start: lane === null ? '已开始：各端点各取一个任务，任务内串行' : ('端点 ' + (lane + 1) + ' 已开始'),
+      pause: lane === null ? '正在暂停：已完成的章/段会缓存' : ('端点 ' + (lane + 1) + ' 正在暂停；未到上传点的章不会上传'),
+      'stop-after-book': '端点 ' + (lane + 1) + ' 将在当前任务跑完后停止',
+      'retry-all': top ? '已重置未完成任务并置顶' : '已把失败任务与站点未完成记录重置为待处理',
+      'clear-done': '已清空已完成任务',
+      'clear-queue': '已清空队列（运行中的任务保留）',
+      'clear-records': '已清空完成记录',
+      reimport: '已按最近快照重新导入',
+      retry: top ? '已重置为待处理并置顶' : '已重置为待处理',
+      delete: '已删除',
+      'move-top': '已置顶',
+      'move-bottom': '已置底',
+      'move-up': '已上移',
+      'move-down': '已下移',
+      'clear-lock': force ? '已强制清理书锁' : '已清理书锁',
+      'clear-dead-locks': '已清理死锁/过期锁',
+    }[action];
+    if (done) toast(done);  } catch (e) {
+    toast(e.message, true);
+  }
+}
+async function wsManualSync(mode) {
+  try {
+    const r = await post('/workspace/request', mode ? { mode: mode } : {});
+    if (mode === 'additive') {
+      toast('已请求站点页面推送；到达后按补抓模式：只新增队列里没有的任务/记录，已有行与顺序不动' + (r.mode ? '' : ''));
+    } else if (mode === 'doneSync') {
+      toast('已请求站点页面推送；到达后双向对齐完成状态：拉回站点已完成 + 重发已完成行的完成写回');
+    } else {
+      toast('已请求：站点页面会在几秒内推送工作区快照');
+    }
+    setTimeout(wsRefresh, 2500);
+    setTimeout(wsRefresh, 6000);
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+async function wsSaveConfig() {
+  try {
+    const config = {
+      segLength: Number($('ws-seglen').value),
+      segMaxLines: Number($('ws-seglines').value),
+      prevSegLength: Number($('ws-prevlen').value),
+      prevSegCount: Number($('ws-prevcount').value),
+      nextSegCount: Number($('ws-nextcount').value),
+      autoImport: $('ws-autoimport').checked,
+    };
+    await post('/workspace/config', config);
+    toast('工作区设置已保存（下一轮任务生效）');
+    wsRefresh();
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+$('ws-pool-manage').addEventListener('click', () => {
+  document.querySelector('#side-nav button[data-tab=settings]').click();
+});
+// 账号续期入口：工作区页显示状态，点一下跳到设置页的账号块
+function renderWsAuthLink(s) {
+  const el = $('ws-auth-link');
+  if (!el) return;
+  const a = s && s.auth;
+  if (!a) { el.textContent = '账号续期：未装配'; return; }
+  el.textContent = a.configured
+    ? ('账号续期：已配置（' + (a.username || '未填用户名') + ' · ' + (a.tokenSet ? 'token 有效至 ' + wsFmtTime(a.tokenExp) : '无 token') + '）→')
+    : '账号续期：未配置（用户名/密码在设置页）→';
+}
+$('ws-auth-link').addEventListener('click', (ev) => {
+  ev.preventDefault();
+  document.querySelector('#side-nav button[data-tab=settings]').click();
+  const block = $('auth-block');
+  if (block) block.scrollIntoView({ block: 'center' });
+});
+
 async function renderBooks() {
   let openByBook = {};
   try {
@@ -819,40 +1579,70 @@ async function renderBooks() {
 // 项目页：LG 译文导入面板（本会话记住最近一次导出的清单路径）
 const LG_LAST = {};
 // 「从站点同步」：置同步请求 → 站点页面（油猴）≤5s 探测到 pendingAuth 就推一次凭据 → 等 lastSync 变化。
+// withWorkers=true 才连带翻译器清单（端点池「从站点导入翻译器」用）；默认 false = 只刷 token，
+// 不碰端点池（401 自愈 / 「重新同步凭据」都走这条，避免把设置页里改过的端点覆盖回站点旧清单）。
 // 设置页按钮与项目卡/导入面板的「重新同步凭据」（need-auth 时出现）共用。
-async function requestTokenSync({ btn = null, hint = null, label = '从站点同步' } = {}) {
+async function requestTokenSync({ btn = null, hint = null, label = '从站点同步', withWorkers = false } = {}) {
   if (btn && btn.disabled) return;
   const beforeAt = LAST_SYNC_AT;
   if (btn) { btn.disabled = true; btn.textContent = '等待站点推送…'; }
-  if (hint) hint.textContent = '已请求，站点页面会在几秒内推送（需页面开着且已登录）';
+  if (hint) hint.textContent = withWorkers
+    ? '已请求，站点页面会在几秒内推送（需页面开着且已登录）；翻译器清单会整表覆盖端点/模型/key/接口格式'
+    : '已请求，站点页面会在几秒内推送（需页面开着且已登录）；只刷新 token，不改端点池';
   try {
-    await post('/auth/request', {});
+    await post('/auth/request', { withWorkers });
   } catch (e) {
     if (btn) { btn.disabled = false; btn.textContent = label; }
     if (hint) hint.textContent = '';
     toast(e.message, true);
     return;
   }
-  const done = (okMsg, badMsg) => {
+  const done = (okMsg, badMsg, syncAt = 0) => {
     if (btn) { btn.disabled = false; btn.textContent = label; }
-    if (hint) hint.textContent = badMsg || '从站点页面（油猴）取当前 token；需站点页面开着且已登录';
+    if (hint) hint.textContent = badMsg || (withWorkers
+      ? '导入站点翻译器会整表覆盖端点/模型/key/接口格式（停用状态与三处选择按 id 沿用）'
+      : '从站点页面（油猴）取当前 token；需站点页面开着且已登录');
     if (okMsg) toast(okMsg); else toast(badMsg, true);
-    loadSettings();
+    // 端点池有未保存的编辑时不要重载：只有「导入翻译器且成功」才真的会改到池（服务端已覆盖，重载是应该的）；
+    // 其余情形（超时失败、仅凭据同步成功）服务端没动池，重载只会把用户正在编辑的卡片静默清掉（同改名按钮的守卫）。
+    if (!POOL_DIRTY || (withWorkers && Boolean(okMsg))) loadSettings();
+    // 跳过 loadSettings 时必须自己把基准推进：否则下一次点击拿旧 beforeAt，会把上一轮带清单的推送误算成「这次已到达」。
+    else if (syncAt) LAST_SYNC_AT = Math.max(LAST_SYNC_AT, syncAt);
     refresh();
+  };
+  // 判据不能只看 lastSync.at 推进：自动同步可能在等待期插进来（同样推进 at 但不带清单），
+  // 带清单的请求在服务端会保留到真正收到 workers 为止（见 auth-request.mjs）。所以：
+  //   - 仅凭据：at 推进即完成；
+  //   - 导入翻译器：必须有一次**带清单的推送**发生在按钮点击之后（lastSync.lastWorkersAt 只在带清单时推进），
+  //     且没有**仍在等清单**的挂起请求（401 自愈可能在此期间新写一条仅凭据请求——那不算「导入没完成」）。
+  //     不能用 workersCount：它是「最近一次推送」的字段，紧随其后的仅凭据推送会把它覆盖成 null。
+  const arrived = (s) => {
+    const st = (s && s.settings) || {};
+    const ls = st.lastSync || null;
+    if (!ls || (ls.at || 0) <= beforeAt) return false;
+    if (!withWorkers) return true;
+    const lastWorkersAt = Number(ls.lastWorkersAt) || 0;
+    const pendingWorkers = !!(st.authRequest && st.authRequest.withWorkers === true);
+    return lastWorkersAt > beforeAt && !pendingWorkers;
   };
   const deadline = Date.now() + 35000;
   const timer = setInterval(async () => {
     let s = null;
     try { s = await api('/settings'); } catch (e) { /* 瞬时错误继续等 */ }
-    const ls = s && s.settings && s.settings.lastSync;
-    if (ls && (ls.at || 0) > beforeAt) {
+    if (arrived(s)) {
       clearInterval(timer);
-      done('已同步（' + (ls.ua || '?') + ' · ' + (ls.workersCount == null ? '?' : ls.workersCount) + ' 个翻译器）');
+      const ls = s.settings.lastSync;
+      const n = ls.lastWorkersCount == null ? (ls.workersCount == null ? null : ls.workersCount) : ls.lastWorkersCount;
+      done('已同步（' + (ls.ua || '?') + ' · ' + (n == null ? '仅凭据（翻译器清单未推送）' : n + ' 个端点') + '）', null, ls.at || 0);
       return;
     }
     if (Date.now() > deadline) {
       clearInterval(timer);
-      done(null, '未收到推送：确认站点页面已打开并且已登录');
+      const st = (s && s.settings) || {};
+      const pendingWorkers = !!(st.authRequest && st.authRequest.withWorkers === true);
+      done(null, withWorkers && pendingWorkers
+        ? '站点只刷新了 token，翻译器清单仍未推送（页面需开着且已登录）；端点池保持不变，可稍后重试「从站点导入翻译器」'
+        : '未收到推送：确认站点页面已打开并且已登录', (st.lastSync && st.lastSync.at) || 0);
     }
   }, 1500);
 }
@@ -868,8 +1658,15 @@ function openLgReadbackPanel(card, bookKey, preset = {}) {
   head.innerHTML = '<b>回读校验</b><span class="muted">：把站点已提交的整本译文拉回来（mode=zh），与本地 txt 逐章比对；站点标题与本地译名不同译法也能对上（按块序 + 非空行比对）</span>';
   const txtRow = mkRow();
   const txtLabel = document.createElement('span'); txtLabel.textContent = '本地译文 txt：';
-  const txtInput = document.createElement('input'); txtInput.type = 'file'; txtInput.accept = '.txt,text/plain';
+  const txtInput = document.createElement('input'); txtInput.type = 'file'; txtInput.accept = '.txt,.epub,.lg,text/plain';
   txtRow.append(txtLabel, txtInput);
+  const epubHint = document.createElement('span'); epubHint.className = 'muted';
+  epubHint.textContent = '也可选 .epub / .lg：daemon 会先按站点目录生成契约译文，再与站点回读比对';
+  txtRow.append(epubHint);
+  const rbAllowLabel = document.createElement('label'); rbAllowLabel.className = 'muted';
+  const rbAllowInput = document.createElement('input'); rbAllowInput.type = 'checkbox';
+  rbAllowLabel.append(rbAllowInput, document.createTextNode(' 允许工程来源与当前项目不一致（同书多站点）'));
+  txtRow.append(rbAllowLabel);
   const mfRow = mkRow();
   const mfLabel = document.createElement('span'); mfLabel.textContent = '清单 json（可选）：';
   const mfInput = document.createElement('input'); mfInput.type = 'file'; mfInput.accept = '.json,application/json';
@@ -890,13 +1687,28 @@ function openLgReadbackPanel(card, bookKey, preset = {}) {
   runBtn.addEventListener('click', async () => {
     try {
       const txtFile = txtInput.files && txtInput.files[0];
-      if (!txtFile && !state.txtPath) { toast('请先选择本地译文 txt', true); return; }
+      if (!txtFile && !state.txtPath) { toast('请先选择本地译文 txt / EPUB / .lg', true); return; }
       runBtn.disabled = true;
       report.textContent = '上传并启动…';
-      const uploadFile = async (file) => { const text = await file.text(); const r = await post('/lg/upload', { filename: file.name, content: text }); return r.path; };
+      const uploadFile = async (file) => {
+        if (/.(epub|lg)$/i.test(file.name)) {
+          const r = await rawUpload(file);
+          return r.path;
+        }
+        const text = await file.text();
+        const r = await post('/lg/upload', { filename: file.name, content: text });
+        return r.path;
+      };
       if (txtFile) state.txtPath = await uploadFile(txtFile);
       const mfFile = mfInput.files && mfInput.files[0];
       if (mfFile) state.manifestPath = await uploadFile(mfFile);
+      // EPUB / .lg：先让 daemon 生成回读全书清单（校验端点顺带落盘）
+      if (/.(epub|lg)$/i.test(state.txtPath)) {
+        const prep = await post('/lg/verify', { bookKey, txtPath: state.txtPath, allowBookMismatch: rbAllowInput.checked });
+        if (prep.globalError || !prep.txtPath) { report.textContent = '转换失败：' + (prep.globalError || '未知错误'); runBtn.disabled = false; return; }
+        state.txtPath = prep.readbackTxtPath || prep.txtPath;
+        state.manifestPath = prep.readbackManifestPath || prep.manifestPath;
+      }
       const r = await post('/run', { bookKey, job: 'lg-readback', options: { txtPath: state.txtPath, manifestPath: state.manifestPath || '' } });
       report.textContent = '已入队 lg-readback #' + r.id + '，等待执行…';
       toast('已入队 lg-readback（#' + r.id + '）');
@@ -930,13 +1742,22 @@ function openLgImportPanel(card, bookKey) {
   const box = card.querySelector('.proj-detail');
   box.style.display = 'block';
   box.innerHTML = '';
-  const state = { txtPath: '', manifestPath: (LG_LAST[bookKey] || {}).manifestFile || '' };
+  const state = { txtPath: '', manifestPath: (LG_LAST[bookKey] || {}).manifestFile || '', isPack: false, readbackTxtPath: '', readbackManifestPath: '' };
   const mkRow = () => { const row = document.createElement('div'); row.style.cssText = 'margin:4px 0; display:flex; gap:8px; align-items:center; flex-wrap:wrap'; return row; };
-  // 结果 txt
+  // 结果 txt / EPUB / .lg（二选一：选了包文件就不需要清单，daemon 按站点目录自动生成契约 txt + manifest）
   const txtRow = mkRow();
   const txtLabel = document.createElement('span'); txtLabel.textContent = 'LG 结果 txt：';
-  const txtInput = document.createElement('input'); txtInput.type = 'file'; txtInput.accept = '.txt,text/plain';
+  const txtInput = document.createElement('input'); txtInput.type = 'file'; txtInput.accept = '.txt,.epub,.lg,text/plain';
   txtRow.append(txtLabel, txtInput);
+  const epubHint = document.createElement('span'); epubHint.className = 'muted';
+  epubHint.textContent = '也可选 .epub / .lg（daemon 解析并与站点章节/段落自动对齐，无需清单）';
+  txtRow.append(epubHint);
+  // 同书多站点（kakuyomu 原站 / novelup 转载）时，.lg 的 remote_source 必然与当前项目不同：
+  // 默认硬拒防选错工程，勾选后按当前项目站点目录/原文对齐（对不上的章照样跳过）。
+  const allowLabel = document.createElement('label'); allowLabel.className = 'muted';
+  const allowInput = document.createElement('input'); allowInput.type = 'checkbox';
+  allowLabel.append(allowInput, document.createTextNode(' 允许工程来源与当前项目不一致（同书多站点）'));
+  txtRow.append(allowLabel);
   // 清单
   const mfRow = mkRow();
   const mfLabel = document.createElement('span'); mfLabel.textContent = '清单 json：';
@@ -946,6 +1767,20 @@ function openLgImportPanel(card, bookKey) {
     ? ('默认用本会话导出时的清单：' + state.manifestPath + '（可另选覆盖）')
     : '未记住清单，请选择导出时生成的 .manifest.json（站点「下载原文」经 LG 翻译的 txt 也可直接选，会按站点格式自动对齐）';
   mfRow.append(mfLabel, mfInput, mfHint);
+  const setPackMode = (on) => {
+    state.isPack = on;
+    mfInput.disabled = on;
+    mfLabel.style.opacity = on ? '0.4' : '1';
+    mfHint.textContent = on
+      ? 'EPUB / .lg 模式：不需要清单（daemon 生成），忽略此处选择'
+      : (state.manifestPath
+        ? ('默认用本会话导出时的清单：' + state.manifestPath + '（可另选覆盖）')
+        : '未记住清单，请选择导出时生成的 .manifest.json（站点「下载原文」经 LG 翻译的 txt 也可直接选，会按站点格式自动对齐）');
+  };
+  txtInput.addEventListener('change', () => {
+    const f = txtInput.files && txtInput.files[0];
+    setPackMode(!!f && /.(epub|lg)$/i.test(f.name));
+  });
   // 操作行
   const opRow = mkRow();
   const verifyBtn = document.createElement('button'); verifyBtn.className = 'btn'; verifyBtn.textContent = '校验';
@@ -955,9 +1790,13 @@ function openLgImportPanel(card, bookKey) {
   const readbackBtn = document.createElement('button'); readbackBtn.className = 'btn ghost'; readbackBtn.textContent = '回读校验';
   opRow.append(verifyBtn, limitLabel, limitInput, applyBtn, readbackBtn);
   const report = document.createElement('div'); report.className = 'muted';
-  report.textContent = '选好文件后点「校验」：逐章核对行数/空行模式/源 sha1，再决定提交。站点「下载原文」经 LG 翻译的整本 txt（含 # 标题行）会自动识别并对齐。';
+  report.textContent = '选好文件后点「校验」：逐章核对行数/空行模式/源 sha1，再决定提交。站点「下载原文」经 LG 翻译的整本 txt（含 # 标题行）会自动识别并对齐。注意：提交会覆盖站点现有译文。';
   box.append(txtRow, mfRow, opRow, report);
   const uploadFile = async (file) => {
+    if (/.(epub|lg)$/i.test(file.name)) {
+      const r = await rawUpload(file);
+      return r.path;
+    }
     const text = await file.text();
     const r = await post('/lg/upload', { filename: file.name, content: text });
     return r.path;
@@ -965,12 +1804,19 @@ function openLgImportPanel(card, bookKey) {
   verifyBtn.addEventListener('click', async () => {
     try {
       const txtFile = txtInput.files && txtInput.files[0];
-      if (!txtFile) { toast('请先选择 LG 结果 txt', true); return; }
+      if (!txtFile) { toast('请先选择 LG 结果 txt 或 EPUB / .lg', true); return; }
       report.textContent = '上传并校验中…';
       state.txtPath = await uploadFile(txtFile);
       const mfFile = mfInput.files && mfInput.files[0];
-      if (mfFile) state.manifestPath = await uploadFile(mfFile);
-      const v = await post('/lg/verify', { bookKey, txtPath: state.txtPath, manifestPath: state.manifestPath || undefined });
+      if (mfFile && !state.isPack) state.manifestPath = await uploadFile(mfFile);
+      const v = await post('/lg/verify', { bookKey, txtPath: state.txtPath, manifestPath: state.isPack ? undefined : (state.manifestPath || undefined), allowBookMismatch: state.isPack && allowInput.checked });
+      // EPUB / .lg：daemon 会生成两份文件——导入用契约 txt（只含可提交章）+ 回读用全书清单（跳过章补站点现有译文）
+      if (state.isPack) {
+        if (v.txtPath) state.txtPath = v.txtPath;
+        if (v.manifestPath) state.manifestPath = v.manifestPath;
+        state.readbackTxtPath = v.readbackTxtPath || '';
+        state.readbackManifestPath = v.readbackManifestPath || '';
+      }
       if (v.globalError) {
         applyBtn.disabled = true;
         report.innerHTML = '<div class="bad">' + esc(v.globalError) + '</div>' +
@@ -979,11 +1825,27 @@ function openLgImportPanel(card, bookKey) {
         return;
       }
       const rows = (v.chapters || []).map((c) =>
-        '<div>' + (c.ok ? '<span class="ok">✓</span>' : '<span class="bad">✗</span>') + ' ' +
+        '<div>' + (c.ok ? '<span class="ok">✓</span>' : (c.status === 'fetch' ? '<span style="color:#8a5a00">⚠</span>' : '<span class="bad">✗</span>')) + ' ' +
         esc(c.title || c.chapterId) + '（' + c.count + ' 段）' + (c.ok ? '' : '：' + esc(c.reason)) + '</div>').join('');
-      const convNote = v.converted ? ('<div class="muted">↻ ' + esc(v.convertNote || '已识别站点导出格式并自动对齐') + '</div>') : '';
+      const convNote = v.converted ? ('<div class="muted">↻ ' + esc(v.convertNote || '已识别文件格式并自动对齐') + '</div>') : '';
+      const diag = v.diagnostics
+        ? (v.diagnostics.projectItems != null
+          ? ('<div class="muted">.lg 诊断：条目 ' + v.diagnostics.projectItems + ' / 已译 ' + v.diagnostics.projectProcessed +
+            (v.diagnostics.projectDuplicatedResolved ? '（复用同文 ' + v.diagnostics.projectDuplicatedResolved + '）' : '') +
+            ' · 站点 ' + v.diagnostics.siteChapters + ' 章 · 按' + esc(v.diagnostics.alignSource || '') + '对齐 · 无译文自动跳过 ' + ((v.diagnostics.missing || []).length) + ' 章' +
+            (v.diagnostics.readbackFilled ? ' · 回读补站点旧译 ' + v.diagnostics.readbackFilled + ' 章' : '') +
+            (v.diagnostics.readbackMarkers ? ' · 回读用缺失标记 ' + v.diagnostics.readbackMarkers + ' 章' : '') +
+            (v.cached ? '（本次命中转换缓存）' : '') + '</div>')
+          : ('<div class="muted">EPUB 诊断：条目 ' + v.diagnostics.epubItems + ' / 站点 ' + v.diagnostics.siteItems +
+            ' · 对齐 ' + v.diagnostics.paired + ' 章 · 保留站点旧译 ' + v.diagnostics.keptSiteTotal + ' 段 · 并段 ' + v.diagnostics.mergedTotal + ' 段' +
+            (v.cached ? '（本次命中转换缓存）' : '') + '</div>'))
+        : '';
       const authNote = v.needAuth ? '<div class="bad">凭据失效（401）：点「重新同步凭据」后再校验/提交</div>' : '';
-      report.innerHTML = convNote + authNote + '<div><b>校验：' + v.okCount + '/' + v.total + ' 章通过 · 疑似未翻 ' + v.untranslated + ' 行</b>（' + esc(v.note) + '）</div>' + rows;
+      const vConn = (v.fetchFailed || []).length;
+      const vMis = v.mismatchCount != null ? v.mismatchCount : Math.max(0, v.total - v.okCount - vConn);
+      report.innerHTML = convNote + diag + authNote + '<div><b>校验：' + v.okCount + '/' + v.total + ' 章通过 · 内容不符 ' + vMis +
+        (vConn ? ' · 连接失败 ' + vConn + (v.fetchRounds ? '（已重试 ' + v.fetchRounds + ' 轮）' : '') : '') +
+        ' · 疑似未翻 ' + v.untranslated + ' 行</b>（' + esc(v.note) + '）</div>' + rows;
       applyBtn.disabled = !(v.okCount > 0);
       toast('校验完成：' + v.okCount + '/' + v.total + ' 章通过');
     } catch (e) { report.textContent = '校验失败：' + e.message; applyBtn.disabled = true; }
@@ -1022,7 +1884,15 @@ function openLgImportPanel(card, bookKey) {
             const list = (s.results || []).map((x) =>
               '<div>' + (x.status === 'uploaded' ? '<span class="ok">✓</span>' : '<span class="bad">✗</span>') + ' ' +
               esc(x.title || x.chapterId) + (x.status === 'uploaded' ? '（' + x.count + ' 段）' : '：' + esc(x.error || '')) + '</div>').join('');
-            results = '<div>上传 ' + s.uploaded + ' · 失败 ' + s.failed + ' · 断点跳过 ' + (s.skipped || 0) + ' · 未过校验 ' + (s.total - s.ok) + ' · 疑似未翻 ' + s.untranslated + ' 行</div>' + list;
+            const connCount = ((s.fetchFailed && s.fetchFailed.count) || 0) + ((s.uploadFetchFailed && s.uploadFetchFailed.count) || 0);
+            const mismatch = s.mismatch != null ? s.mismatch : Math.max(0, (s.total - s.ok) - connCount);
+            // 连接失败的章单列（⚠）：原因写清是网络/代理问题，别和「内容不符」混在一张表里
+            const connRows = [
+              ...(((s.fetchFailed && s.fetchFailed.chapters) || [])),
+              ...(((s.uploadFetchFailed && s.uploadFetchFailed.chapters) || [])),
+            ].slice(0, 20).map((x) =>
+              '<div><span style="color:#8a5a00">⚠</span> ' + esc(x.title || x.chapterId) + '：' + esc(x.reason || x.error || '') + '</div>').join('');
+            results = '<div>上传 ' + s.uploaded + ' · 失败 ' + s.failed + ' · 断点跳过 ' + (s.skipped || 0) + ' · 内容不符 ' + mismatch + (connCount ? ' · 连接失败 ' + connCount : '') + ' · 疑似未翻 ' + s.untranslated + ' 行</div>' + connRows + list;
           }
           progressBox.innerHTML = '<div><b>' + head + '</b> ' + body + '</div>' + results;
           if (needAuth) {
@@ -1050,7 +1920,10 @@ function openLgImportPanel(card, bookKey) {
     } catch (e) { toast(e.message, true); applyBtn.disabled = false; }
   };
   applyBtn.addEventListener('click', () => { submitImport(); });
-  readbackBtn.addEventListener('click', () => openLgReadbackPanel(card, bookKey, { txtPath: state.txtPath, manifestPath: state.manifestPath }));
+  readbackBtn.addEventListener('click', () => openLgReadbackPanel(card, bookKey, {
+    txtPath: state.readbackTxtPath || state.txtPath,
+    manifestPath: state.readbackManifestPath || state.manifestPath,
+  }));
 }
 async function toggleProjectDetail(card) {
   const box = card.querySelector('.proj-detail');
@@ -1094,39 +1967,289 @@ async function toggleProjectDetail(card) {
   }));
 }
 
-// ---- 模型池行编辑（DOM API 构建；key 只回显掩码，留空 = 服务器按 id 沿用原 key） ----
-function workerRow(container, w) {
-  const row = document.createElement('div');
-  row.style.cssText = 'display:flex;gap:6px;align-items:center;margin:4px 0';
-  if (w && w.id) row.dataset.id = w.id;
-  const mkInput = (ph, val, minPx, isKey) => {
-    const inp = document.createElement('input');
-    inp.type = isKey ? 'password' : 'text';
-    inp.placeholder = ph;
-    if (!isKey && val != null) inp.value = val;
-    inp.style.cssText = 'flex:1 1 ' + minPx + 'px; min-width:0';
-    return inp;
+// ---- 端点卡片（设置页可编辑；key 只回显掩码，留空 = 服务器按 id 沿用原 key） ----
+// 所有控件靠 data-f 认身份，不用 children 下标——加控件不会串位。
+let POOL_PROFILES = [];
+// 端点池有未保存改动时，切到设置页不重新拉取（否则会冲掉正在编辑的卡片）
+let POOL_DIRTY = false;
+const profileById = (id) => POOL_PROFILES.find((p) => p.id === (id || '')) || POOL_PROFILES[0] || { id: '', label: '默认', fields: [], endpoint: '' };
+
+function workerCard(container, w) {
+  const init = w || {};
+  const card = document.createElement('div');
+  card.className = 'pool-card' + (init.off ? ' off' : '');
+  if (init.id) card.dataset.id = init.id;
+  const profileId = (init.profile && init.profile.id) || '';
+  const values = (init.profile && init.profile.values) || {};
+
+  const mkLabel = (text, control) => {
+    const lb = document.createElement('label');
+    if (text) { const sp = document.createElement('span'); sp.textContent = text; lb.appendChild(sp); }
+    lb.appendChild(control);
+    return lb;
   };
-  const ep = mkInput('https://127.0.0.1:8000/v1', w && w.endpoint, 260, false);
-  const md = mkInput('model 名', w && w.model, 130, false);
-  const ky = mkInput(w && w.key ? '保持 ' + w.key : '新 key', '', 90, true);
+  const mkSel = (f, items, value) => {
+    const s = document.createElement('select');
+    s.dataset.f = f;
+    for (const it of items) {
+      const op = document.createElement('option');
+      op.value = it.value;
+      op.textContent = it.label;
+      if (String(it.value) === String(value)) op.selected = true;
+      s.appendChild(op);
+    }
+    return s;
+  };
+  const mkInput = (f, ph, val, type) => {
+    const i = document.createElement('input');
+    i.type = type || 'text';
+    i.dataset.f = f;
+    i.placeholder = ph;
+    if (val != null) i.value = val;
+    return i;
+  };
+
+  // 标题行：显示名称(=id) + 启用 + 改名 + 删。标题显示 id 而不是模型：id 才是选择/停用的关联键，
+  // 也和站点 GPT 工作区的「显示名称」一致；新建时默认拿模型名当 id。
+  const isNew = !init.id;
+  const head = document.createElement('div');
+  head.className = 'pool-head';
+  const name = document.createElement('span');
+  name.className = 'pool-name';
+  name.textContent = init.id || init.model || '(未命名)';
+  const on = document.createElement('input');
+  on.type = 'checkbox';
+  on.dataset.f = 'on';
+  on.checked = !init.off;
+  const spacer = document.createElement('span');
+  spacer.className = 'pool-spacer';
+  const test = document.createElement('button');
+  test.className = 'btn ghost';
+  test.textContent = '测试';
+  test.title = '直发一次 ping（未保存/停用/池外的端点也能测，当前表单值即发即测）';
+  const rename = document.createElement('button');
+  rename.className = 'btn ghost';
+  rename.textContent = '改名';
+  rename.title = '显示名称是端点的关联键：改名会同步迁移停用状态与翻译/Agent/工作区选择';
+  rename.disabled = isNew;
+  rename.addEventListener('click', async () => {
+    const from = card.dataset.id;
+    if (!from) return;
+    if (POOL_DIRTY) { toast('端点池有未保存改动：先「保存端点池」再改名（改名会重载整池）', true); return; }
+    const input = prompt('显示名称（翻译/Agent/工作区的选择会跟着迁移）', from);
+    if (input == null) return;
+    const to = input.trim();
+    if (!to || to === from) return;
+    if (to.length > 200) { toast('名称最长 200 字', true); return; }
+    rename.disabled = true;
+    try {
+      await post('/settings/rename-worker', { from: from, to: to });
+      card.dataset.id = to;
+      name.textContent = to;
+      POOL_DIRTY = false;
+      toast('已改名：' + from + ' → ' + to + '（选择与停用态已迁移）');
+      loadSettings();
+    } catch (e) { toast(e.message, true); rename.disabled = false; }
+  });
   const del = document.createElement('button');
   del.className = 'btn danger';
-  del.style.cssText = 'flex:0 0 auto';
   del.textContent = '删';
-  del.addEventListener('click', () => row.remove());
-  row.append(ep, md, ky, del);
-  container.appendChild(row);
-}
-function collectWorkers(container) {
-  return Array.from(container.children).map((row, i) => ({
-    id: row.dataset.id || ('w' + i),
-    endpoint: row.children[0].value.trim(),
-    model: row.children[1].value.trim(),
-    key: row.children[2].value,
-  }));
+  del.addEventListener('click', () => { card.remove(); POOL_DIRTY = true; });
+  head.append(name, mkLabel('启用', on));
+  if (init.role) {
+    const role = document.createElement('span');
+    role.className = 'pool-badge';
+    role.textContent = init.role;
+    head.appendChild(role);
+  }
+  head.append(spacer, rename, test, del);
+  card.appendChild(head);
+
+  // 观测：协议 + 两个调度器的请求/失败/最近使用（控制台只读，端点池仍是唯一编辑处）
+  const stats = document.createElement('div');
+  stats.className = 'muted';
+  const fmtStats = (b) => (b
+    ? ('请求 ' + (b.requests || 0) + ' / 失败 ' + (b.failures || 0) + (b.lastAt ? ' / 最近 ' + new Date(b.lastAt).toLocaleTimeString() : '') + (b.coolingMs > 0 ? ' / 冷却 ' + Math.ceil(b.coolingMs / 1000) + 's' : ''))
+    : '未使用');
+  stats.textContent = '协议 ' + (init.protocol || '—') + ' · 翻译 ' + fmtStats(init.translate) + ' · Agent ' + fmtStats(init.agent);
+  card.appendChild(stats);
+  const testOut = document.createElement('div');
+  testOut.className = 'muted';
+  testOut.dataset.f = 'testOut';
+  card.appendChild(testOut);
+  test.addEventListener('click', async () => {
+    test.disabled = true;
+    testOut.textContent = '测试中…';
+    try {
+      // 未保存的新卡片：拿当前表单值内联直测（服务端不查池）；已保存的按 id 测
+      let r;
+      if (card.dataset.id) {
+        r = await post('/workspace/test-worker', { id: card.dataset.id });
+      } else {
+        const vals = {};
+        for (const el of Array.from(card.querySelectorAll('[data-f^="pvalue:"]'))) vals[el.dataset.f.slice(7)] = el.value;
+        r = await post('/workspace/test-worker', {
+          worker: {
+            id: '',
+            model: (card.querySelector('[data-f="model"]') || {}).value || '',
+            endpoint: (card.querySelector('[data-f="endpoint"]') || {}).value || '',
+            key: (card.querySelector('[data-f="key"]') || {}).value || '',
+            profile: { id: (card.querySelector('[data-f="profile"]') || {}).value || '', values: vals },
+          },
+        });
+      }
+      if (r.ok) testOut.innerHTML = '<span class="ok">通过</span> · ' + esc(r.model || '') + ' · ' + esc(r.protocol || '') + ' · ' + (Number(r.latencyMs) || 0) + 'ms · ' + esc(String(r.content || '').slice(0, 60));
+      else testOut.innerHTML = '<span class="bad">失败：' + esc(r.error || '未知错误') + '</span>';
+    } catch (e) {
+      testOut.innerHTML = '<span class="bad">失败：' + esc(e.message || '未知错误') + '</span>';
+    }
+    test.disabled = false;
+  });
+
+  // 字段行：接口格式 → 该格式露出的参数 → 并发 → 端点 → 模型 → key
+  const fields = document.createElement('div');
+  fields.className = 'pool-fields';
+  const profileSel = mkSel('profile', POOL_PROFILES.map((p) => ({ value: p.id, label: p.label })), profileId);
+  const extra = document.createElement('span');
+  extra.dataset.f = 'profileFields';
+  const conc = mkInput('concurrency', '', init.concurrency || 1, 'number');
+  conc.min = '1';
+  conc.max = '100';
+  conc.style.width = '64px';
+  conc.title = '仅记录；实际并发由下面的「翻译设置 / Agent 设置」决定';
+  const endpoint = mkInput('endpoint', profileById(profileId).endpoint || 'https://…', init.endpoint, 'text');
+  const model = mkInput('model', 'model 名', init.model, 'text');
+  const key = mkInput('key', init.key ? '保持 ' + init.key : '新 key', '', 'password');
+  const preserve = document.createElement('input');
+  preserve.type = 'checkbox';
+  preserve.dataset.f = 'preserve';
+  preserve.checked = Boolean(init.endpoint);
+  preserve.title = '勾上以后切换接口格式不会重写端点';
+  fields.append(mkLabel('接口格式', profileSel), extra, mkLabel('并发', conc), mkLabel('API端点', endpoint), mkLabel('模型', model), mkLabel('Key', key), mkLabel('保持端点', preserve));
+  card.appendChild(fields);
+
+  const paintExtra = () => {
+    const p = profileById(profileSel.value);
+    extra.innerHTML = '';
+    for (const f of (p.fields || [])) {
+      if (f.type !== 'select') continue;
+      const sel = mkSel('pvalue:' + f.key, f.options, values[f.key]);
+      if (f.key === 'thinking_format') sel.title = '自动识别按 API 端点与模型名选择；识别不准时可强制指定';
+      extra.appendChild(mkLabel(f.label, sel));
+    }
+    if (!endpoint.value.trim() && !preserve.checked) endpoint.value = p.endpoint || '';
+  };
+  profileSel.addEventListener('change', () => {
+    if (!preserve.checked) endpoint.value = profileById(profileSel.value).endpoint || '';
+    paintExtra();
+  });
+  endpoint.addEventListener('input', () => { preserve.checked = true; });
+  model.addEventListener('input', () => {
+    if (!isNew) return;
+    name.textContent = model.value || '(未命名)';   // 新建时 id 默认跟模型名走
+    card.dataset.id = model.value.trim();
+  });
+  on.addEventListener('change', () => { card.classList.toggle('off', !on.checked); POOL_DIRTY = true; });
+  card.addEventListener('input', () => { POOL_DIRTY = true; });
+  paintExtra();
+
+  container.appendChild(card);
+  return card;
 }
 
+function collectWorkers(container) {
+  return Array.from(container.children).map((card, i) => {
+    const get = (f) => card.querySelector('[data-f="' + f + '"]');
+    const psel = get('profile');
+    const vals = {};
+    for (const el of Array.from(card.querySelectorAll('[data-f^="pvalue:"]'))) {
+      vals[el.dataset.f.slice(7)] = el.value;
+    }
+    const onEl = get('on');
+    const modelEl = get('model');
+    const epEl = get('endpoint');
+    const keyEl = get('key');
+    const concEl = get('concurrency');
+    return {
+      id: card.dataset.id || ('w' + i),
+      model: modelEl ? modelEl.value.trim() : '',
+      endpoint: epEl ? epEl.value.trim() : '',
+      key: keyEl ? keyEl.value : '',
+      concurrency: Math.max(1, Math.min(100, parseInt(concEl ? concEl.value : '1', 10) || 1)),
+      profile: { id: psel ? psel.value : '', values: vals },
+      off: onEl ? !onEl.checked : false,
+    };
+  }).filter((w) => w.endpoint);
+}
+
+// 端点下拉：只列启用项；没有「自动」——必须选一个，空池则禁用
+function fillWorkerSelect(id, workers, selected) {
+  const el = $(id);
+  if (!el) return '';
+  const list = (workers || []).filter((w) => !w.off);
+  el.innerHTML = '';
+  if (list.length === 0) {
+    const o = document.createElement('option');
+    o.value = '';
+    o.textContent = '（端点池为空）';
+    el.appendChild(o);
+    el.disabled = true;
+    return '';
+  }
+  el.disabled = false;
+  list.forEach((w) => {
+    const o = document.createElement('option');
+    o.value = w.id;
+    o.textContent = w.model ? w.id + '（' + w.model + '）' : w.id;
+    el.appendChild(o);
+  });
+  const hit = list.some((w) => w.id === selected) ? selected : list[0].id;
+  el.value = hit;
+  return hit;
+}
+
+function wsFmtTime(ms) {
+  return ms ? new Date(Number(ms)).toLocaleString() : '—';
+}
+function renderAuthSettings(auth) {
+  if (!auth) return;
+  const auto = $('auth-auto');
+  if (auto) auto.checked = auth.autoRefresh !== false;
+  const user = $('auth-username');
+  if (user && document.activeElement !== user) user.value = auth.username || '';
+  const badge = $('auth-state-badge');
+  if (badge) {
+    badge.textContent = auth.configured ? '已配置' : '未配置';
+    badge.className = auth.configured ? 'ok' : 'bad';
+  }
+  const bits = [
+    auth.configured ? '已配置' : '未配置',
+    auth.passwordSet ? '密码已保存' : '密码未保存',
+    auth.tokenSet ? 'token 有效至 ' + wsFmtTime(auth.tokenExp) : '无 access token',
+    auth.tokenSource ? '来源 ' + auth.tokenSource : '',
+    auth.lastRefreshAt ? '上次刷新 ' + wsFmtTime(auth.lastRefreshAt) : '',
+    (auth.autoRefresh === false ? '自动续期已关' : '自动续期已开'),
+    auth.lastError ? '错误：' + auth.lastError : '',
+  ].filter(Boolean);
+  const info = $('auth-info');
+  if (info) info.textContent = bits.join(' · ');
+}
+function renderCrawlerSettings(cr) {
+  if (!cr) return;
+  const pathEl = $('crawler-path');
+  if (pathEl && document.activeElement !== pathEl) pathEl.value = cr.modulePath || '';
+  const tr = $('crawler-transport');
+  if (tr && cr.transport) tr.value = cr.transport;
+  const bits = [
+    cr.loaded ? '解析器已加载（' + ((cr.providers || []).length) + ' 源站）' : '解析器未加载',
+    '传输 ' + (cr.effectiveTransport || cr.transport || 'auto'),
+    cr.addonConnected ? 'Addon 已连接' + (cr.addonVersion ? ' v' + cr.addonVersion : '') : 'Addon 未连接（打开 n.novelia.cc 可启用浏览器通道）',
+    cr.loadedAt ? '加载于 ' + wsFmtTime(cr.loadedAt) : '',
+    cr.lastError ? '错误：' + cr.lastError : '',
+  ].filter(Boolean);
+  const info = $('crawler-info');
+  if (info) info.textContent = bits.join(' · ');
+}
 async function loadSettings() {
   try {
     const s = await api('/settings');
@@ -1157,8 +2280,11 @@ async function loadSettings() {
     const ls = (s.settings && s.settings.lastSync) || null;
     $('conn-info').textContent = '当前监听 127.0.0.1:' + (serve.port || 7331) + ' · ' +
       (ls ? '上次同步 ' + new Date(ls.at).toLocaleString() + ' · ' + (ls.origin || '?') + ' · ' + (ls.ua || '?') +
-        ' · ' + (ls.workersCount == null ? '?' : ls.workersCount) + ' 个翻译器' + (ls.mode ? ' · ' + (ls.mode === 'auto' ? '自动' : '手动') : '')
-        : '从未同步（站点页面点「Daemon 连接」，或开着页面等自动同步）');
+        ' · ' + (ls.workersCount != null
+          ? ls.workersCount + ' 个端点'
+          : (ls.lastWorkersCount != null ? '仅凭据（上次清单 ' + ls.lastWorkersCount + ' 个）' : '仅凭据（翻译器清单未推送）')) +
+        (ls.mode ? ' · ' + (ls.mode === 'auto' ? '自动' : '手动') : '')
+        : '从未同步（站点页面点「Daemon 连接」，或开着页面等自动同步；自动同步只刷新凭据，翻译器清单要手动同步）');
     const px = (s.settings && s.settings.proxy) || {};
     $('proxy-enable').checked = px.enabled === true;
     $('proxy-url').value = px.url || '';
@@ -1171,56 +2297,145 @@ async function loadSettings() {
     $('site-retries').value = site.retries == null ? 3 : site.retries;
     $('site-retries-info').textContent = '站点请求（抓原文/章节提交/术语表）传输层失败最多重试 ' + ($('site-retries').value) +
       ' 次——墙内走代理链路抖动大时可加档；整本抓取 167 章实测约 1/3 请求首发失败，3 次重试仍有零星章失败，8 次基本清零。';
+    renderAuthSettings(s.settings && s.settings.auth);
+    renderCrawlerSettings(s.settings && s.settings.crawler);
     const tx = (s.settings && s.settings.translate) || {};
     $('tx-ctx-before').value = tx.contextBefore == null ? 0 : tx.contextBefore;
     $('tx-ctx-after').value = tx.contextAfter == null ? 0 : tx.contextAfter;
     $('tx-ctx-info').textContent = (Number($('tx-ctx-before').value) > 0 || Number($('tx-ctx-after').value) > 0)
       ? '当前：上文 ' + ($('tx-ctx-before').value) + ' 行 / 下文 ' + ($('tx-ctx-after').value) + ' 行（0 = 关闭）。开启后段缓存键随上下文变化，已缓存的段会重译一次；上下文计入「提示词上限」，触上限就调大上限或减行数。'
       : '当前：关闭（0 行）。填 0 = 关闭（与旧行为逐字一致）。上文照 LinguaGacha 的「句末标点门槛」语义：从上一段末尾往前收以句末标点结尾的连续行，遇到不达标的行就停——所以有时一行都不带；下文是对称设计（LG 没有）。上下文行本身不会被翻译，只作语境提示。';
+    const pool = s.settings.workers || [];
+    const enabledCount = pool.filter((w) => !w.off).length;
+    const offCount = pool.length - enabledCount;
+    const sel = (s.settings && s.settings.selection) || {};
+    const trId = fillWorkerSelect('llm-worker', pool, llm.workerId || sel.translate || '');
+    const agId = fillWorkerSelect('ag-worker', pool, agLlm.workerId || sel.agent || '');
     $('cred').textContent = 'token：' + (s.settings.tokenSet ? '已同步' : '未同步') +
-      ' · 翻译池 ' + ((s.settings.workers || []).length) + ' 个 · 助手池 ' +
-      ((agent.workers || []).length > 0 ? (agent.workers.length + ' 个（显式）') : '跟随翻译池') +
+      ' · 端点池 ' + pool.length + ' 个（启用 ' + enabledCount +
+      (offCount ? ' / 停用 ' + offCount : '') + '）' +
+      ' · 翻译：' + (trId || '—') + ' · Agent：' + (agId || '—') +
       (s.settings.authRequest ? ' · 等待站点推送' : '');
     LAST_SYNC_AT = (ls && ls.at) || 0;   // 「从站点同步」按钮用它判断推送是否到达
-    const tlBox = $('pool-tl');
-    const agBox = $('pool-ag');
-    tlBox.innerHTML = '';
-    agBox.innerHTML = '';
-    const tl = s.settings.workers || [];
-    tl.forEach((w) => workerRow(tlBox, w));
-    if (tl.length === 0) workerRow(tlBox, null);
-    (agent.workers || []).forEach((w) => workerRow(agBox, w));
+
+    POOL_PROFILES = s.settings.workerProfiles || [];
+    const bp = $('bulk-profile');
+    const keepBulk = bp.value;
+    bp.innerHTML = '';
+    POOL_PROFILES.forEach((p) => {
+      const o = document.createElement('option');
+      o.value = p.id;
+      o.textContent = p.label;
+      bp.appendChild(o);
+    });
+    if (POOL_PROFILES.some((p) => p.id === keepBulk)) bp.value = keepBulk;
+    if (!$('bulk-endpoint').value.trim()) $('bulk-endpoint').placeholder = profileById(bp.value).endpoint || '';
+
+    const listBox = $('pool-list');
+    listBox.innerHTML = '';
+    pool.forEach((w) => {
+      const isTr = w.id === sel.translate;
+      const isAg = w.id === sel.agent;
+      const isWs = w.id === sel.workspaceOverride;
+      const role = w.off ? '' : (isTr && isAg ? '翻译 + Agent' : (isTr ? '翻译端点' : (isAg ? 'Agent 端点' : (isWs ? '工作区端点' : ''))));
+      workerCard(listBox, { ...w, role: role });
+    });
+    POOL_DIRTY = false;
+    // 空池不塞占位卡（会被误当成一个端点保存）：提示单独一个元素，要新建点上面的按钮
+    $('pool-empty').style.display = pool.length === 0 ? '' : 'none';
   } catch (e) { toast(e.message, true); }
 }
-$('tl-add').addEventListener('click', () => workerRow($('pool-tl'), null));
-$('ag-add').addEventListener('click', () => workerRow($('pool-ag'), null));
-$('tl-save').addEventListener('click', async () => {
-  try { await post('/settings', { workers: collectWorkers($('pool-tl')) }); toast('翻译池已保存并生效'); loadSettings(); }
-  catch (e) { toast(e.message, true); }
+$('pool-add').addEventListener('click', () => {
+  $('pool-empty').style.display = 'none';
+  workerCard($('pool-list'), null);
+  POOL_DIRTY = true;
 });
-$('ag-save').addEventListener('click', async () => {
-  try { await post('/settings', { agent: { workers: collectWorkers($('pool-ag')) } }); toast('助手池已保存并生效'); loadSettings(); }
-  catch (e) { toast(e.message, true); }
+$('bulk-profile').addEventListener('change', () => {
+  if (!$('bulk-endpoint').value.trim()) $('bulk-endpoint').value = profileById($('bulk-profile').value).endpoint || '';
 });
-$('ag-clear').addEventListener('click', async () => {
-  try { await post('/settings', { agent: { workers: [] } }); toast('助手池已清空：跟随翻译池'); loadSettings(); }
-  catch (e) { toast(e.message, true); }
+$('bulk-endpoint').addEventListener('input', (e) => { if (e.target.value.trim()) $('bulk-hint').textContent = '端点已手工指定，生成后不会随接口格式变化'; });
+$('pool-bulk-add').addEventListener('click', async () => {
+  $('pool-empty').style.display = 'none';
+  const pid = $('bulk-profile').value;
+  const endpoint = $('bulk-endpoint').value.trim() || profileById(pid).endpoint || '';
+  // 注意：UI_HTML 是模板字面量，正则里的 \/ 会被吃掉变除法 —— 这里一律用字符串判断
+  if (!endpoint.startsWith('http://') && !endpoint.startsWith('https://')) { toast('API端点不合法'); return; }
+  const models = $('bulk-models').value.split('\\n').map((s) => s.trim()).filter(Boolean);
+  const keys = $('bulk-keys').value.split('\\n').map((s) => s.trim()).filter(Boolean);
+  if (!models.length) { toast('请至少输入一个模型'); return; }
+  if (new Set(models).size !== models.length) { toast('存在重复的模型名'); return; }
+  if (!keys.length) { toast('请至少输入一个 Key'); return; }
+  if (new Set(keys).size !== keys.length) { toast('存在重复的 Key'); return; }
+  const used = new Set(Array.from($('pool-list').children).map((c) => c.dataset.id || ''));
+  const created = [];
+  let n = 0;
+  for (const model of models) {
+    for (const key of keys) {
+      let id = model;
+      let suffix = 2;
+      while (used.has(id)) id = model + ' (' + suffix++ + ')';
+      used.add(id);
+      const card = workerCard($('pool-list'), { id, model, endpoint, key, profile: { id: pid, values: {} }, off: false, concurrency: 1 });
+      const ki = card.querySelector('[data-f="key"]');
+      if (ki) ki.value = key;   // 明文只在页面内存里；保存后服务器换回掩码
+      created.push(card);
+      n += 1;
+    }
+  }
+  $('bulk-hint').textContent = '已生成 ' + n + ' 个（自动测试中…），记得点「保存端点池」';
+  POOL_DIRTY = true;
+  toast('已添加 ' + n + ' 个端点，正在逐个测试');
+  // 生成后逐个直发一次（用表单值内联测，不要求先保存），结果写在各自卡片的测试行
+  let okCount = 0;
+  for (const card of created) {
+    const btn = Array.from(card.querySelectorAll('button')).find((b) => b.textContent === '测试');
+    if (!btn) continue;
+    btn.click();
+    const settled = await new Promise((res) => {
+      let waited = 0;
+      const timer = setInterval(() => {
+        const out = card.querySelector('[data-f="testOut"]');
+        const text = out ? out.textContent : '';
+        if (text.indexOf('通过') === 0 || text.indexOf('失败：') === 0 || waited > 20000) {
+          clearInterval(timer);
+          res(text.indexOf('通过') === 0);
+        }
+        waited += 100;
+      }, 100);
+    });
+    if (settled) okCount += 1;
+  }
+  $('bulk-hint').textContent = '已生成 ' + n + ' 个，测试通过 ' + okCount + ' / ' + n + '；记得点「保存端点池」';
+});
+$('pool-save').addEventListener('click', async () => {
+  try {
+    const list = collectWorkers($('pool-list'));
+    // 整池保存：每一行都提交 true/false，重新勾选「启用」才能清掉旧的停用状态
+    const off = {};
+    for (const w of list) off[w.id] = w.off === true;
+    await post('/settings', { workers: list, workerOff: off });
+    POOL_DIRTY = false;
+    toast('端点池已保存并生效');
+    loadSettings();
+  } catch (e) { toast(e.message, true); }
 });
 $('ag-llm-save').addEventListener('click', async () => {
   try {
     await post('/settings', { agent: { llm: {
+      workerId: $('ag-worker').value,
       maxInFlight: Math.max(0, Math.floor(Number($('ag-max').value) || 0)),
       rpm: Number($('ag-rpm').value) || 0,
       transportRetries: Number($('ag-retries').value) || 0,
       maxPromptChars: Number($('ag-prompt').value) || 12000,
       strictPrompt: $('ag-strict').checked,
     } } });
-    toast('助手池调度已保存并生效'); loadSettings();
+    toast('Agent 设置已保存并生效'); loadSettings();
   } catch (e) { toast(e.message, true); }
 });
 $('settings-save').addEventListener('click', async () => {
   try {
     await post('/settings', { llm: {
+      workerId: $('llm-worker').value,
       maxInFlight: Math.max(0, Math.floor(Number($('llm-max').value) || 0)),
       rpm: Number($('llm-rpm').value) || 0,
       transportRetries: Number($('llm-retries').value) || 0,
@@ -1272,6 +2487,57 @@ $('site-retries-save').addEventListener('click', async () => {
     toast('站点请求重试次数已保存（' + n + ' 次，立即生效）'); loadSettings();
   } catch (e) { toast(e.message, true); }
 });
+// 自动续期开关：勾选/取消立即保存（不必再点「保存并登录」）
+$('auth-auto').addEventListener('change', async () => {
+  const on = $('auth-auto').checked;
+  try {
+    await post('/auth/config', { autoRefresh: on });
+    toast('自动续期已' + (on ? '开启' : '关闭'));
+  } catch (e) { toast(e.message, true); }
+  loadSettings();
+});
+$('auth-login').addEventListener('click', async () => {
+  try {
+    const username = $('auth-username').value.trim();
+    const password = $('auth-password').value;
+    const r = await post('/auth/login', { username, password, autoRefresh: $('auth-auto').checked });
+    $('auth-password').value = '';
+    toast('登录成功 · token 有效至 ' + wsFmtTime(r.tokenExp));
+    loadSettings();
+  } catch (e) { toast(e.message, true); loadSettings(); }
+});
+$('auth-refresh').addEventListener('click', async () => {
+  try {
+    const r = await post('/auth/refresh', {});
+    toast('已刷新 · token 有效至 ' + wsFmtTime(r.tokenExp));
+    loadSettings();
+  } catch (e) { toast(e.message, true); loadSettings(); }
+});
+$('auth-clear').addEventListener('click', async () => {
+  try {
+    await post('/auth/clear', {});
+    $('auth-password').value = '';
+    toast('已清除用户名/密码/refresh token（access token 未动）');
+    loadSettings();
+  } catch (e) { toast(e.message, true); }
+});
+$('crawler-save').addEventListener('click', async () => {
+  try {
+    const r = await post('/crawler/config', {
+      modulePath: $('crawler-path').value.trim(),
+      transport: $('crawler-transport').value,
+    });
+    toast(r.crawler && r.crawler.loaded ? '爬虫已加载（' + (r.crawler.providers || []).length + ' 源站）' : '配置已保存，但爬虫未加载');
+    loadSettings();
+  } catch (e) { toast(e.message, true); loadSettings(); }
+});
+$('crawler-reload').addEventListener('click', async () => {
+  try {
+    const r = await post('/crawler/reload', {});
+    toast(r.crawler && r.crawler.loaded ? '爬虫已重新加载' : '重新加载完成（仍未加载）');
+    loadSettings();
+  } catch (e) { toast(e.message, true); loadSettings(); }
+});
 $('tx-ctx-save').addEventListener('click', async () => {
   try {
     const clamp = (el) => Math.max(0, Math.min(20, Math.floor(Number(el.value) || 0)));
@@ -1282,6 +2548,12 @@ $('tx-ctx-save').addEventListener('click', async () => {
   } catch (e) { toast(e.message, true); }
 });
 $('token-sync').addEventListener('click', () => requestTokenSync({ btn: $('token-sync'), hint: $('token-sync-hint') }));
+$('pool-import-workers').addEventListener('click', () => requestTokenSync({
+  btn: $('pool-import-workers'),
+  hint: $('pool-import-hint'),
+  label: '从站点导入翻译器',
+  withWorkers: true,
+}));
 $('proxy-save').addEventListener('click', async () => {
   try {
     await post('/settings', { proxy: {
@@ -1394,6 +2666,156 @@ $('job-run').addEventListener('click', async () => {
     const r = await post('/run', body);
     toast('已入队 #' + r.id); refresh();
   } catch (e) { toast(e.message, true); }
+});
+
+// GPT 工作区按钮（轮询由导航切换控制；手动同步只置位，等油猴推快照）
+$('ws-start-a').addEventListener('click', function () { wsAction('start', '', { lane: 0 }); });
+$('ws-pause-a').addEventListener('click', function () { wsAction('pause', '', { lane: 0 }); });
+$('ws-stop-after-a').addEventListener('click', function () { wsAction('stop-after-book', '', { lane: 0 }); });
+$('ws-start-b').addEventListener('click', function () { wsAction('start', '', { lane: 1 }); });
+$('ws-pause-b').addEventListener('click', function () { wsAction('pause', '', { lane: 1 }); });
+$('ws-stop-after-b').addEventListener('click', function () { wsAction('stop-after-book', '', { lane: 1 }); });
+$('ws-retry-all').addEventListener('click', function (ev) { wsAction('retry-all', '', { top: !!(ev.ctrlKey || ev.metaKey) }); });
+$('ws-clear-done').addEventListener('click', function () { wsAction('clear-done'); });
+$('ws-reimport').addEventListener('click', function () { wsAction('reimport'); });
+$('ws-revive-tombstones').addEventListener('click', async function () {
+  try {
+    const r = await post('/workspace/control', { action: 'revive-tombstones' });
+    const res = r.result || {};
+    if (res.revived) {
+      toast('已把 ' + res.revived + ' 条墓碑任务恢复为待处理（保留进度' + (res.kept ? '，保留 ' + res.kept + ' 条不动' : '') + '）');
+    } else {
+      toast('没有需要恢复的墓碑任务');
+    }
+  } catch (e) { toast(e.message, true); }
+});
+$('ws-sync').addEventListener('click', function () { wsManualSync(''); });
+$('ws-fetch-new').addEventListener('click', function () { wsManualSync('additive'); });
+$('ws-sync-done').addEventListener('click', function () { wsManualSync('doneSync'); });
+$('ws-config-save').addEventListener('click', wsSaveConfig);
+$('ws-worker').addEventListener('change', async function () {
+  try {
+    const workerId = $('ws-worker').value;
+    const r = await post('/workspace/config', { workerId: workerId });
+    if (r.config && WS) WS.config = r.config;
+    toast(workerId ? ('端点 1 已切换：' + workerId + '（下一个任务生效）') : '端点 1 已改为跟随翻译设置');
+    wsRefresh();
+  } catch (e) { toast(e.message, true); }
+});
+$('ws-worker2').addEventListener('change', async function () {
+  try {
+    const secondaryWorkerId = $('ws-worker2').value;
+    const r = await post('/workspace/config', { secondaryWorkerId: secondaryWorkerId });
+    if (r.config && WS) WS.config = r.config;
+    if (r.llmAdjusted) {
+      toast('端点 2 已启用：' + secondaryWorkerId + '；已把设置页「并发上限」从 ' + r.llmAdjusted.from + ' 调到 ' + r.llmAdjusted.to + '（两个任务各要一个在途请求）');
+    } else {
+      toast(secondaryWorkerId ? ('端点 2 已启用：' + secondaryWorkerId + '（与端点 1 各跑一个任务，下一个任务生效）') : '端点 2 已关闭（只跑端点 1）');
+    }
+    wsRefresh();
+  } catch (e) { toast(e.message, true); }
+});
+$('ws-queue').addEventListener('click', function (ev) {
+  const btn = ev.target && ev.target.closest ? ev.target.closest('button[data-ws-act]') : null;
+  if (!btn) return;
+  const top = !!(ev.ctrlKey || ev.metaKey);
+  wsAction(btn.dataset.wsAct, btn.dataset.task, { top: top });
+});
+// 拖拽排序：原生 HTML5 DnD，不引依赖
+$('ws-queue').addEventListener('dragstart', function (ev) {
+  const handle = ev.target && ev.target.closest ? ev.target.closest('[data-ws-drag]') : null;
+  if (!handle) return;
+  WS_DRAG_TASK = handle.dataset.wsDrag;
+  if (ev.dataTransfer) {
+    ev.dataTransfer.effectAllowed = 'move';
+    try { ev.dataTransfer.setData('text/plain', WS_DRAG_TASK); } catch (e) { /* 某些浏览器只认 effectAllowed */ }
+  }
+});
+$('ws-queue').addEventListener('dragover', function (ev) {
+  if (!WS_DRAG_TASK) return;
+  const row = ev.target && ev.target.closest ? ev.target.closest('tr[data-ws-task]') : null;
+  if (!row) return;
+  ev.preventDefault();
+  if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move';
+  const olds = $('ws-queue').querySelectorAll('tr.ws-drop');
+  olds.forEach(function (el) { el.classList.remove('ws-drop'); });
+  row.classList.add('ws-drop');
+});
+$('ws-queue').addEventListener('dragleave', function (ev) {
+  const row = ev.target && ev.target.closest ? ev.target.closest('tr[data-ws-task]') : null;
+  if (row) row.classList.remove('ws-drop');
+});
+$('ws-queue').addEventListener('drop', function (ev) {
+  if (!WS_DRAG_TASK) return;
+  const row = ev.target && ev.target.closest ? ev.target.closest('tr[data-ws-task]') : null;
+  if (!row) return;
+  ev.preventDefault();
+  const target = row.dataset.wsTask;
+  const rect = row.getBoundingClientRect();
+  const after = (ev.clientY - rect.top) > (rect.height / 2);
+  const drag = WS_DRAG_TASK;
+  WS_DRAG_TASK = '';
+  const olds = $('ws-queue').querySelectorAll('tr.ws-drop');
+  olds.forEach(function (el) { el.classList.remove('ws-drop'); });
+  wsDropReorder(drag, target, after);
+});
+$('ws-queue').addEventListener('dragend', function () {
+  WS_DRAG_TASK = '';
+  const olds = $('ws-queue').querySelectorAll('tr.ws-drop');
+  olds.forEach(function (el) { el.classList.remove('ws-drop'); });
+});
+$('ws-queue-filter').addEventListener('change', function () {
+  WS_QUEUE_SIG = '';
+  if (WS) renderWsQueue(WS);
+});
+$('ws-clear-queue').addEventListener('click', function () { wsAction('clear-queue'); });
+$('ws-clear-records').addEventListener('click', function () { wsAction('clear-records'); });
+$('ws-add-submit').addEventListener('click', async function () {
+  const raw = ($('ws-add-tasks') && $('ws-add-tasks').value) || '';
+  const common = (($('ws-add-desc') && $('ws-add-desc').value) || '').trim();
+  const lines = raw.split(String.fromCharCode(10));
+  const tasks = [];
+  for (const line of lines) {
+    const text = line.trim();
+    if (!text) continue;
+    const at = text.indexOf(' | ');
+    const task = at >= 0 ? text.slice(0, at).trim() : text;
+    const description = at >= 0 ? text.slice(at + 3).trim() : common;
+    if (task) tasks.push({ task: task, description: description });
+  }
+  if (tasks.length === 0) { toast('填一个任务串（每行一个）', true); return; }
+  try {
+    const r = await post('/workspace/control', { action: 'add', tasks: tasks, top: $('ws-add-top').checked, source: 'console' });
+    const result = r.result || {};
+    const unsupported = Array.isArray(result.unsupported) ? result.unsupported : [];
+    const info = $('ws-add-info');
+    if (info) info.textContent = '新增 ' + (result.added || 0) + ' / 已存在 ' + (result.existing || 0) + ' / 跳过 ' + unsupported.length;
+    if (unsupported.length > 0) {
+      toast('部分任务不可执行：' + unsupported.slice(0, 2).map(function (x) { return x.task + '（' + x.reason + '）'; }).join('；'), true);
+    } else {
+      toast('已加入 daemon 队列：新增 ' + (result.added || 0) + '，已存在 ' + (result.existing || 0));
+      $('ws-add-tasks').value = '';
+    }
+    if (r.state) { WS = r.state; renderWorkspace(r.state); } else { wsRefresh(); }
+  } catch (e) { toast(e.message, true); }
+});
+$('ws-clear-dead-locks').addEventListener('click', function () { wsAction('clear-dead-locks'); });
+$('ws-locks').addEventListener('click', function (ev) {
+  const btn = ev.target && ev.target.closest ? ev.target.closest('button[data-ws-act]') : null;
+  if (!btn) return;
+  const force = btn.dataset.force === '1';
+  if (force && !confirm('强制清理存活进程持有的书锁？可能造成同一本书被两个运行器同时改写。')) return;
+  wsAction(btn.dataset.wsAct, btn.dataset.task, { force: force });
+});
+$('ws-job-log').addEventListener('click', function (ev) {
+  const btn = ev.target && ev.target.closest ? ev.target.closest('button[data-ws-act]') : null;
+  if (!btn) return;
+  wsAction(btn.dataset.wsAct, btn.dataset.task);
+});
+$('ws-ops-info').addEventListener('click', function (ev) {
+  const btn = ev.target && ev.target.closest ? ev.target.closest('button[data-ws-act]') : null;
+  if (!btn) return;
+  wsAction(btn.dataset.wsAct, btn.dataset.task);
 });
 
 // ---------------- 助手（Agent） ----------------
@@ -1912,6 +3334,270 @@ setInterval(function () {
   const active = document.getElementById('tab-agent').classList.contains('active');
   if (active && AGENT.session && !AGENT.polling) agentRefresh();
 }, 4000);
+
+// ---------------- 审校队列（Agent 提案 → 人审 → 应用；站点写入只发生在 apply） ----------------
+// 全量渲染 + 签名跳过（与工作区队列同款）：一次拉 limit=1000，签名没变就不重建。
+let RV_ROWS = [];
+let RV_SELECTED = new Set();
+let RV_SIG = '';
+let RV_CURRENT = 0;        // 详情面板当前审校项 id
+let RV_APPLY_STAGE = null; // { ids, force } 二次确认用
+const RV_FILTER_KEY = 'ntr-daemon-review-filter';
+const rvStateLabel = { pending: '待审', applied: '已应用', rejected: '已驳回', stale: '失效', failed: '失败', superseded: '被取代' };
+const rvBadgeClass = (s) => (s === 'applied' ? 'ok' : (s === 'failed' || s === 'stale' ? 'bad' : ''));
+const rvTime = (t) => t ? new Date(t).toLocaleString() : '—';
+const rvRestoreFilter = () => {
+  try {
+    const f = JSON.parse(localStorage.getItem(RV_FILTER_KEY) || '{}');
+    if (f.book !== undefined) $('rv-book').value = f.book;
+    if (f.state !== undefined) $('rv-state').value = f.state;
+    if (f.source !== undefined) $('rv-source').value = f.source;
+  } catch (e) { }
+};
+const rvSaveFilter = () => {
+  try { localStorage.setItem(RV_FILTER_KEY, JSON.stringify({ book: $('rv-book').value, state: $('rv-state').value, source: $('rv-source').value })); } catch (e) { }
+};
+const rvFilterQuery = () => {
+  const p = new URLSearchParams();
+  const book = $('rv-book').value, state = $('rv-state').value, source = $('rv-source').value, q = $('rv-q').value.trim();
+  if (book) p.set('book', book);
+  p.set('state', state || 'pending');
+  if (source) p.set('source', source);
+  if (q) p.set('q', q);
+  p.set('limit', '1000');
+  return p.toString();
+};
+function rvSignature(data) {
+  let sig = rvFilterQuery() + '|' + (data.rows || []).length + '|' + (data.hasMore ? 1 : 0) + '|';
+  for (const r of data.rows || []) {
+    sig += r.id + ':' + r.state + ':' + r.newText + ':' + r.error + ':' + r.chapterId + ':' + r.lineNo + '|';
+  }
+  return sig;
+}
+function rvRender(data) {
+  const sig = rvSignature(data);
+  if (sig === RV_SIG) { rvUpdateApplyCount(); return; }
+  RV_SIG = sig;
+  RV_ROWS = data.rows || [];
+  // 清掉已不在本次结果里的选中项
+  const live = new Set(RV_ROWS.map((r) => r.id));
+  RV_SELECTED = new Set([...RV_SELECTED].filter((id) => live.has(id)));
+  const tbody = $('rv-tbody');
+  tbody.innerHTML = RV_ROWS.map(function (r) {
+    const sel = RV_SELECTED.has(r.id) ? ' checked' : '';
+    const cur = r.id === RV_CURRENT ? ' class="rv-current"' : '';
+    return '<tr' + cur + ' data-rv="' + r.id + '">' +
+      '<td><input type="checkbox" data-rv-check="' + r.id + '"' + sel + '></td>' +
+      '<td title="' + esc(r.bookKey) + '">' + esc(String(r.bookKey).split('/').pop() || r.bookKey) + '</td>' +
+      '<td title="' + esc(r.chapterId) + '">' + esc(r.chapterId) + '</td>' +
+      '<td>' + r.lineNo + '</td>' +
+      '<td title="' + esc(r.oldText) + '">' + esc(r.oldText) + '</td>' +
+      '<td title="' + esc(r.newText) + '">' + esc(r.newText) + '</td>' +
+      '<td>' + esc(r.source) + '</td>' +
+      '<td><span class="ws-badge ' + rvBadgeClass(r.state) + '">' + (rvStateLabel[r.state] || esc(r.state)) + '</span></td>' +
+      '<td>' + rvTime(r.createdAt) + '</td></tr>';
+  }).join('') || '<tr><td colspan="9"><span class="muted">当前筛选下没有审校项。</span></td></tr>';
+  const sum = data.summary || {};
+  $('rv-info').textContent = '显示 ' + RV_ROWS.length + ' 条 / 本次筛选共 ' + (data.total != null ? data.total : RV_ROWS.length) +
+    ' 条 · 待审 ' + (sum.pending || 0) + ' / 已应用 ' + (sum.applied || 0) + ' / 失效 ' + (sum.stale || 0) + ' / 失败 ' + (sum.failed || 0);
+  const more = $('rv-more');
+  if (data.hasMore) { more.style.display = 'block'; more.textContent = '仅显示前 1000 条，请收窄筛选（书 / 状态 / 关键词）；不做分页以免漏看。'; }
+  else { more.style.display = 'none'; more.textContent = ''; }
+  // 书下拉（保持已选值）：来源优先用 /status 的登记书，补上本次结果里出现的 bookKey，
+  // 这样即使 /status 还没返回（深链直接切页）也能筛这本书。
+  const bsel = $('rv-book');
+  const curBook = bsel.value;
+  const known = new Set([...bsel.options].map((o) => o.value).filter(Boolean));
+  const titles = {};
+  for (const b of (STATE.books || [])) titles[b.key] = b.title || b.key;
+  const keys = new Set(Object.keys(titles));
+  for (const r of RV_ROWS) keys.add(r.bookKey);
+  for (const key of keys) {
+    if (!key || known.has(key)) continue;
+    const o = document.createElement('option');
+    o.value = key; o.textContent = titles[key] || key;
+    bsel.appendChild(o);
+  }
+  if (curBook) bsel.value = curBook;
+  // 勾选与点行事件
+  document.querySelectorAll('#rv-tbody [data-rv-check]').forEach(function (cb) {
+    cb.addEventListener('change', function () {
+      const id = Number(cb.dataset.rvCheck);
+      if (cb.checked) RV_SELECTED.add(id); else RV_SELECTED.delete(id);
+      rvUpdateApplyCount();
+    });
+  });
+  document.querySelectorAll('#rv-tbody tr[data-rv]').forEach(function (tr) {
+    tr.addEventListener('click', function (ev) {
+      if (ev.target && ev.target.tagName === 'INPUT') return;
+      rvOpenDetail(Number(tr.dataset.rv));
+    });
+  });
+  rvUpdateApplyCount();
+  rvUpdateBadge(data.summary || {});
+}
+function rvUpdateApplyCount() {
+  const btn = $('rv-apply');
+  const pendingIds = RV_ROWS.filter((r) => r.state === 'pending' && RV_SELECTED.has(r.id)).map((r) => r.id);
+  btn.textContent = '应用选中（' + pendingIds.length + '）';
+  btn.disabled = pendingIds.length === 0;
+  return pendingIds;
+}
+function rvUpdateBadge(summary) {
+  const el = $('review-badge');
+  const n = Number(summary.pending) || 0;
+  if (n > 0) { el.style.display = ''; el.textContent = String(n); el.className = 'ws-badge ok rv-badge-count'; }
+  else { el.style.display = 'none'; el.textContent = ''; }
+}
+async function rvRefresh(force) {
+  try {
+    const data = await api('/reviews?' + rvFilterQuery());
+    if (force) RV_SIG = '';
+    rvRender(data);
+    rvSaveFilter();
+  } catch (e) { toast('审校列表加载失败：' + e.message, true); }
+}
+async function rvOpenDetail(id) {
+  RV_CURRENT = id;
+  const row = RV_ROWS.find((r) => r.id === id);
+  const box = $('rv-detail');
+  if (!row) { box.innerHTML = ''; return; }
+  box.innerHTML = '<div class="rv-detail"><h3>审校 #' + id + ' · ' + esc(row.bookKey) + ' / ' + esc(row.chapterId) + ' / 第 ' + row.lineNo + ' 行 · <span class="ws-badge ' + rvBadgeClass(row.state) + '">' + (rvStateLabel[row.state] || row.state) + '</span></h3>' +
+    '<div class="muted" id="rv-ctx-hint">加载上下文…</div><div id="rv-ctx"></div>' +
+    '<div style="margin-top:6px"><label>建议译文（可改，仅待审项可保存）<br><textarea id="rv-edit-text" rows="3">' + esc(row.newText) + '</textarea></label></div>' +
+    '<div style="display:flex;gap:6px;margin-top:6px;flex-wrap:wrap">' +
+    '<button class="btn primary" id="rv-save">保存修改</button>' +
+    '<button class="btn" id="rv-one-reject">驳回这一条</button>' +
+    '<button class="btn" id="rv-one-apply">应用这一条</button>' +
+    '<button class="btn ghost" id="rv-close">关闭</button></div>' +
+    (row.error ? '<div class="muted bad" style="margin-top:6px">上次结果：' + esc(row.error) + '</div>' : '') +
+    '<div id="rv-one-result" class="muted" style="margin-top:6px"></div></div>';
+  $('rv-save').disabled = row.state !== 'pending';
+  $('rv-one-reject').disabled = row.state !== 'pending';
+  $('rv-one-apply').disabled = row.state !== 'pending';
+  $('rv-close').addEventListener('click', function () { RV_CURRENT = 0; box.innerHTML = ''; RV_SIG = ''; rvRefresh(false); });
+  $('rv-save').addEventListener('click', async function () {
+    try { await post('/reviews/edit', { id: id, text: $('rv-edit-text').value }); toast('已保存'); RV_SIG = ''; rvRefresh(false); }
+    catch (e) { toast(e.message, true); }
+  });
+  $('rv-one-reject').addEventListener('click', async function () {
+    try { await rvDecide([id], 'reject'); RV_CURRENT = 0; box.innerHTML = ''; RV_SIG = ''; rvRefresh(false); }
+    catch (e) { toast(e.message, true); }
+  });
+  $('rv-one-apply').addEventListener('click', function () { rvShowApply([id], false); });
+  // 上下文：按行拉前后 3 行
+  try {
+    const c = await api('/reviews/context?id=' + id + '&radius=3');
+    $('rv-ctx-hint').textContent = '上下文（原文 / 站点当前译文，第 ' + c.line + ' 行高亮，共 ' + c.total + ' 段）：';
+    $('rv-ctx').innerHTML = '<table class="rv-ctx">' + (c.rows || []).map(function (r) {
+      return '<tr class="' + (r.current ? 'rv-hit' : '') + '"><td>' + r.n + '</td><td class="jp">' + esc(r.jp) + '</td><td>' + esc(r.zh) + '</td></tr>';
+    }).join('') + '</table>';
+  } catch (e) { $('rv-ctx-hint').textContent = '上下文加载失败：' + e.message; }
+}
+async function rvDecide(ids, decision) {
+  await post('/reviews/decide', { ids: ids, decision: decision });
+  for (const id of ids) RV_SELECTED.delete(id);
+  RV_SIG = '';
+}
+function rvShowApply(ids, force, mismatchGroups) {
+  const groups = new Map();
+  for (const r of RV_ROWS) {
+    if (!ids.includes(r.id) || r.state !== 'pending') continue;
+    const key = r.bookKey + ' / ' + r.chapterId;
+    groups.set(key, (groups.get(key) || 0) + 1);
+  }
+  const box = $('rv-detail');
+  let html = '<div class="rv-apply-box"><b>确认应用</b><div class="muted">会覆盖站点对应行的译文，其余行保持站点现状。按章合并，一次上传一章。</div>';
+  for (const [k, n] of groups) html += '<div class="muted">· ' + esc(k) + '：' + n + ' 行</div>';
+  // 队列里还有同书翻译任务的警告（/status 只给最近 20 条，best-effort）
+  const books = new Set([...groups.keys()].map((k) => k.split(' / ')[0]));
+  const busy = (STATE.queue || []).filter((q) => (q.state === 'running' || q.state === 'queued') && books.has(q.bookKey));
+  if (busy.length) html += '<div class="muted rv-warn">注意：队列里还有同书翻译任务，应用后运行可能会覆盖本次修改。</div>';
+  if (mismatchGroups && mismatchGroups.length) html += '<div class="muted rv-warn">其中 ' + mismatchGroups.length + ' 章的旧译术语表与当前不一致；强制应用会把整章旧译标记为当前术语表产出。</div>';
+  html += '<div style="display:flex;gap:6px;margin-top:8px"><button class="btn primary" id="rv-confirm">' + (force ? '强制应用' : '确认应用') + '</button>' +
+    '<button class="btn ghost" id="rv-cancel">取消</button></div><div id="rv-apply-result" class="muted" style="margin-top:6px"></div></div>';
+  box.innerHTML = html;
+  RV_APPLY_STAGE = { ids: ids, force: force };
+  $('rv-cancel').addEventListener('click', function () { RV_APPLY_STAGE = null; box.innerHTML = ''; });
+  $('rv-confirm').addEventListener('click', async function () {
+    const stage = RV_APPLY_STAGE;
+    if (!stage) return;
+    $('rv-confirm').disabled = true;
+    try {
+      const r = await post('/reviews/apply', { ids: stage.ids, force: stage.force });
+      const results = r.results || [];
+      let applied = 0, stale = 0, failed = 0;
+      const mismatch = [];
+      for (const g of results) {
+        applied += g.applied || 0; stale += g.stale || 0; failed += g.failed || 0;
+        if (g.code === 'glossary_mismatch') mismatch.push(g);
+      }
+      let msg = '已应用 ' + applied + ' / 失效 ' + stale + ' / 失败 ' + failed;
+      const errs = results.filter((g) => g.error).map((g) => g.code + '：' + g.error);
+      if (errs.length) msg += '。' + errs.join('；');
+      msg += '。建议重跑 run_check 复核。';
+      $('rv-apply-result').textContent = msg;
+      $('rv-confirm').disabled = false;
+      $('rv-cancel').textContent = '完成';
+      RV_SELECTED = new Set();
+      RV_CURRENT = 0;
+      RV_SIG = '';
+      // 有待 force 的组：换成二次确认，只重发那些仍 pending 的 ids
+      if (mismatch.length && !stage.force) {
+        const reIds = mismatch.reduce((acc, g) => acc.concat(g.ids || []), []);
+        RV_APPLY_STAGE = null;
+        setTimeout(function () { rvShowApply(reIds, true, mismatch); }, 400);
+        return;
+      }
+      RV_APPLY_STAGE = null;
+      setTimeout(function () { rvRefresh(false); }, 300);
+    } catch (e) {
+      $('rv-apply-result').textContent = '应用失败：' + e.message;
+      $('rv-confirm').disabled = false;
+    }
+  });
+}
+// 工具条事件
+$('rv-book').addEventListener('change', function () { RV_SIG = ''; rvRefresh(false); });
+$('rv-state').addEventListener('change', function () { RV_SIG = ''; rvRefresh(false); });
+$('rv-source').addEventListener('change', function () { RV_SIG = ''; rvRefresh(false); });
+$('rv-q').addEventListener('change', function () { RV_SIG = ''; rvRefresh(false); });
+$('rv-q').addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); RV_SIG = ''; rvRefresh(false); } });
+$('rv-refresh').addEventListener('click', function () { RV_SIG = ''; rvRefresh(true); });
+$('rv-select-all').addEventListener('change', function () {
+  const on = this.checked;
+  for (const r of RV_ROWS) { if (r.state === 'pending') { if (on) RV_SELECTED.add(r.id); else RV_SELECTED.delete(r.id); } }
+  document.querySelectorAll('#rv-tbody [data-rv-check]').forEach(function (cb) { cb.checked = on && RV_SELECTED.has(Number(cb.dataset.rvCheck)); });
+  rvUpdateApplyCount();
+});
+$('rv-reject').addEventListener('click', async function () {
+  const ids = [...RV_SELECTED];
+  if (!ids.length) { toast('先勾选要驳回的项', true); return; }
+  try { await rvDecide(ids, 'reject'); toast('已驳回 ' + ids.length + ' 条'); RV_SIG = ''; rvRefresh(false); }
+  catch (e) { toast(e.message, true); }
+});
+$('rv-reopen').addEventListener('click', async function () {
+  const ids = [...RV_SELECTED];
+  if (!ids.length) { toast('先勾选要恢复的项', true); return; }
+  try { await rvDecide(ids, 'reopen'); toast('已恢复待审 ' + ids.length + ' 条'); RV_SIG = ''; rvRefresh(false); }
+  catch (e) { toast(e.message, true); }
+});
+$('rv-apply').addEventListener('click', function () {
+  const ids = rvUpdateApplyCount();
+  if (!ids.length) { toast('先勾选待审项', true); return; }
+  rvShowApply(ids, false);
+});
+// 待审徽标：15s 轮询（只取计数）
+function rvBadgeTick() {
+  api('/reviews?limit=1').then(function (d) { rvUpdateBadge(d.summary || {}); }).catch(function () { });
+}
+setInterval(rvBadgeTick, 15000);
+// 启动时：还原筛选 + 深链 #review
+rvRestoreFilter();
+if (location.hash === '#review') {
+  const btn = document.querySelector('#side-nav button[data-tab=review]');
+  if (btn) btn.click();
+} else { rvBadgeTick(); }
 
 // ---------------- 输入框指令（@技能 / 斜杠命令 / 系统指令） ----------------
 const AGENT_COMMANDS = [

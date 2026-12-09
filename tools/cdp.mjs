@@ -183,13 +183,16 @@ const main = async () => {
       const files = process.argv.slice(4).map((f) => path.resolve(f));
       if (!arg || files.length === 0) { console.log('用法: setfiles <css选择器> <文件...>'); break; }
       await client.send('DOM.enable').catch(() => { });
-      const r = await client.send('Runtime.evaluate', {
-        expression: `(() => { const el = document.querySelector(${JSON.stringify(arg)}); return el && el.tagName === 'INPUT' && el.type === 'file' ? el : null; })()`,
-        returnByValue: false,
-      });
-      const objectId = r.result && r.result.objectId;
-      if (!objectId) { console.log('not-found: ' + arg + '（需是 <input type=file>，且先把它渲染出来）'); break; }
-      await client.send('DOM.setFileInputFiles', { files, objectId });
+      // Chromium 只认 DOM 域里的 nodeId（Runtime 的 objectId 常报 "Object id doesn't reference a Node"），
+      // 所以先取 document 根节点再 querySelector 拿 nodeId；失败再退回旧的 objectId 路径。
+      const doc = await client.send('DOM.getDocument', { depth: 1 }).catch(() => null);
+      const q = doc && doc.root ? await client.send('DOM.querySelector', { nodeId: doc.root.nodeId, selector: arg }).catch(() => null) : null;
+      const nodeId = q && q.nodeId;
+      if (!nodeId) { console.log('not-found: ' + arg + '（需是 <input type=file>，且先把它渲染出来）'); break; }
+      await client.send('DOM.setFileInputFiles', { files, nodeId });
+      const r = await client.send('DOM.resolveNode', { nodeId });
+      const objectId = r && r.object && r.object.objectId;
+      if (!objectId) { console.log('setfiles ok（无法回读文件名）'); break; }
       const info = await client.send('Runtime.callFunctionOn', {
         objectId,
         functionDeclaration: 'function () { return { n: this.files.length, names: [...this.files].map((f) => f.name + " (" + f.size + "B)") }; }',
