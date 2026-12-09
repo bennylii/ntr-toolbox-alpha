@@ -526,17 +526,19 @@
     </div>
 
     <div class="settings-panel" data-spanel="pool">
-      <fieldset id="pool-block"><legend>端点池（每行一个端点 / 模型 / Key；保存后立即生效）</legend>
-        <div id="pool-list"></div>
-        <div class="muted" id="pool-empty">还没有端点。可点「＋ 空端点」手工添加，或展开下方「批量添加端点」。</div>
-        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:6px">
-          <button class="btn ghost" id="pool-add">＋ 空端点</button>
-          <button class="btn primary" id="pool-save">保存端点池</button>
+      <fieldset id="pool-block"><legend>模型与端点管理（按协议分组胶囊 · 点击模型编辑或测试 · 保存后立即生效）</legend>
+        <div class="lgm-toolbar">
+          <button class="btn primary" id="pool-add">＋ 新增模型</button>
+          <button class="btn" id="pool-magpie-open" title="从本机 yetone/magpie（默认 127.0.0.1:3425）探测并勾选导入模型">⚡ 接入 Magpie</button>
+          <button class="btn" id="pool-save">保存端点池</button>
           <button class="btn ghost" id="pool-discard" style="display:none">放弃修改</button>
           <span id="pool-dirty-badge" class="pool-dirty-badge" style="display:none">有未保存修改</span>
+          <span class="lgm-toolbar-sep"></span>
           <button class="btn ghost" id="pool-import-workers">从站点导入翻译器</button>
           <span class="muted" id="pool-import-hint"></span>
         </div>
+        <div id="pool-list" class="lgm-list"></div>
+        <div class="muted" id="pool-empty">还没有端点。可点「＋ 新增模型」、「⚡ 接入 Magpie」，或展开下方「批量添加端点」。</div>
         <details id="pool-bulk-details" class="settings-fold" style="margin-top:8px">
           <summary>＋ 批量添加端点（模型 × Key 组合）</summary>
           <div id="pool-bulk" style="margin-top:6px">
@@ -665,6 +667,135 @@
     </fieldset>
   </div>
 
+    </div>
+  </div>
+</div>
+
+<div id="pool-chip-menu" class="lgm-menu" role="menu" aria-label="模型操作菜单"></div>
+
+<div id="pool-edit-modal" class="ws-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="pe-title">
+  <div class="ws-modal-win lgm-modal-win">
+    <div class="ws-modal-head">
+      <span id="pe-title">模型基础设置</span>
+      <button type="button" class="btn" id="pe-close">关闭</button>
+    </div>
+    <div class="lgm-modal-body">
+      <div class="lgm-grid">
+        <label class="lgm-field">
+          <span>显示名称</span>
+          <span class="lgm-inline">
+            <input type="text" id="pe-id" placeholder="留空默认用模型名">
+            <button type="button" class="btn ghost" id="pe-rename-btn" title="已保存端点通过改名迁移翻译/Agent/工作区选择">改名</button>
+          </span>
+        </label>
+        <label class="lgm-field">
+          <span>启用状态</span>
+          <span><label style="margin:0"><input type="checkbox" id="pe-on" checked> 启用该模型</label></span>
+        </label>
+        <label class="lgm-field">
+          <span>接口格式</span>
+          <select id="pe-profile"></select>
+        </label>
+        <label class="lgm-field">
+          <span>并发（仅记录）</span>
+          <input type="number" id="pe-conc" min="1" max="100" value="1">
+        </label>
+      </div>
+      <div id="pe-profile-fields" class="lgm-profile-fields"></div>
+      <div class="lgm-field-row">
+        <label style="flex:1 1 320px;margin:0;display:flex;flex-direction:column;align-items:stretch;gap:3px">
+          <span>API 端点 <label style="margin:0 0 0 8px;font-weight:400"><input type="checkbox" id="pe-preserve"> 保持端点（切换格式不重写）</label></span>
+          <input type="text" id="pe-endpoint" placeholder="https://… 或 http://127.0.0.1:3425/v1" style="width:100%">
+        </label>
+      </div>
+      <div id="pe-req-url" class="lgm-url-preview muted"></div>
+      <div class="lgm-field-row">
+        <label style="flex:1 1 280px;margin:0;display:flex;flex-direction:column;align-items:stretch;gap:3px">
+          <span>模型标识（Model ID）</span>
+          <span class="lgm-inline">
+            <input type="text" id="pe-model" placeholder="gpt-5 / deepseek-chat / claude-sonnet-4-5" style="flex:1 1 auto">
+            <button type="button" class="btn" id="pe-fetch-models" title="请求服务端的 /v1/models 拉取可选模型">获取模型…</button>
+          </span>
+        </label>
+      </div>
+      <div class="lgm-field-row">
+        <label style="flex:1 1 280px;margin:0;display:flex;flex-direction:column;align-items:stretch;gap:3px">
+          <span>API Key</span>
+          <span class="lgm-inline">
+            <input type="password" id="pe-key" placeholder="留空或掩码 = 保持原值" style="flex:1 1 auto">
+            <button type="button" class="btn ghost" id="pe-key-toggle">显示</button>
+          </span>
+        </label>
+      </div>
+      <div id="pe-stats" class="muted" style="margin-top:6px"></div>
+      <div class="lgm-test-box">
+        <button type="button" class="btn" id="pe-test">测试连通性</button>
+        <span id="pe-test-out" class="muted"></span>
+      </div>
+    </div>
+    <div class="lgm-modal-foot">
+      <span class="muted" id="pe-foot-hint"></span>
+      <span class="lgm-foot-actions">
+        <button type="button" class="btn" id="pe-apply">确定（写入草稿）</button>
+        <button type="button" class="btn primary" id="pe-apply-save">确定并保存</button>
+        <button type="button" class="btn ghost" id="pe-cancel">取消</button>
+      </span>
+    </div>
+  </div>
+</div>
+
+<div id="pool-models-modal" class="ws-modal-backdrop lgm-modal-top" role="dialog" aria-modal="true" aria-labelledby="pm-title">
+  <div class="ws-modal-win lgm-modal-win lgm-models-win">
+    <div class="ws-modal-head">
+      <span id="pm-title">选择远端模型（/v1/models）</span>
+      <button type="button" class="btn" id="pm-close">关闭</button>
+    </div>
+    <div class="lgm-modal-body" style="display:flex;flex-direction:column;gap:6px">
+      <input type="text" id="pm-search" placeholder="筛选模型 ID…" style="width:100%">
+      <div id="pm-status" class="muted"></div>
+      <div id="pm-list" class="lgm-selector-list"></div>
+    </div>
+    <div class="lgm-modal-foot">
+      <span class="muted" id="pm-count"></span>
+      <span class="lgm-foot-actions">
+        <button type="button" class="btn primary" id="pm-confirm" disabled>确认选择</button>
+        <button type="button" class="btn ghost" id="pm-cancel">取消</button>
+      </span>
+    </div>
+  </div>
+</div>
+
+<div id="pool-magpie-modal" class="ws-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="mp-title">
+  <div class="ws-modal-win lgm-modal-win lgm-magpie-win">
+    <div class="ws-modal-head">
+      <span id="mp-title">接入 Magpie 本地网关（yetone/magpie）</span>
+      <button type="button" class="btn" id="mp-close">关闭</button>
+    </div>
+    <div class="lgm-modal-body" style="display:flex;flex-direction:column;gap:6px">
+      <div class="ws-preview-note">默认监听 <code>http://127.0.0.1:3425/v1</code>（Key 默认 <code>magpie</code>）；若选 Anthropic Messages 协议，地址通常为根路径 <code>http://127.0.0.1:3425</code>。支持从 <code>/v1/models</code> 一键拉取并批量勾选导入。</div>
+      <div class="form-row">
+        <label>网关地址 <input type="text" id="mp-endpoint" size="30" placeholder="http://127.0.0.1:3425/v1"></label>
+        <label>接口协议 <select id="mp-profile"></select></label>
+        <label>Key <input type="password" id="mp-key" size="16" placeholder="默认 magpie"></label>
+        <button type="button" class="btn primary" id="mp-probe">探测并拉取模型</button>
+      </div>
+      <div id="mp-status" class="muted">点击「探测并拉取模型」检查本机 Magpie 服务并读取可用模型目录。</div>
+      <div class="form-row">
+        <label style="flex:1 1 160px;margin:0">筛选 <input type="text" id="mp-search" placeholder="输入关键词筛选…" style="flex:1 1 auto"></label>
+        <label style="margin:0">名称前缀 <input type="text" id="mp-prefix" size="12" value="magpie/" title="导入时自动加在显示名称前，避免与直连模型重名；留空则直接用模型 ID"></label>
+        <button type="button" class="btn ghost" id="mp-sel-all">全选</button>
+        <button type="button" class="btn ghost" id="mp-sel-new">只选未导入</button>
+        <button type="button" class="btn ghost" id="mp-sel-none">清空</button>
+      </div>
+      <div id="mp-list" class="lgm-mp-list"></div>
+    </div>
+    <div class="lgm-modal-foot">
+      <span class="muted" id="mp-count">未拉取</span>
+      <span class="lgm-foot-actions">
+        <button type="button" class="btn" id="mp-import" disabled>导入选中（草稿）</button>
+        <button type="button" class="btn primary" id="mp-import-save" disabled>导入并保存端点池</button>
+        <button type="button" class="btn ghost" id="mp-cancel">关闭</button>
+      </span>
     </div>
   </div>
 </div>

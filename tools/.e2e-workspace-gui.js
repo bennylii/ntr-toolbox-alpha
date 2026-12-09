@@ -354,15 +354,37 @@ try {
   if (poolTabBtn2) poolTabBtn2.click();
   await sleep(600);
   const poolBox = $('pool-list');
-  const poolModel = () => { const el = poolBox.querySelector('[data-f="model"]'); return el ? el.value : ''; };
-  check('设置页端点卡片渲染出 id/协议/统计/角色', await waitFor(() => poolBox.textContent.includes('gui-w0') && poolBox.textContent.includes('anthropic-messages') && poolBox.textContent.includes('翻译 + Agent') && poolBox.textContent.includes('请求 0'), 4000), poolBox.textContent.slice(0, 220));
-  check('端点卡片的模型字段回显模型名', poolModel() === 'mock-glossary-1', poolModel());
-  check('端点卡片明文 key 不出现', !poolBox.textContent.includes('gui-key-1111'), poolBox.textContent.slice(0, 120));
-  const testBtn = Array.from(poolBox.querySelectorAll('button.btn.ghost')).find((b) => b.textContent === '测试');
-  check('端点卡片有测试按钮', !!testBtn, null);
-  check('端点卡片有改名按钮', Array.from(poolBox.querySelectorAll('button.btn.ghost')).some((b) => b.textContent === '改名'), null);
+  const firstChip = () => poolBox.querySelector('.lgm-chip[data-id="gui-w0"]');
+  check('设置页胶囊与分组渲染出 id/模型/角色，且不出现明文 key', await waitFor(() => {
+    const ch = firstChip();
+    return !!ch && poolBox.querySelectorAll('.lgm-cat').length === 5 &&
+      poolBox.textContent.includes('gui-w0') &&
+      poolBox.textContent.includes('mock-glossary-1') &&
+      ch.textContent.includes('翻译 + Agent') &&
+      (ch.title || '').includes('anthropic-messages') &&
+      (ch.title || '').includes('请求 0') &&
+      !poolBox.textContent.includes('gui-key-1111');
+  }, 4000), { text: poolBox.textContent.slice(0, 220), title: firstChip() && firstChip().title });
+  const chipBtn = firstChip() && firstChip().querySelector('.lgm-chip-btn');
+  if (chipBtn) chipBtn.click();
+  await sleep(150);
+  const chipMenu = $('pool-chip-menu');
+  const testBtn = chipMenu && Array.from(chipMenu.querySelectorAll('button')).find((b) => /测试连通性/.test(b.textContent));
+  const renameMenuBtn = chipMenu && Array.from(chipMenu.querySelectorAll('button')).find((b) => /改名/.test(b.textContent));
+  check('胶囊菜单有测试连通性选项', !!testBtn, chipMenu && chipMenu.textContent);
+  check('胶囊菜单有改名选项', !!renameMenuBtn, chipMenu && chipMenu.textContent);
   if (testBtn) testBtn.click();
-  check('点「测试」在卡片内显示结果', await waitFor(() => poolBox.textContent.includes('通过') || poolBox.textContent.includes('失败'), 8000), poolBox.textContent.slice(0, 200));
+  check('点「测试连通性」在胶囊上显示结果', await waitFor(() => {
+    const ch = firstChip();
+    return !!ch && (ch.textContent.includes('通过') || ch.textContent.includes('失败'));
+  }, 8000), firstChip() && firstChip().textContent);
+  // 也验证基础设置弹窗可回显统计、模型名且不漏明文 key
+  if (firstChip()) {
+    firstChip().querySelector('.lgm-chip-btn').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+    await sleep(150);
+    check('基础设置弹窗回显模型名且隐藏明文 key', $('pool-edit-modal').classList.contains('open') && $('pe-model').value === 'mock-glossary-1' && !$('pe-key').value && $('pe-stats').textContent.includes('请求 0'), { model: $('pe-model').value, stats: $('pe-stats').textContent });
+    $('pe-close').click();
+  }
   document.querySelector('#side-nav button[data-tab="workspace"]').click();
   await sleep(600);
   check('运行控制下拉出现端点选项', await waitFor(() => Array.from($('ws-worker').options).some((o) => o.value === 'gui-w0'), 4000), Array.from($('ws-worker').options).map((o) => o.value));

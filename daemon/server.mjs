@@ -23,7 +23,7 @@ import { tokenExpiry } from './auth-crypto.mjs';
 import { createProxyFetch, normalizeProxyConfig, assertProxyConfig, curlAvailable } from './proxy.mjs';
 import { resetSummaryIfBeyond } from './agent-session.mjs';
 import { poolView, poolEnabled, resolveSelections, mergeSavedWorkers, mergeAuthWorkers, findWorker, normalizeWorkers, POOL_WORKER_ID } from './worker-pool.mjs';
-import { PROFILES, defaultEndpoint } from './llm-protocol.mjs';
+import { PROFILES, findProfile, defaultEndpoint, modelsListUrl, parseModelsListResponse, MAGPIE_DEFAULT_ENDPOINT, MAGPIE_DEFAULT_KEY, headersFor } from './llm-protocol.mjs';
 
 const DAEMON_DIR = path.dirname(fileURLToPath(import.meta.url));
 const UPLOAD_MAX_BYTES = 20 * 1024 * 1024;
@@ -140,6 +140,17 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
   });
 
   const llmConfig = () => store.getConfig('llm') || {};
+  const isHttpUrl = (v) => { try { const u = new URL(String(v || '').trim()); return u.protocol === 'http:' || u.protocol === 'https:'; } catch { return false; } };
+  const magpieConfig = () => {
+    const raw = store.getConfig('magpie');
+    const src = raw && typeof raw === 'object' ? raw : {};
+    return {
+      endpoint: String(src.endpoint || '').trim() || MAGPIE_DEFAULT_ENDPOINT,
+      key: src.key !== undefined ? String(src.key) : MAGPIE_DEFAULT_KEY,
+      protocol: String(src.protocol || '').trim(),
+    };
+  };
+  const modelsFetch = createProxyFetch({ getProxy: () => store.getConfig('proxy'), log: (m) => log.log(m) });
   const schedulerOptionsFrom = (llm) => ({
     // maxInFlight 0 = 自动伸缩（起步 4，429/503 减半，上限 16）——不能被 `|| 1` 吞成 1
     ...(llm.maxInFlight !== undefined ? { maxInFlight: Math.max(0, Math.floor(Number(llm.maxInFlight) || 0)) } : {}),
@@ -371,6 +382,10 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
             textPreserve: { ...readTextPreserveConfig(store), presets: presetInfo() },
             auth: authSession ? authSession.status() : null,
             crawler: crawlerService ? crawlerService.status() : null,
+            magpie: (() => {
+              const m = magpieConfig();
+              return { endpoint: m.endpoint, protocol: m.protocol, key: maskKey(m.key), keySet: Boolean(m.key) };
+            })(),
           },
         });
         return;
@@ -394,6 +409,21 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
             return;
           }
         }
+        if (body.magpie && typeof body.magpie === 'object' && body.magpie.endpoint !== undefined) {
+          const ep = String(body.magpie.endpoint || '').trim();
+          if (ep && !isHttpUrl(ep)) {
+            send(400, { ok: false, error: 'Magpie 地址不合法（须为 http:// 或 https://）' });
+            return;
+          }
+        }
+        if (body.magpie && typeof body.magpie === 'object') {
+          const prevM = magpieConfig();
+          const nextEp = body.magpie.endpoint !== undefined ? String(body.magpie.endpoint || '').trim() : prevM.endpoint;
+          const nextProto = body.magpie.protocol !== undefined ? String(body.magpie.protocol || '').trim() : prevM.protocol;
+          const rawKey = body.magpie.key !== undefined ? String(body.magpie.key || '') : undefined;
+          const nextKey = rawKey === undefined || rawKey === '' || rawKey.includes('…') ? prevM.key : rawKey;
+          store.setConfig('magpie', { endpoint: nextEp || MAGPIE_DEFAULT_ENDPOINT, key: nextKey, protocol: nextProto });
+        }
         if (body.llm && typeof body.llm === 'object') {
           const merged = { ...llmConfig(), ...body.llm };
           store.setConfig('llm', merged);
@@ -412,6 +442,7 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
             existing: store.getConfig('workers'),
             off: curOff,
             workerOff: off,
+            magpieKey: magpieConfig().key || MAGPIE_DEFAULT_KEY,
           });
           store.setConfig('workers', merged.workers);
           off = merged.off;
@@ -946,6 +977,69 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
         });
         return;
       }
+      // 远程模型目录拉取（支持 Magpie / OpenAI / Responses / Anthropic / Gemini；按已存端点继承掩码 key）
+      if (req.method === 'POST' && url.pathname === '/models/list') {
+        const body = await readBody();
+        const saved = body.id ? findWorker(store.getConfig('workers'), body.id) : null;
+        const copySrc = (!saved && body.copyKeyFrom) ? findWorker(store.getConfig('workers'), body.copyKeyFrom) : null;
+        const endpoint = String(body.endpoint || (saved && saved.endpoint) || '').trim();
+        if (!endpoint || !isHttpUrl(endpoint)) {
+          send(400, { ok: false, error: 'API 端点为空或不合法（须为 http:// 或 https://）' });
+          return;
+        }
+        const profileId = body.profileId !== undefined
+          ? String(body.profileId || '')
+          : (saved && saved.profile ? saved.profile.id : '');
+        const protocol = findProfile(profileId).protocol;
+        const rawKey = body.key !== undefined ? String(body.key || '') : '';
+        const needInherit = rawKey === '' || rawKey.includes('…');
+        const effectiveKey = !needInherit
+          ? rawKey
+          : ((saved && saved.key)
+            ? saved.key
+            : ((copySrc && copySrc.key) ? copySrc.key : (body.useMagpieSavedKey === true ? (magpieConfig().key || MAGPIE_DEFAULT_KEY) : '')));
+        const targetUrl = modelsListUrl(endpoint, protocol);
+        const headers = headersFor(
+          protocol,
+          effectiveKey || 'no_key_required',
+          endpoint,
+          { id: body.id || 'models-list', endpoint, model: '', key: effectiveKey || '' },
+        );
+        delete headers['Content-Type'];
+        const timeoutMs = Math.min(20000, Math.max(2000, Math.floor(Number(body.timeoutMs) || 8000)));
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        const started = Date.now();
+        try {
+          const res = await modelsFetch(targetUrl, { method: 'GET', headers, signal: controller.signal });
+          const text = await res.text();
+          let data = null;
+          try { data = JSON.parse(text); } catch { data = null; }
+          if (!res.ok) {
+            const errMsg = (data && ((data.error && data.error.message) || data.message || (typeof data.error === 'string' ? data.error : '')))
+              || cut0(text.trim(), 200)
+              || `HTTP ${res.status}`;
+            send(200, { ok: false, status: res.status, error: `HTTP ${res.status}：${errMsg}`, url: targetUrl, protocol, latencyMs: Date.now() - started });
+            return;
+          }
+          if (!data || typeof data !== 'object') {
+            send(200, { ok: false, status: res.status, error: '返回不是合法 JSON（确认接口地址是否完整，例如是否需要 /v1）', url: targetUrl, protocol, latencyMs: Date.now() - started });
+            return;
+          }
+          const models = parseModelsListResponse(data);
+          send(200, { ok: true, models, count: models.length, url: targetUrl, protocol, latencyMs: Date.now() - started });
+        } catch (e) {
+          const aborted = e && (e.name === 'AbortError' || /abort/i.test(String(e.message || '')));
+          const cause = e && e.cause && e.cause.code ? e.cause.code : '';
+          const msg = aborted
+            ? `请求超时（${Math.round(timeoutMs / 1000)}s）`
+            : (cause === 'ECONNREFUSED' ? `连接被拒绝（${targetUrl}，服务是否已启动？）` : (cause || String((e && e.message) || e)));
+          send(200, { ok: false, status: 0, error: msg, url: targetUrl, protocol, latencyMs: Date.now() - started });
+        } finally {
+          clearTimeout(timer);
+        }
+        return;
+      }
       // 翻译器测试（设置/工作区页「测试」按钮）：点名直发一次，停用/池外的也能测；
       // 传 worker 对象则不查池直测（批量添加/未保存的新卡片先用后存）
       if (req.method === 'POST' && url.pathname === '/workspace/test-worker') {
@@ -953,10 +1047,17 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
         let w = null;
         if (body.worker && typeof body.worker === 'object') {
           const raw = { ...body.worker };
-          if (!raw.key && body.id) {
+          if ((!raw.key || String(raw.key).includes('…')) && body.id) {
             const saved = findWorker(store.getConfig('workers'), body.id);
             if (saved && saved.key) raw.key = saved.key;
             if (!raw.id && saved) raw.id = saved.id;
+          }
+          if ((!raw.key || String(raw.key).includes('…')) && raw.copyKeyFrom) {
+            const src = findWorker(store.getConfig('workers'), raw.copyKeyFrom);
+            if (src && src.key) raw.key = src.key;
+          }
+          if ((!raw.key || String(raw.key).includes('…')) && raw.useMagpieKey === true) {
+            raw.key = magpieConfig().key || MAGPIE_DEFAULT_KEY;
           }
           w = normalizeWorkers([raw])[0] || null;
         } else {

@@ -127,10 +127,17 @@ try {
   // done() 的守卫：只有「导入翻译器且成功」才重载（服务端确实覆盖了池）；仅凭据成功不重载，
   // 且跳过重载时要自己推进 LAST_SYNC_AT，否则下一次点击拿旧基准会被上一轮推送误判成功。
   await sleep(600);
-  const modelInput = () => document.querySelector('#pool-list .pool-card [data-f="model"]');
-  check('端点池里有一张卡（来自上一段导入）', !!modelInput(), document.getElementById('pool-list').children.length);
-  modelInput().value = 'e2e-unsaved-model';
-  modelInput().dispatchEvent(new Event('input', { bubbles: true }));   // card 的 input 监听把 POOL_DIRTY 置真
+  const w1Chip = () => document.querySelector('#pool-list .lgm-chip[data-id="w1"]');
+  const w1Model = () => {
+    const it = Array.isArray(POOL_ITEMS) ? POOL_ITEMS.find((x) => x.id === 'w1') : null;
+    return it ? it.model : '';
+  };
+  check('端点池里有一个模型胶囊（来自上一段导入）', !!w1Chip(), document.querySelectorAll('#pool-list .lgm-chip').length);
+  w1Chip().querySelector('.lgm-chip-btn').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+  await sleep(150);
+  $('pe-model').value = 'e2e-unsaved-model';
+  $('pe-apply').click();   // applyPoolEditModal 把 POOL_DIRTY 置真
+  await sleep(150);
   const serverModel = async () => (((await fetch('/settings').then((r) => r.json())).settings || {}).workers || []).map((w) => w.model);
   const pushTokenOnly = (token) => fetch('/auth', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -146,7 +153,7 @@ try {
   await pushTokenOnly('e2e-token-dirty-1');
   check('脏池 + 仅凭据同步：按钮恢复', await waitEnabled(btn()), btn().textContent);
   await sleep(500);
-  check('脏池 + 仅凭据同步：未保存的卡片编辑仍在（没被 loadSettings 清掉）', modelInput() && modelInput().value === 'e2e-unsaved-model', modelInput() && modelInput().value);
+  check('脏池 + 仅凭据同步：未保存的模型编辑仍在（没被 loadSettings 清掉）', w1Model() === 'e2e-unsaved-model', w1Model());
   check('脏池 + 仅凭据同步：服务端端点池未被改动', JSON.stringify(await serverModel()) === JSON.stringify(['m']), JSON.stringify(await serverModel()));
 
   // 再点一次「从站点同步」：跳过重载时 LAST_SYNC_AT 必须已推进，否则第一个 1.5s 轮询就拿上一轮推送判成功
@@ -156,7 +163,7 @@ try {
   await pushTokenOnly('e2e-token-dirty-2');
   check('脏池 + 再次同步：新推送到达后恢复', await waitEnabled(btn()), btn().textContent);
   await sleep(500);
-  check('脏池 + 再次同步：未保存编辑依旧保留', modelInput() && modelInput().value === 'e2e-unsaved-model', modelInput() && modelInput().value);
+  check('脏池 + 再次同步：未保存编辑依旧保留', w1Model() === 'e2e-unsaved-model', w1Model());
 
   // 脏池 + 导入翻译器成功：服务端已整表覆盖，必须重载成站点清单（否则用户看到的是不存在于服务端的旧卡）
   impBtn().click();
@@ -168,7 +175,7 @@ try {
   check('脏池 + 导入成功：按钮恢复', await waitEnabled(impBtn()), impBtn().textContent);
   await sleep(800);
   check('脏池 + 导入成功：服务端端点池已被站点清单覆盖', JSON.stringify(await serverModel()) === JSON.stringify(['m-imported']), JSON.stringify(await serverModel()));
-  check('脏池 + 导入成功：卡片已重载为站点清单（未保存编辑按设计被覆盖）', modelInput() && modelInput().value === 'm-imported', modelInput() && modelInput().value);
+  check('脏池 + 导入成功：胶囊已重载为站点清单（未保存编辑按设计被覆盖）', w1Model() === 'm-imported', w1Model());
 } catch (e) {
   out.errors.push(String((e && e.stack) || e));
 }

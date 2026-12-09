@@ -16,6 +16,11 @@ export const P_RESPONSES = 'openai-responses';
 export const P_ANTHROPIC = 'anthropic-messages';
 export const DEFAULT_PROTOCOL = P_COMPLETIONS;
 
+// yetone/magpie 本地网关默认值（http://127.0.0.1:3425）
+export const MAGPIE_DEFAULT_ENDPOINT = 'http://127.0.0.1:3425/v1';
+export const MAGPIE_DEFAULT_ANTHROPIC_ENDPOINT = 'http://127.0.0.1:3425';
+export const MAGPIE_DEFAULT_KEY = 'magpie';
+
 // 与站点 TranslatorProfile 的 DEFAULT_FIELD_VALUE 同值：选「默认」= 不发这个参数
 export const DEFAULT_FIELD_VALUE = '__default__';
 
@@ -239,6 +244,42 @@ export const requestUrl = (endpoint, protocol) => {
   url.search = '';
   return normalizeEndpoint(url.toString(), p) + (PATH_SUFFIX[p] || PATH_SUFFIX[DEFAULT_PROTOCOL]) + search;
 };
+
+// 远程模型列表地址：与 requestUrl 共用 normalizeEndpoint / 查询串保留语义
+export function modelsListUrl(endpoint, protocol) {
+  const p = protocol || DEFAULT_PROTOCOL;
+  const url = new URL(String(endpoint || '').trim());
+  const search = url.search;
+  url.search = '';
+  url.pathname = (url.pathname || '/').replace(/\/+$/, '').replace(p === P_ANTHROPIC ? /\/(?:v1\/)?models$/ : /\/models$/, '') || '/';
+  const suffix = p === P_ANTHROPIC ? '/v1/models' : '/models';
+  return normalizeEndpoint(url.toString(), p) + suffix + search;
+}
+
+// 解析 /v1/models 或 Gemini /models 响应 → [{ id, name, ownedBy }]，去重并升序排列
+export function parseModelsListResponse(data) {
+  let raw = [];
+  if (Array.isArray(data)) raw = data;
+  else if (data && Array.isArray(data.data)) raw = data.data;
+  else if (data && Array.isArray(data.models)) raw = data.models;
+  const seen = new Map();
+  for (const item of raw) {
+    if (typeof item === 'string') {
+      const id = item.trim();
+      if (id && !seen.has(id)) seen.set(id, { id, name: id, ownedBy: '' });
+      continue;
+    }
+    if (!item || typeof item !== 'object') continue;
+    let id = String(item.id || item.slug || item.name || '').trim();
+    if (!id) continue;
+    if (id.startsWith('models/')) id = id.slice(7);
+    if (!id || seen.has(id)) continue;
+    const rawName = String(item.display_name || item.displayName || item.name || id).trim();
+    const name = rawName.startsWith('models/') ? rawName.slice(7) : (rawName || id);
+    seen.set(id, { id, name, ownedBy: String(item.owned_by || item.ownedBy || '').trim() });
+  }
+  return Array.from(seen.values()).sort((a, b) => (a.id < b.id ? -1 : (a.id > b.id ? 1 : 0)));
+}
 
 // ---- 请求头 ----
 // 刻意不发 user-agent / x-stainless-*：那是 SDK 元数据，网关 CORS 会直接拒（对齐 pi-ai-fetch.ts）。

@@ -4277,6 +4277,64 @@ console.log('== Phase 1 P0 回归：JWT 防回退、401 自愈与端点重复 ID
         p1Store.forgetBook(orphanKey);
       }
     });
+
+    await t('模型目录与 Magpie 配置：POST /models/list / config.magpie 掩码回显与不覆写已存 key / copyKeyFrom', async () => {
+      const p1Get = (u) => fetch(P1_URL + u).then(async (r) => ({ status: r.status, body: await r.json() }));
+      try {
+        // 1) POST /models/list：直传 endpoint + ?models=，含去重与排序
+        const r1 = await p1Post('/models/list', { endpoint: `${MOCK}/v1?models=z-model,a-model,z-model`, key: 'k-direct' });
+        assert.equal(r1.status, 200);
+        assert.equal(r1.body.ok, true, JSON.stringify(r1.body));
+        assert.deepEqual(r1.body.models.map((m) => m.id), ['a-model', 'z-model']);
+
+        // 2) 非法 endpoint → 400；不可达端口 → 200 { ok: false }
+        const rBad = await p1Post('/models/list', { endpoint: 'ftp://bad.local/v1' });
+        assert.equal(rBad.status, 400);
+        const rDead = await p1Post('/models/list', { endpoint: 'http://127.0.0.1:1/v1', timeoutMs: 2000 });
+        assert.equal(rDead.status, 200);
+        assert.equal(rDead.body.ok, false);
+        assert.ok(rDead.body.error, '不可达端点应返回明确错误说明');
+
+        // 3) config.magpie 保存非法地址 400；合法保存后 GET 仅返回掩码且留空不覆盖明文 key
+        const mBad = await p1Post('/settings', { magpie: { endpoint: 'not-a-url' } });
+        assert.equal(mBad.status, 400);
+        const mSave = await p1Post('/settings', { magpie: { endpoint: `${MOCK}/v1?models=claude-sonnet-4-5,gpt-5`, key: 'mp-secret-9988', protocol: '' } });
+        assert.equal(mSave.status, 200);
+        const gs1 = await p1Get('/settings');
+        assert.equal(gs1.body.settings.magpie.endpoint, `${MOCK}/v1?models=claude-sonnet-4-5,gpt-5`);
+        assert.equal(gs1.body.settings.magpie.keySet, true);
+        assert.ok(!String(gs1.body.settings.magpie.key).includes('9988'), 'Magpie key 不回显明文');
+        assert.ok(String(gs1.body.settings.magpie.key).includes('…'), JSON.stringify(gs1.body.settings.magpie));
+
+        // 留空或传掩码再保存，已存明文 key 不丢失
+        await p1Post('/settings', { magpie: { endpoint: `${MOCK}/v1?models=gpt-5`, key: '' } });
+        assert.equal(p1Store.getConfig('magpie').key, 'mp-secret-9988');
+
+        // 4) useMagpieSavedKey 与 copyKeyFrom + workerOff + POST /models/list 按 id 继承 key
+        const saveW = await p1Post('/settings', {
+          workers: [
+            { id: 'orig-w', model: 'mock-glossary-1', endpoint: `${MOCK}/v1`, key: 'sk-orig-7766', profile: { id: 'anthropic', values: {} } },
+            { id: 'dup-w', model: 'mock-glossary-1', endpoint: `${MOCK}/v1`, key: '', copyKeyFrom: 'orig-w', profile: { id: 'anthropic', values: {} } },
+            { id: 'magpie/gpt-5', model: 'gpt-5', endpoint: `${MOCK}/v1`, key: '', useMagpieKey: true, profile: { id: '', values: {} } },
+          ],
+          workerOff: { 'orig-w': false, 'dup-w': false, 'magpie/gpt-5': false },
+        });
+        assert.equal(saveW.status, 200);
+        const storedWorkers = p1Store.getConfig('workers') || [];
+        assert.equal(storedWorkers.find((w) => w.id === 'dup-w').key, 'sk-orig-7766');
+        assert.equal(storedWorkers.find((w) => w.id === 'magpie/gpt-5').key, 'mp-secret-9988');
+
+        const rById = await p1Post('/models/list', { id: 'orig-w' });
+        assert.equal(rById.status, 200);
+        assert.equal(rById.body.ok, true, JSON.stringify(rById.body));
+        assert.equal(rById.body.protocol, 'anthropic-messages');
+        assert.match(rById.body.url, /\/v1\/models$/);
+      } finally {
+        p1Store.setConfig('magpie', null);
+        p1Store.setConfig('workers', []);
+        p1Store.setConfig('workerOff', {});
+      }
+    });
   } finally {
     p1Srv.close();
     p1Store.close();

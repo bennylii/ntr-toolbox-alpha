@@ -550,8 +550,12 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (url.pathname.endsWith('/models')) {
+    const rawList = String(url.searchParams.get('models') || '').split(',').map((s) => s.trim()).filter(Boolean);
+    const data = rawList.length > 0
+      ? rawList.map((id) => ({ id, object: 'model', owned_by: 'mock' }))
+      : [{ id: 'mock-glossary-1', object: 'model', owned_by: 'mock' }];
     res.writeHead(200, { ...cors, 'content-type': 'application/json' });
-    res.end(JSON.stringify({ object: 'list', data: [{ id: 'mock-glossary-1', object: 'model', owned_by: 'mock' }] }));
+    res.end(JSON.stringify({ object: 'list', data }));
     return;
   }
 

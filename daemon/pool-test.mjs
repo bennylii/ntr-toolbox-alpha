@@ -249,6 +249,25 @@ t('resolveSelections：__pool__ 在池非空时保留，空池时清空', () => 
   assert.equal(s2.workspace, '');
 });
 
+t('mergeSavedWorkers：copyKeyFrom 与 useMagpieKey 在 key 为空/掩码时继承且不落库临时字段', () => {
+  const r = W.mergeSavedWorkers({
+    incoming: [
+      { id: 'orig', model: 'm1', endpoint: 'https://e.test/v1', key: '' },
+      { id: 'orig (2)', model: 'm1', endpoint: 'https://e.test/v1', key: '', copyKeyFrom: 'orig' },
+      { id: 'magpie/gpt-5', model: 'gpt-5', endpoint: 'http://127.0.0.1:3425/v1', key: '', useMagpieKey: true },
+      { id: 'magpie/custom', model: 'm2', endpoint: 'http://127.0.0.1:3425/v1', key: 'explicit-k', useMagpieKey: true },
+    ],
+    existing: [w('orig', { key: 'sk-secret-orig' })],
+    magpieKey: 'magpie-secret',
+  });
+  assert.equal(r.workers[0].key, 'sk-secret-orig');
+  assert.equal(r.workers[1].key, 'sk-secret-orig');
+  assert.equal('copyKeyFrom' in r.workers[1], false, '临时字段 copyKeyFrom 不入库');
+  assert.equal(r.workers[2].key, 'magpie-secret');
+  assert.equal('useMagpieKey' in r.workers[2], false, '临时字段 useMagpieKey 不入库');
+  assert.equal(r.workers[3].key, 'explicit-k', '显式 key 优先');
+});
+
 console.log('');
 console.log(`通过 ${pass}，失败 ${fail}`);
 process.exit(fail === 0 ? 0 : 1);

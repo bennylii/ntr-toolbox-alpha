@@ -338,8 +338,17 @@ function initWorkspaceEvents() {
       if (WS) renderWsJobLog(WS, { force: true });
     });
   }
+  document.addEventListener('click', function (ev) {
+    if (POOL_MENU_UID && ev.target && (!ev.target.closest || !ev.target.closest('#pool-chip-menu'))) {
+      closePoolChipMenu();
+    }
+  });
   window.addEventListener('keydown', function (ev) {
     if (ev.key !== 'Escape') return;
+    if ($('pool-models-modal')?.classList.contains('open')) { closeModelsSelectorModal(); return; }
+    if ($('pool-edit-modal')?.classList.contains('open')) { closePoolEditModal(); return; }
+    if ($('pool-magpie-modal')?.classList.contains('open')) { closeMagpieModal(); return; }
+    if (POOL_MENU_UID) { closePoolChipMenu(); return; }
     if (WS_PREVIEW.open) { wsClosePreview(); return; }
     if (WS_LOG_TASK) wsAction('close-log');
   });

@@ -199,6 +199,7 @@ async function loadSettings(opts = {}) {
     LAST_SYNC_AT = (ls && ls.at) || 0;
 
     POOL_PROFILES = s.settings.workerProfiles || [];
+    if (s.settings && s.settings.magpie) POOL_MAGPIE_CFG = s.settings.magpie;
     const bp = $('bulk-profile');
     const keepBulk = bp.value;
     bp.innerHTML = '';
@@ -247,10 +248,10 @@ function initSettingsEvents() {
     });
   }
 
+  initPoolModalEvents();
+
   $('pool-add').addEventListener('click', () => {
-    $('pool-empty').style.display = 'none';
-    workerCard($('pool-list'), { unsaved: true });
-    markPoolDirty(true);
+    openPoolEditModal({ create: true, profileId: '' });
   });
 
   $('pool-discard').addEventListener('click', discardPoolChanges);
@@ -285,56 +286,40 @@ function initSettingsEvents() {
     if (new Set(keys).size !== keys.length) { toast('存在重复的 Key', true); return; }
 
     $('pool-empty').style.display = 'none';
-    const used = new Set(Array.from($('pool-list').children).map((c) => c.dataset.id || ''));
     const created = [];
     let n = 0;
     for (const model of models) {
       for (const key of keys) {
-        let id = model;
-        let suffix = 2;
-        while (used.has(id)) id = model + ' (' + suffix++ + ')';
-        used.add(id);
-        const card = workerCard($('pool-list'), {
+        const id = uniqueWorkerId(model, '');
+        const item = makePoolItem({
           id, model, endpoint, key,
-          profile: { id: pid, values: {} }, off: false, concurrency: 1, unsaved: true,
-        });
-        created.push(card);
+          profile: { id: pid, values: {} }, off: false, concurrency: 1, preserve: true,
+        }, { unsaved: true, modified: true });
+        POOL_ITEMS.push(item);
+        created.push(item);
         n += 1;
       }
     }
     markPoolDirty(true);
+    renderPoolList();
     if ($('bulk-autotest') && $('bulk-autotest').checked) {
       $('bulk-hint').textContent = '已生成 ' + n + ' 个（自动测试中…），记得点「保存端点池」';
       toast('已添加 ' + n + ' 个端点，正在逐个测试');
       let okCount = 0;
-      for (const card of created) {
-        const btn = Array.from(card.querySelectorAll('button')).find((b) => b.textContent === '测试');
-        if (!btn) continue;
-        btn.click();
-        const settled = await new Promise((res) => {
-          let waited = 0;
-          const timer = setInterval(() => {
-            const out = card.querySelector('[data-f="testOut"]');
-            const text = out ? out.textContent : '';
-            if (text.indexOf('通过') === 0 || text.indexOf('失败：') === 0 || waited > 20000) {
-              clearInterval(timer);
-              res(text.indexOf('通过') === 0);
-            }
-            waited += 100;
-          }, 100);
-        });
-        if (settled) okCount += 1;
+      for (const item of created) {
+        const r = await testPoolItem(item._uid);
+        if (r && r.ok) okCount += 1;
       }
       $('bulk-hint').textContent = '已生成 ' + n + ' 个，测试通过 ' + okCount + ' / ' + n + '；记得点「保存端点池」';
     } else {
-      $('bulk-hint').textContent = '已生成 ' + n + ' 个端点（可按需点卡片「测试」），记得点「保存端点池」';
+      $('bulk-hint').textContent = '已生成 ' + n + ' 个端点（可按需点击胶囊测试），记得点「保存端点池」';
       toast('已添加 ' + n + ' 个端点，记得点「保存端点池」');
     }
   });
 
   $('pool-save').addEventListener('click', async () => {
     try {
-      const list = collectWorkers($('pool-list'));
+      const list = collectWorkers();
       const off = {};
       for (const w of list) off[w.id] = w.off === true;
       const enabledIds = new Set(list.filter((w) => !w.off).map((w) => w.id));

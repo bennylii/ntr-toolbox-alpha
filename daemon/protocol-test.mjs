@@ -553,6 +553,35 @@ t('普通尖括号文本不误伤', () => {
   assert.deepEqual(P.splitThink('用 <br> 换行'), { think: '', result: '用 <br> 换行' });
 });
 
+console.log('== modelsListUrl / parseModelsListResponse ==');
+t('modelsListUrl：OpenAI/Responses 补 /v1 与 /models，保留查询串；Anthropic 走 /v1/models', () => {
+  assert.equal(P.modelsListUrl(P.MAGPIE_DEFAULT_ENDPOINT, P.P_COMPLETIONS), 'http://127.0.0.1:3425/v1/models');
+  assert.equal(P.modelsListUrl('http://127.0.0.1:3425', P.P_COMPLETIONS), 'http://127.0.0.1:3425/v1/models');
+  assert.equal(P.modelsListUrl('http://127.0.0.1:3425/v1/models', P.P_RESPONSES), 'http://127.0.0.1:3425/v1/models');
+  assert.equal(P.modelsListUrl('http://127.0.0.1:3425', P.P_ANTHROPIC), 'http://127.0.0.1:3425/v1/models');
+  assert.equal(P.modelsListUrl('http://127.0.0.1:3425/v1', P.P_ANTHROPIC), 'http://127.0.0.1:3425/v1/models');
+  assert.equal(P.modelsListUrl('https://generativelanguage.googleapis.com/v1beta/openai', P.P_COMPLETIONS), 'https://generativelanguage.googleapis.com/v1beta/openai/models');
+  assert.equal(P.modelsListUrl('http://127.0.0.1:8790/v1?models=a,b', P.P_COMPLETIONS), 'http://127.0.0.1:8790/v1/models?models=a,b');
+});
+t('parseModelsListResponse：兼容 OpenAI data / Google models / 裸数组并去重排序', () => {
+  const openai = P.parseModelsListResponse({
+    data: [{ id: 'gpt-5', owned_by: 'openai' }, { id: 'claude-sonnet-4-5' }, { id: 'gpt-5' }],
+  });
+  assert.deepEqual(openai, [
+    { id: 'claude-sonnet-4-5', name: 'claude-sonnet-4-5', ownedBy: '' },
+    { id: 'gpt-5', name: 'gpt-5', ownedBy: 'openai' },
+  ]);
+  const google = P.parseModelsListResponse({
+    models: [{ name: 'models/gemini-2.5-pro', displayName: 'Gemini 2.5 Pro' }, { name: 'models/gemini-2.5-flash' }],
+  });
+  assert.deepEqual(google, [
+    { id: 'gemini-2.5-flash', name: 'gemini-2.5-flash', ownedBy: '' },
+    { id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro', ownedBy: '' },
+  ]);
+  const arr = P.parseModelsListResponse(['z-model', 'a-model', 'z-model', '']);
+  assert.deepEqual(arr.map((x) => x.id), ['a-model', 'z-model']);
+});
+
 console.log('');
 console.log(`通过 ${pass}，失败 ${fail}`);
 process.exit(fail === 0 ? 0 : 1);

@@ -128,7 +128,7 @@ export function mergeAuthWorkers({ incoming, existing, off }) {
  * 没传才沿用已有 off（工作区页只提交单 id 的增量开关）。
  * 注意默认档 profile.id 是空串（falsy），不能拿 id 真假判断「有没有带 profile」。
  */
-export function mergeSavedWorkers({ incoming, existing, off, workerOff } = {}) {
+export function mergeSavedWorkers({ incoming, existing, off, workerOff, magpieKey = '' } = {}) {
   const prev = new Map(normalizeWorkers(existing).map((w) => [w.id, w]));
   const rawById = new Map();
   (Array.isArray(incoming) ? incoming : []).forEach((raw, i) => {
@@ -137,13 +137,34 @@ export function mergeSavedWorkers({ incoming, existing, off, workerOff } = {}) {
   const prevOff = off && typeof off === 'object' ? off : {};
   const workers = normalizeWorkers(incoming).map((w) => {
     const old = prev.get(w.id);
-    if (!old) return w;
     const raw = rawById.get(w.id);
-    const hasProfile = raw && Object.prototype.hasOwnProperty.call(raw, 'profile');
     const key = String((w && w.key) || '');
+    const needInherit = key === '' || key.includes('…');
+    if (!old) {
+      if (needInherit && raw) {
+        if (raw.copyKeyFrom) {
+          const srcId = String(raw.copyKeyFrom);
+          const batchSrc = rawById.get(srcId);
+          const batchKey = String((batchSrc && batchSrc.key) || '');
+          if (batchKey && !batchKey.includes('…')) return { ...w, key: batchKey };
+          const src = prev.get(srcId);
+          if (src && src.key) return { ...w, key: src.key };
+        }
+        if (raw.useMagpieKey === true && magpieKey) {
+          return { ...w, key: String(magpieKey) };
+        }
+      }
+      return w;
+    }
+    const hasProfile = raw && Object.prototype.hasOwnProperty.call(raw, 'profile');
+    let nextKey = key;
+    if (needInherit) {
+      if (old.key) nextKey = old.key;
+      else if (raw && raw.useMagpieKey === true && magpieKey) nextKey = String(magpieKey);
+    }
     return {
       ...w,
-      key: (key === '' || key.includes('…')) ? old.key : key,
+      key: nextKey,
       // 请求明确带了 profile（含默认档 {id:''}）就用请求值；没带才沿用旧值
       profile: hasProfile ? w.profile : (old.profile || { id: '', values: {} }),
       concurrency: w.concurrency || old.concurrency || 1,
