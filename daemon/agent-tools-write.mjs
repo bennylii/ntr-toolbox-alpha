@@ -2,12 +2,13 @@
 // 审批：写站点或改本地配置的工具都带 requiresApproval（manual 模式下先出 decision，预览含真实 diff）；
 //       只读 / 仅本地队列写入（propose_chapter_edits、close_proposal、run_check 等）自动执行。
 //       例外说明：propose_chapter_edits 只写本地 chapter_edits、不写站点，因此不加审批——
-//       这不是漏加，站点译文写入只发生在控制台审校页人工点「应用」之后。
+//       自动审校单独授权，由审校服务按已复核的快照应用。
 // 依赖注入：ctx.deps = { engine, makeClient, enqueue, crawler?, review? }
 import { planImport, applyImport, toLgGlossary, restoreSnapshot } from './glossary-io.mjs';
 import { CRAWLER_PROVIDER_IDS } from './crawler-service.mjs';
 import { acquireBookLock } from './book-lock.mjs';
-import { createReviewService } from './review-service.mjs';
+import { createReviewService, sourceHashOf } from './review-service.mjs';
+import { reviewTool } from './review-batch.mjs';
 
 const cut = (text, n) => {
   const s = String(text == null ? '' : text);
@@ -35,7 +36,7 @@ export function createWriteTools() {
   const runQueued = async (ctx, job, bookKey, options) => {
     const deps = getDeps(ctx);
     if (typeof deps.enqueue !== 'function') throw Object.assign(new Error('任务队列未装配'), { code: 'queue_unavailable' });
-    const { id, done } = deps.enqueue({ bookKey, job, options });
+    const { id, done } = deps.enqueue({ bookKey, job, options, signal: ctx.signal, reviewBatch: ctx.reviewBatch });
     const item = await done;
     return { jobId: id, state: item.state, error: item.error || '', stats: item.stats || null };
   };
@@ -66,6 +67,7 @@ export function createWriteTools() {
   };
 
   return [
+    reviewTool,
     {
       name: 'run_check',
       description: '对一本书跑只读质检（七码：假名残留/相似度/术语未落地/标点/缺译/保留段/重试阈值）。propose=true 时把命中样例生成提案。',
@@ -88,7 +90,8 @@ export function createWriteTools() {
     },
     {
       name: 'propose_chapter_edits',
-      description: '把个别行的修句/补译作为审校提案写入本地队列（chapter_edits），等待人工在控制台「审校」页核对并应用。'
+      changedScopes: r => r.created > 0 ? [['reviews', r.book], ['reviews', '']] : [],
+      description: '把个别行的修句/补译作为审校提案写入本地队列（chapter_edits），可在审校页手动应用或授权 delegate_review 复核应用。'
         + '**不写站点**：本工具只读取站点旧译做校验快照，不上传任何译文；也没有 apply/write_chapter 工具。'
         + '两种输入二选一：edits:[{n,text}] 定点修句（n 从 1 开始，可用 read_chapter 拿段号），或 full 整章译文（行数必须与原文段数一致，只对差异行建提案）。'
         + '批量整章重译请用 run_translate，不要用本工具。',
@@ -109,7 +112,7 @@ export function createWriteTools() {
         },
         required: ['book', 'chapterId'],
       },
-      // 只写本地队列、不写站点 → 无需审批（站点写入只发生在人工应用时）
+      // 只写本地队列，不写站点。
       requiresApproval: false,
       async execute(args, ctx) {
         const svc = getReview(ctx);
@@ -132,7 +135,7 @@ export function createWriteTools() {
           book: r.book, chapterId: r.chapterId, created: r.count, skipped: r.skipped,
           ids: r.ids, pending: r.pending,
           uiUrl: uiBase ? uiBase + '/ui#review' : '',
-          next: '提案已进入控制台「审校」页待审；请在页面上核对上下文后点「应用」。本工具不会写站点。'
+          next: '提案已进入控制台「审校」页，本工具不会写站点。用户要求自动审校时可将 ids 交给 delegate_review 复核并应用。'
             + (uiBase ? '' : '（当前是 CLI 模式，打开控制台 /ui#review 查看）'),
         };
       },
@@ -164,12 +167,14 @@ export function createWriteTools() {
         const level = ['expire', 'normal', 'all'].includes(args.level) ? args.level : 'expire';
         return runQueued(ctx, 'translate', String(args.book), {
           level,
+          ...(ctx.reviewBatch ? { onlyChapter: { chapterId: args.chapterId, volumeId: args.volumeId, expected: ctx.expected }, translatorId: 'gpt', syncSource: false } : {}),
           maxChapters: Math.max(0, Math.floor(Number(args.maxChapters) || 0)),
         });
       },
     },
     {
       name: 'sync_source',
+      changedScopes: r => !r.changed ? [] : [r.scope === 'chapter' ? ['chapter', r.book, '', r.chapterId] : ['catalog', r.book]],
       description: '用官方爬虫同步源站原文到站点（只同步原文，不翻译不上传译文）：scope=meta 同步目录（仅追加），'
         + 'scope=chapter 抓单章正文写回站点。写站点操作，需要用户审批。',
       parameters: {
@@ -202,14 +207,19 @@ export function createWriteTools() {
         const lock = acquireBookLock({ store: ctx.store, bookKey: book.key, role: 'agent-sync' });
         try {
           if (scope === 'chapter') {
-            const result = await crawler.syncChapter({ providerId: book.providerId, novelId: book.novelId, chapterId, client, force });
+            let sourceHash;
+            const beforeWrite = ctx.reviewBatch && (lines => {
+              ctx.reviewBatch.check();
+              sourceHash = sourceHashOf(lines);
+            });
+            const result = await crawler.syncChapter({ providerId: book.providerId, novelId: book.novelId, chapterId, client, force, signal: ctx.signal, beforeWrite });
             if (result.action === 'error') {
               throw Object.assign(new Error(`源文写入失败（HTTP ${result.status || '?'}${result.reason ? `：${result.reason}` : ''}）`), { code: 'site_write_failed' });
             }
             return {
               book: book.key, scope, chapterId,
               action: result.action, changed: result.action === 'created' || result.action === 'updated',
-              paragraphs: result.paragraphs, force,
+              paragraphs: result.paragraphs, force, ...(sourceHash ? { sourceHash } : {}),
               next: '用 read_chapter 重新读取核对原文；需要补翻时另调 run_translate（会再次审批）。',
             };
           }

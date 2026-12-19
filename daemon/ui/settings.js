@@ -48,6 +48,7 @@ function setSettingsSubtab(name) {
   document.querySelectorAll('#tab-settings .settings-panel[data-spanel]').forEach((panel) => {
     panel.classList.toggle('active', panel.dataset.spanel === stab);
   });
+  if (stab === 'service' && typeof uiLogRefreshSettings === 'function') uiLogRefreshSettings();
 }
 
 function bindDirtyGroup(group, ids) {
@@ -108,10 +109,12 @@ function renderCrawlerSettings(cr, opts = {}) {
 }
 
 async function loadSettings(opts = {}) {
+  const seq = ++POOL_SETTINGS_SEQ;
   const skipPool = opts.skipPool !== undefined ? !!opts.skipPool : POOL_DIRTY;
   const shouldFill = (group) => Boolean(opts.forceAll || opts.forceGroup === group || !SETTINGS_DIRTY[group]);
   try {
     const s = await api('/settings');
+    if (seq !== POOL_SETTINGS_SEQ) return;
     const llm = (s.settings && s.settings.llm) || {};
     if (shouldFill('translate')) {
       $('llm-max').value = llm.maxInFlight != null ? llm.maxInFlight : 1;
@@ -135,6 +138,12 @@ async function loadSettings(opts = {}) {
       $('ag-max').value = agLlm.maxInFlight != null ? agLlm.maxInFlight : 1;
       $('ag-rpm').value = agLlm.rpm || 0;
       $('ag-retries').value = agLlm.transportRetries != null ? agLlm.transportRetries : 3;
+      // 自动重发（轮次级）：默认启用、首次 5 秒、指数退避封顶 300 秒、次数 0 = 不限
+      const resume = agent.autoResume || {};
+      $('ag-auto-resume').checked = resume.enabled !== false;
+      $('ag-resume-initial').value = Math.max(1, Math.round((Number(resume.initialDelayMs) || 5000) / 1000));
+      $('ag-resume-max').value = Math.max(1, Math.round((Number(resume.maxDelayMs) || 300000) / 1000));
+      $('ag-resume-attempts').value = Math.max(0, Math.floor(Number(resume.maxAttempts) || 0));
       $('ag-prompt').value = agLlm.maxPromptChars || 12000;
       $('ag-strict').checked = agLlm.strictPrompt === true;
     }
@@ -148,12 +157,9 @@ async function loadSettings(opts = {}) {
     }
     const ls = (s.settings && s.settings.lastSync) || null;
     $('conn-info').textContent = '当前监听 127.0.0.1:' + (serve.port || 7331) + ' · ' +
-      (ls ? '上次同步 ' + fmtTime(ls.at) + ' · ' + (ls.origin || '?') + ' · ' + (ls.ua || '?') +
-        ' · ' + (ls.workersCount != null
-          ? ls.workersCount + ' 个端点'
-          : (ls.lastWorkersCount != null ? '仅凭据（上次清单 ' + ls.lastWorkersCount + ' 个）' : '仅凭据（翻译器清单未推送）')) +
+      (ls ? '上次凭据同步 ' + fmtTime(ls.at) + ' · ' + (ls.origin || '?') + ' · ' + (ls.ua || '?') +
         (ls.mode ? ' · ' + (ls.mode === 'auto' ? '自动' : '手动') : '')
-        : '从未同步（站点页面点「Daemon 连接」，或开着页面等自动同步；自动同步只刷新凭据，翻译器清单要手动同步）');
+        : '从未同步（站点页面点「Daemon 连接」，或开着页面等自动同步；只刷新 token，端点池只在本页维护）');
     const px = (s.settings && s.settings.proxy) || {};
     if (shouldFill('proxy')) {
       $('proxy-enable').checked = px.enabled === true;
@@ -185,6 +191,9 @@ async function loadSettings(opts = {}) {
     const enabledCount = pool.filter((w) => !w.off).length;
     const offCount = pool.length - enabledCount;
     const sel = (s.settings && s.settings.selection) || {};
+    if (Array.isArray(s.settings && s.settings.workspaceLanes)) {
+      POOL_LANES = s.settings.workspaceLanes.map((l) => ({ ...(l && typeof l === 'object' ? l : {}) }));
+    }
     const wantTr = shouldFill('translate') ? (llm.workerId || sel.translate || '') : (($('llm-worker') && $('llm-worker').value) || llm.workerId || sel.translate || '');
     const wantAg = shouldFill('agentLlm') ? (agLlm.workerId || sel.agent || '') : (($('ag-worker') && $('ag-worker').value) || agLlm.workerId || sel.agent || '');
     const trId = fillWorkerSelect('llm-worker', pool, wantTr);
@@ -199,7 +208,13 @@ async function loadSettings(opts = {}) {
     LAST_SYNC_AT = (ls && ls.at) || 0;
 
     POOL_PROFILES = s.settings.workerProfiles || [];
+    POOL_MODEL_RULES = s.settings.modelRules || {};
+    POOL_BUILTIN_PRESETS = s.settings.builtinPresets || [];
     if (s.settings && s.settings.magpie) POOL_MAGPIE_CFG = s.settings.magpie;
+    if (s.settings && s.settings.chatgptAuth) POOL_CHATGPT_AUTH = s.settings.chatgptAuth;
+    if (s.settings && s.settings.acpAuth) POOL_ACP_AUTH = s.settings.acpAuth;
+    if (typeof syncOAuthBannerUI === 'function') syncOAuthBannerUI();
+    if (typeof syncAcpBannerUI === 'function') syncAcpBannerUI();
     const bp = $('bulk-profile');
     const keepBulk = bp.value;
     bp.innerHTML = '';
@@ -212,7 +227,8 @@ async function loadSettings(opts = {}) {
     if (POOL_PROFILES.some((p) => p.id === keepBulk)) bp.value = keepBulk;
     if (!$('bulk-endpoint').value.trim()) $('bulk-endpoint').placeholder = profileById(bp.value).endpoint || '';
 
-    if (!skipPool) renderWorkers(pool, sel);
+    if (!skipPool && !POOL_DIRTY) renderWorkers(pool, sel);
+    if (typeof uiLogRefreshSettings === 'function') uiLogRefreshSettings();
     updateSettingsSubtabBadges();
   } catch (e) { toast(e.message, true); }
 }
@@ -231,9 +247,11 @@ function initSettingsEvents() {
   bindDirtyGroup('crawler', ['crawler-path', 'crawler-transport']);
   bindDirtyGroup('translate', ['llm-worker', 'llm-max', 'llm-rpm', 'llm-retries', 'llm-prompt', 'llm-strict']);
   bindDirtyGroup('txCtx', ['tx-ctx-before', 'tx-ctx-after']);
-  bindDirtyGroup('agentLlm', ['ag-worker', 'ag-max', 'ag-rpm', 'ag-retries', 'ag-prompt', 'ag-strict']);
+  bindDirtyGroup('agentLlm', ['ag-worker', 'ag-max', 'ag-rpm', 'ag-retries', 'ag-prompt', 'ag-strict',
+    'ag-auto-resume', 'ag-resume-initial', 'ag-resume-max', 'ag-resume-attempts']);
   bindDirtyGroup('agentBudget', ['ag-auto-mode', 'ag-ask-default', 'ag-steps', 'ag-toolmax', 'ag-ctx', 'ag-compact', 'ag-keep']);
   bindDirtyGroup('conn', ['conn-port', 'conn-origins']);
+  if (typeof initUiLogEvents === 'function') initUiLogEvents();
 
   const gotoWs = $('tx-ctx-goto-ws');
   if (gotoWs) {
@@ -342,14 +360,22 @@ function initSettingsEvents() {
 
   $('ag-llm-save').addEventListener('click', async () => {
     try {
-      await post('/settings', { agent: { llm: {
-        workerId: $('ag-worker').value,
-        maxInFlight: Math.max(0, Math.floor(Number($('ag-max').value) || 0)),
-        rpm: Number($('ag-rpm').value) || 0,
-        transportRetries: Number($('ag-retries').value) || 0,
-        maxPromptChars: Number($('ag-prompt').value) || 12000,
-        strictPrompt: $('ag-strict').checked,
-      } } });
+      await post('/settings', { agent: {
+        llm: {
+          workerId: $('ag-worker').value,
+          maxInFlight: Math.max(0, Math.floor(Number($('ag-max').value) || 0)),
+          rpm: Number($('ag-rpm').value) || 0,
+          transportRetries: Number($('ag-retries').value) || 0,
+          maxPromptChars: Number($('ag-prompt').value) || 12000,
+          strictPrompt: $('ag-strict').checked,
+        },
+        autoResume: {
+          enabled: $('ag-auto-resume').checked,
+          initialDelayMs: Math.max(1, Math.round((Number($('ag-resume-initial').value) || 5) * 1000)),
+          maxDelayMs: Math.max(1, Math.round((Number($('ag-resume-max').value) || 300) * 1000)),
+          maxAttempts: Math.max(0, Math.floor(Number($('ag-resume-attempts').value) || 0)),
+        },
+      } });
       markSettingsDirty('agentLlm', false);
       toast('Agent 设置已保存并生效');
       loadSettings({ skipPool: POOL_DIRTY, forceGroup: 'agentLlm' });
@@ -497,15 +523,6 @@ function initSettingsEvents() {
   });
 
   $('token-sync').addEventListener('click', () => requestTokenSync({ btn: $('token-sync'), hint: $('token-sync-hint') }));
-  $('pool-import-workers').addEventListener('click', () => {
-    if (POOL_DIRTY && !confirm('端点池有未保存的本地修改，从站点导入会整表覆盖端点配置，确认继续？')) return;
-    requestTokenSync({
-      btn: $('pool-import-workers'),
-      hint: $('pool-import-hint'),
-      label: '从站点导入翻译器',
-      withWorkers: true,
-    });
-  });
 
   $('proxy-save').addEventListener('click', async () => {
     const enabled = $('proxy-enable').checked;

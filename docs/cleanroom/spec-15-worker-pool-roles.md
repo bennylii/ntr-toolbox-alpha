@@ -1,38 +1,27 @@
-# spec-15 — 端点池与用途选择（单池 · 翻译/Agent 各选一个端点 · 工作区覆盖）
+# spec-15　端点池、模型协议与用途选择
 
-状态：**已实施**（v0.8.0-alpha.3，与 spec-14 同一未发布批次；端点选择为后续修订）
-
-上游 `auto-novel` 的 GPT-pipeline 工作区是「**一个池 + 每个翻译器带 `protocol`/`profile`/`concurrency`**」。daemon 早期是「翻译池 + 可选助手池」两套增删改，随后合并为单池，但用每行的「用途」下拉（翻译/Agent/两者）决定流向。本修订把语义再收敛一层：
-
-- **端点池只负责保存配置**，不再有每行的用途下拉；
-- **翻译设置、Agent 设置各有一个端点下拉，必须选一个**；
-- **GPT 工作区运行控制有一个端点下拉**，默认跟随翻译设置，只覆盖工作区队列；
-- **术语提取/审核跟随 Agent 端点**。
-
-实现落在 `daemon/worker-pool.mjs`（数据模型与选择解析）、`daemon/llm-protocol.mjs`（协议）、`daemon/scheduler.mjs`（统一请求路径）。
-
----
+端点池由控制台统一维护。普通翻译和 Agent 各选一个端点，术语提取与核实跟随 Agent。GPT 工作区按通道设置固定端点或显式轮转。选择解析见 `worker-pool.mjs`，请求形态和模型限制见 `llm-protocol.mjs`，派发见 [spec-06](spec-06-llm-scheduler.md)。
 
 ## 1. 数据模型
 
 ```js
-config.workers             = [{ id, model, endpoint, key, concurrency, profile: { id, values } }]  // 唯一事实源
+config.workers             = [{ id, model, endpoint, key, concurrency, profile: { id, values }, authType, presetId, threshold, generation, request, agent }]
 config.workerOff           = { [id]: true }        // 停用：不进入下拉与调度池，UI 灰显
 
 config.llm.workerId        = 'id'                  // 翻译端点；空/失效 = 第一个启用端点
 config.agent.llm.workerId  = 'id'                  // Agent/术语端点；空/失效 = 第一个启用端点
-config.workspace.workerId  = 'id' | ''             // 工作区覆盖；空 = 跟随翻译设置
+config.workspace.lanes     = [{ workerId, workerIds }] // 见 spec-14 §3.4
 ```
 
-- **`id` 就是站点的「显示名称」**，也是停用表与三个选择键的关联键。卡片标题显示它而不是 model。
-- `concurrency`：整数 1–100，**只存不生效**。真实并发由 `llm.maxInFlight` / `agent.llm.maxInFlight` 两个全局并发门决定（UI 与文档均注明）。
-- `profile`：沿用站点的 `GptPipelineWorker.profile` 形状 `{ id, values }`。`id` 为 6 档之一，`values` 存该档露出的字段；值写 `__default__` 或空 = 不发这个参数（对齐站点 `stripDefault`）。
+- `id` 是显示名，也是停用表、用途和通道的关联键。`workspace.workerId` 与 `secondaryWorkerId` 兼容前两条通道的选择。
+- 旧 `concurrency` 只存储。实际并发同时受本调度器 `maxInFlight` 和端点 `threshold.concurrencyLimit` 限制。
+- `profile` 采用 `{id,values}`。空值和 `__default__` 省略参数。`threshold`、`generation`、`request`、`agent` 分别保存任务限制、采样、自定义请求和会话配置。
 - `config.agent.workers` **废弃**（spec-14 之前的历史键），只有启动迁移会读一次。
-- `config.workerRoles`（`{id: 'translate'|'agent'|'both'}`）是**遗留键**：保留在 DB 里以兼容旧配置，但**不再读、不再写、不参与任何过滤**。新的选择语义完全由上面三个 `workerId` 表达。
+- `config.workerRoles` 是遗留键，保留在旧库中。用途由翻译、Agent 各自的 `workerId` 和工作区通道配置决定。
 
-### 1.1 为什么是「严格单端点」
+### 1.1 固定与轮转
 
-选中端点 429/冷却时，调度器会**等它恢复**（按现有冷却阶梯），不会自动切到其它端点。这是明确取舍：用户要的是「翻译只用这个模型、Agent 只用那个模型」，自动漂移会让成本与行为不可预测。需要换端点时改下拉，保存即生效。
+固定模式遇到限流只等所选端点，等待中该端点被移除则失败。工作区显式选 `__pool__` 后可在启用池内轮转，非空 `workerIds` 限定候选范围。固定端点不可在多个通道重复选用，轮转通道可以共享池。
 
 ### 1.2 接口格式表
 
@@ -44,19 +33,17 @@ config.workspace.workerId  = 'id' | ''             // 工作区覆盖；空 = �
 | `gemini` | openai-completions | 思考强度 `low/medium/high` | `https://generativelanguage.googleapis.com/v1beta/openai` | 原样透传 values |
 | `openai-responses` | openai-responses | 思考强度（8 档） | 同 DeepSeek | `{reasoning:{effort}}` |
 | `anthropic` | anthropic-messages | 思考强度 `low…max` | `https://api.deepseek.com/anthropic` | `{thinking:{type:'adaptive'},output_config:{effort}}` |
+| `google-native` | google-generative-ai | 按具体型号选择数值预算或强度 | `https://generativelanguage.googleapis.com/v1beta` | `generationConfig.thinkingConfig` |
+| `antigravity-acp` | antigravity-acp | `low/medium/high` | 本机 CLI | 调用 `acpService.complete` |
 
-默认档是 daemon 自己的多模型兼容层：站点只发 `{id:'',values:{}}` 时行为不变（不发任何思考参数）；本地选了强度才按格式注入。站点推送的 6 档 profile 语义与上游完全一致。
-
-默认端点与站点 `GptPipelineWorkerModal.vue` 一致：只有 gemini 与 anthropic 有特例，其余都是 DeepSeek。
-
-`normalizeProfile` 会**丢弃该档未声明的字段值**与未知 profile id（退回默认档），所以手改配置塞不进非法值。
+默认档仅在选择强度时注入思考参数。`normalizeProfile` 按接口格式保留已声明字段，未知格式退回默认档。表中档位还要按实际型号收窄，规则见 §3.8。
 
 ## 2. 选择解析（`daemon/worker-pool.mjs`）
 
 纯函数，启动装配、控制面、CLI 共用：
 
 ```js
-poolEnabled(workers, off)                 // 归一化 + 过滤停用 → [{id, model, endpoint, key, concurrency, profile}]
+poolEnabled(workers, off)                 // 归一化并过滤停用项，保留完整端点配置
 resolveWorkerId(workers, off, ...candidates)
 resolveSelections({ workers, off, llm, agentLlm, workspace })
 poolSummary(workers, off)                 // { total, enabled, off }
@@ -68,20 +55,20 @@ poolSummary(workers, off)                 // { total, enabled, off }
 2. 候选都不可用 → 返回第一个启用端点；
 3. 池为空 → 返回 `''`。
 
-`resolveSelections` 在此之上解析三处选择：
+`resolveSelections` 返回翻译、Agent 及工作区首通道的兼容选择。各通道及子池的配置另见 spec-14 §3.4。
 
 ```js
 {
   translate,          // llm.workerId 有效值，否则第一个启用端点
   agent,              // agent.llm.workerId 有效值，否则第一个启用端点
-  workspace,          // 实际生效的工作区端点（覆盖值或 translate）
-  workspaceOverride,  // 有效覆盖值；空串 = 跟随
+  workspace,          // 首通道的覆盖值或 translate
+  workspaceOverride,  // 固定端点、__pool__ 或空串（跟随翻译）
 }
 ```
 
 - 翻译与 Agent 是**两个独立选择**，可以相同也可以不同；没有「两者」概念。
-- 工作区覆盖值失效（端点被删/停用）→ 自动清空为「跟随翻译设置」。
-- 启动时 `daemon/index.mjs#applySelections()` 与每次设置/同步写入后都会调用同一套解析并**落库**，保证配置里不会留下死 id。
+- 首通道的兼容覆盖值失效时回到「跟随翻译设置」。额外通道留空时禁用。
+- 启动时 `daemon/index.mjs#applySelections()` 与保存设置后 `sanitizeSelections()` 均按上述规则校正并保存选择。
 - CLI `status` 用 `poolSummary` 打印总数/启用/停用，并列出当前翻译/Agent/工作区选择。
 
 ### 2.1 一次性迁移
@@ -94,24 +81,26 @@ poolSummary(workers, off)                 // { total, enabled, off }
 4. 清空 `config.agent.workers`，写 `poolMigrated=true`，日志打印迁移后总数。
 5. **不再写 `workerRoles`**；旧库里已有的 `workerRoles` 原样留在 DB 中（惰性）。
 
-迁移完成后由 `applySelections()` 写入三个 `workerId` 默认值（第一个启用端点），工作区保持跟随。
+迁移完成后由 `applySelections()` 保留有效选择。缺省时翻译与 Agent 选第一个启用端点，工作区首通道跟随翻译。
 
-## 3. 三协议（`daemon/llm-protocol.mjs`）
+## 3. 请求与响应（`daemon/llm-protocol.mjs`）
 
-**内部消息一律是 OpenAI 中立形状** `{role, content, tool_calls, tool_call_id}`；协议差异只在出网那一刻由 `buildRequest` 转换、回来时由 `parseResponse` 归一。因此 `agent-tools.toolSchemas`、`agent-session.buildMessages`、`agent-llm.trimToBudget`、`agent-loop`、`estimateTokens` **全部零改动**。
+内部消息用 `{role,content,tool_calls,tool_call_id}`。工具调用保存 `{id,name,args,argsRaw}`，归一化兼容旧 `function.name/arguments` 历史。转换过程复制要修改的消息，Qwen3 的 `/no_think` 只属于本次出站请求。Google 原始工具回放数据单独保存，见 §3.9。
 
 ### 3.1 端点归一化（对齐上游 `pi-ai-api.ts#normalizeEndpoint`）
 
 - openai 两协议：去尾 `/`；剥掉尾部 `/chat/completions` 或 `/responses`；**只有路径为空才补 `/v1`，非空路径不补**（`https://gw/openai` → `/openai/chat/completions`）。
 - anthropic：先剥 `/(v1/)?messages$` 再剥尾部 `/v1`——**必须剥**，否则拼成 `/v1/v1/messages`。
-- 最终 URL：`{base}/chat/completions` | `{base}/responses` | `{base}/v1/messages`。
+- Google 原生格式去除模型后缀，缺版本路径时补 `/v1beta`，请求 `{base}/models/{model}:generateContent`。ACP 通过本地服务调用。
+- OpenAI 与 Anthropic 的最终 URL 为`{base}/chat/completions` | `{base}/responses` | `{base}/v1/messages`。
 - 端点自带的查询串留在最后（`?toolcall=…`；不保留会拼成 `base?query/chat/completions`）。
 
 ### 3.2 请求头（对齐 `pi-ai-fetch.ts`）
 
+- Google 原生使用 `x-goog-api-key`。
 - 两协议 OpenAI：`authorization: Bearer`。
 - anthropic：`x-api-key` + `anthropic-version: 2023-06-01`。
-- **不发** `user-agent` / `x-stainless-*`（SDK 元数据，网关 CORS 会直接拒）。
+- 默认不添加 `User-Agent` 和 `x-stainless-*`。`https://opencode.ai/inference/*` 会补 `User-Agent` 与 `x-opencode-session`，同一端点配置的会话标识保持稳定。
 - **openrouter.ai 特例**：protocol=anthropic-messages 且 host 精确等于 `openrouter.ai` 时改用 `authorization: Bearer`，删掉 `x-api-key`/`anthropic-version`。
 
 ### 3.3 请求体
@@ -130,7 +119,7 @@ poolSummary(workers, off)                 // { total, enabled, off }
 - profile 参数**顶层浅合并**进 body（与站点 `onPayload` 一致）。
 - anthropic 开思考时**不发** `temperature`（与上游同）。
 - anthropic 要求 user/assistant 严格交替：`toAnthropicMessages` 会合并同角色连续消息（`tool_result` 也算 user）。
-- qwen3 且未开思考 → 往最后一条 user 追加 `/no_think`（沿用引擎既有做法）。
+- Google 原生使用 `systemInstruction`、有序 `contents[].parts` 及 `generationConfig`。ChatGPT OAuth 专用转换见 §6.1。
 
 ### 3.4 思考参数兼容（默认档，`detectThinkingFormat` / `thinkingParams`）
 
@@ -138,11 +127,11 @@ poolSummary(workers, off)                 // { total, enabled, off }
 
 | 信号 | 格式 |
 |---|---|
-| host `deepseek.com` / `moonshot.ai|cn` / `xiaomimimo.com` | `deepseek` |
+| host `deepseek.com` / `moonshot.ai` / `moonshot.cn` / `xiaomimimo.com` | `deepseek` |
 | host `z.ai` / `bigmodel.cn` | `zai` |
 | host `openrouter.ai` | `openrouter` |
-| host `together.ai|xyz` | `together` |
-| model `qwen3` / `glm` / `deepseek` / `doubao` / `kimi|moonshot` / `gemini` / `grok` | 对应格式 |
+| host `together.ai` / `together.xyz` | `together` |
+| model `qwen3` / `glm` / `deepseek` / `doubao` / `kimi` / `moonshot` / `gemini` / `grok` | 依次为 `qwen` / `zai` / `deepseek` / `doubao` / `deepseek` / `deepseek` / `gemini` / `openai` |
 | 其余 | `openai` |
 
 线上形状（`effort` 为空 / `__default__` = 什么都不发；`none` = 显式关闭）：
@@ -164,7 +153,7 @@ qwen3 的提示词兜底与强度联动：显式非 `none` 强度 → **不追�
 
 ### 3.5 think 框解析（`splitThink`）
 
-- 识别 ` thinking` / `<thinking>` / `<reasoning>` / `<analysis>`（开标签可带属性、大小写不敏感）、`[THINK]` / `[THINKING]`、`<|thinking|>`；
+- 识别 `<think>` / `<thinking>` / `<reasoning>` / `<analysis>`（开标签可带属性、大小写不敏感）、`[THINK]` / `[THINKING]`、`<|thinking|>`。
 - 完整块**可出现在正文任意位置**，全部移除并把内容并入 `reasoning`，块外文本原样保留；
 - 未闭合的开标签：从标签到结尾都算思考，正文截断为标签之前（空正文会按行数校验失败重试，不会把思考当译文）；
 - `parseResponse` **无条件**剥标签（不再要求 `reasoning` 字段非空），并与结构化 reasoning 合并。
@@ -181,57 +170,54 @@ qwen3 的提示词兜底与强度联动：显式非 `none` 强度 → **不追�
 - completions：`choices[0].message.content` / `.reasoning_content` / `.tool_calls[].function`；`usage.prompt_tokens|completion_tokens`；`finish_reason==='length'` → 截断。
 - responses：扫 `output[]` 的 `message`(→`output_text`) / `reasoning`(→`summary[].text`) / `function_call`(→`call_id` 关联)；`usage.input_tokens|output_tokens`；`status==='incomplete' && reason==='max_output_tokens'` → 截断。
 - anthropic：扫 `content[]` 的 `text` / `thinking` / `tool_use`（`input` 对象 → `argsRaw=JSON.stringify(input)`）；`usage.input_tokens|output_tokens`；`stop_reason==='max_tokens'` → 截断。
-- `toolCalls[].argsRaw` 是**原始 JSON 串**；`agent-llm` 再走一次宽容解析（代码围栏/单引号/尾逗号都能救）。
+- Google 原生从 `candidates` 提取文字、工具和结束原因，按 `usageMetadata` 计量。工具调用额外保留内部 `replay`。
+- Responses 在协议层严格校验整批工具。其它协议的完整响应仍支持 Agent 层的参数兼容解析。
 
-### 3.7 非流式
+### 3.7 Responses 完整性
 
-三协议都用**非流式**请求（沿用 daemon 现状），不引入 SSE 解析器。截断按各协议自己的 stop 语义识别并记在 `truncated`，**不当作失败**（与改动前行为一致）。上游站点走流式，那是它自己的选择。
+- 合并 `extraBody` 后只允许 Responses 开启 HTTP 流，OAuth 强制开启。其它 HTTP 协议强开流在发送前报配置错误，意外收到 SSE 报 `protocol_mismatch`。两种错误均不重试。
+- SSE 必须收到一致的 `response.completed`。非空最终快照优先，只交付一次。空快照要求每个已开始的输出有完整、可对应的局部结束数据。单靠增量、局部 `.done`、`[DONE]` 或 EOF 都不能确认完成。坏帧、矛盾终态和损坏工具按 `stream_incomplete` 处理。
+- 每个工具有非空名称、唯一 `call_id` 和可解析为对象的 JSON 参数。一项损坏即丢弃整批。`{}` 是有效的空参数对象。
+- 明确拒译优先于长度判定，拒译增量即使丢尾也保留拒译信号。`max_output_tokens` 视为截断。失败、取消、未知未完成和矛盾状态都不交付半成品，非流式 JSON 同样检查。传输预算耗尽标 `retryExhausted`。
+
+### 3.8 型号规则
+
+`GET /settings` 返回的 `modelRules` 与最终请求校验共用 `MODEL_RULES`。保存前校验合并后的端点池，单次测试也检查最终请求体。
+
+- 官方地址的 `preset-openai` 使用 `gpt-5-mini` 和 `minimal`，历史预设的旧默认 `none` 在生效时转换并在弹窗提示。精确命中表中型号时，按协议校验 `reasoning_effort` 或 `reasoning.effort`。不支持采样的档位移除隐式 `temperature`、`top_p`，显式配置或自定义请求冲突时报出字段名。同名第三方网关沿用自己的配置。
+- Google 原生 2.5 Flash 预算为 0–24576，Pro 为 128–32768，均支持留空使用默认、`-1` 动态。旧文字强度无精确换算时回到默认并提示。0 仅用于支持关闭的型号。
+- 3 Pro 支持 `low/high`，3.1 Pro 增加 `medium`，规则表中的 Flash 型号还允许 `minimal`（最低强度）。`thinkingBudget` 与 `thinkingLevel` 不能混发。未知型号默认不生成思考配置，OpenAI 兼容的 `gemini` 与 ACP 保持各自格式。
+
+### 3.9 Google 工具回放
+
+每个带工具的助手消息用可空 `agent_messages.replayJson` 保存一份有序 `parts` 及来源。构造请求时检查协议、规范化地址、模型、工具名、参数、ID 和回执顺序。原始文字和 `thoughtSignature` 保留在原位置。`functionResponse` 按调用顺序带回服务端 ID，无服务端 ID 时不发送本地关联 ID。
+
+严格签名模型遇到不完整的旧轮次时用文字说明，当前轮缺必需的签名或回执则返回 `invalid_replay`。跨协议只使用中立消息。默认消息查询、界面快照、事件、摘要及诊断均排除原始回放字段。
 
 ## 4. 调度器与管线
 
-`scheduler.mjs` 删掉了 `_ensureRequester` / `_chatUrl` / `_callToolChat`（原先是两份重复的 URL 拼接 + 认证 + 错误解析），`_callOnce` 统一走 `_request` → `buildRequest` + `parseResponse`。全局并发门、冷却阶梯、RPM、传输层重试、自动伸缩、`stats()` 语义**全部不变**。
+翻译与 Agent 调度器共享启用端点清单，分别计算全局及端点并发、RPM 和冷却。`testWorker` 可探测停用端点，同样受调度限制。按 `purpose` 选输出预算，按 `usageKey` 分开回收。派发时序见 [spec-06](spec-06-llm-scheduler.md)。
 
-关键约定：
-
-- **两个调度器实例都拿到「全部启用端点」**（`poolEnabled`），不是只拿选中项。是否使用某个端点由每次调用的 `workerId` 决定，这样工作区覆盖不需要临时改全局池。
-- `call(messages, {workerId})`：点名要某个 worker（跳过轮转，仍过冷却/并发门/重试）。
-- `testWorker(worker, messages)`：工作区「测试」用；**允许传池外/停用的 worker**。
-- `stats().byWorker[id]` 增加 `lastAt` / `lastProtocol`。
-
-调用点的端点解析顺序：
-
-| 调用点 | 解析 |
+| 调用点 | 生效端点 |
 |---|---|
-| 普通翻译 / 工作区任务 | `options.workerId`（仅工作区覆盖非空时传入）→ `config.llm.workerId` → 第一个启用端点 |
-| 术语提取/核实 | `config.agent.llm.workerId` → 第一个启用端点 |
-| Agent 会话 | 每次 `chat` 现读 `getWorkerId()`（即 Agent 选择）→ 第一个启用端点 |
-
-- `translate-pipeline.mjs` 在 `runBook` 开头解析一次，整本沿用；每段 `scheduler.call(..., { workerId })`。工作区覆盖值不可用时按上表回退并打一条 `[llm] 工作区端点 … 不可用` 日志。
-- `glossary-pipeline.mjs` 的 `callLLM` 与 `verifyEntries.call` 都传 Agent 端点。
-- `agent-llm.mjs#createAgentLlm({ getWorkerId })` 每次 `chat` 现读，返回值仍带实际使用的 `workerId`。
-- **自定义/测试调度器兜底**：管线解析出的 id 如果不在当前 `scheduler.workers` 里（测试常传只有 `mock` 的调度器），回退到该调度器的第一个 worker，避免「翻译器不在池里」。
-- `workspace-runner.mjs` 的 `DEFAULT_CONFIG` / `setConfig` / `state().config` 都带 `workerId`；只有非空覆盖才把 `options.workerId` 传给 `runBook`，空值自然跟随翻译设置。
-
-`scheduler.mjs` 本身不需要知道选择逻辑——它只认 `workerId`。
+| 普通翻译 | 翻译选择，失效时回落到第一个启用端点 |
+| 工作区任务、指定段试译 | 每次运行确定固定端点或轮转范围。首通道留空跟随翻译，额外通道留空禁用 |
+| 术语提取与核实 | Agent 选择，使用任务输出上限 |
+| Agent 主对话、摘要和标题 | 每步按生效端点做预算检查并点名请求，优先使用 Agent 输出上限 |
 
 ## 5. 控制面
 
-- `GET /settings`：`workers` 项含 `concurrency/profile/off`（key 掩码）**与 per-worker 统计**（`stats`：翻译/Agent 两组请求数、失败数、最近使用时刻、协议）；新增 `selection: { translate, agent, workspace, workspaceOverride }`（解析后的生效值）；`workerProfiles`（6 档接口格式表 + 默认端点 + 默认档的思考字段）；`agent.workers` 不再下发。
+- `GET /settings` 返回掩码端点、`selection`、`workspaceLanes`、`workerProfiles` 和 `modelRules`。`workers[].agent` 保存会话配置，`workers[].translate` 和 `workers[].agentStats` 分别给出两套统计。
 - `POST /settings`：
   - `workers` 整池保存 → `mergeSavedWorkers`：key 留空或仍是掩码 = 按 id 沿用明文；`concurrency/profile` 一并保存。**请求带了 `profile`（含默认档 `{id:''}`）就用请求值**，没带才沿用旧值——默认档 id 是空串，不能拿真假判断。
-  - `workerOff`：**随 `workers` 整池保存时以本次提交为准**（每行 true/false 全量），避免「重新勾选启用后旧停用项残留」；只提交 `workerOff`（工作区页单卡开关）时按 id 增量合并。
+  - `workerOff`：**随 `workers` 整池保存时以本次提交为准**（每行 true/false 全量），避免「重新勾选启用后旧停用项残留」；只提交 `workerOff`时按 id 增量合并。
   - `llm.workerId` / `agent.llm.workerId` 正常合并保存；`schedulerOptionsFrom` 只挑调度器认识的键，不会把 `workerId` 灌进调度器。
   - 请求末尾统一 `sanitizeSelections()`：选中 id 不存在/被停用 → 翻译/Agent 落到第一个启用端点；工作区无效则清空为「跟随」；写回配置。
   - 删除 `workerRoles` 的读写（收到该字段也忽略，不再落库）。
-- `POST /auth`：仍是站点清单全量覆盖（端点/model/key/concurrency 以站点为准），但：
-  - 同一 profile id 时 `profile.values` **按 key 合并**（站点新值优先）——站点默认档不带 `reasoning_effort`/`thinking_format`，全量替换会抹掉本地思考设置；站点显式发 `__default__` 仍能清空。
-  - `off` 按 id 沿用（daemon 独有概念）；新 id 默认启用。
-  - 合并后 `applyPool()` + `sanitizeSelections()`：当前选中的 id 被删/停用 → 自动回落到第一个启用端点。
-- `GET /workspace`：响应含 `pool`（掩码 key + 协议 + 停用 + per-worker 统计，**不含 role**）与顶层 `selection`；端点卡片的**渲染**已移到设置页（§6.1），`pool` 仅供 `#ws-worker` 下拉与测试接口使用。
-- `POST /workspace/config`：接受 `workerId`；空 = 跟随；非空必须是**启用端点**，否则 400 `端点不在池里：<id>`；保存后同样 sanitize。
-- `POST /workspace/test-worker {id}`：用 `findWorker` 查全量池，停用/池外也能测；入池的用翻译调度器，池外/停用用助手调度器兜底。
-
-**`agentPoolExplicit` 已删除**（原来在 `server.mjs` 与 `index.mjs` 各有一份重复实现），「助手池显式/跟随」这套概念整体消失。
+- `POST /auth`：**不再覆盖端点池**（2026-12 起任何 `workers` 数组一律忽略）。历史语义（保留作演进记录）：曾按站点清单全量覆盖端点/model/key/concurrency，并按 id 合并 `profile.values`、沿用 `workerOff`、合并后 `applyPool()` + `sanitizeSelections()`。现行端点池唯一写入口是 `POST /settings`。
+- `GET /workspace` 返回 `pool`（掩码 key、协议、停用状态和端点统计）与顶层 `selection`。工作区按通道显示选择，端点管理见 §6.1。
+- `POST /workspace/config` 接受 `lanes` 或 `laneUpdate`，校验启用状态和固定端点去重。`llmAdjusted` 报告翻译固定并发上限的自动调整，见 spec-14 §3.4。
+- `POST /workspace/test-worker` 可按 `id` 探测已保存的模型或直接传 `worker` 测试草稿。启用端点走翻译调度器，池外或停用端点由 Agent 调度器兜底。
 
 ## 6. UI
 
@@ -239,18 +225,14 @@ qwen3 的提示词兜底与强度联动：显式非 `none` 强度 → **不追�
 
 **这里是端点管理的唯一入口**（原 GPT 工作区页的只读端点折叠卡已删除，spec-14 §6）。
 
-- 标题与文案统一叫**端点**（不再叫翻译器）：`端点池（每行一个端点 / 模型 / Key；保存后立即生效）`。
-- **批量添加**：模型（每行一个）× Key（每行一个）笛卡尔积 → 逐个生成卡片；重名自动加 ` (2)` 后缀。校验文案沿用站点：「API端点不合法 / 请至少输入一个模型 / 存在重复的模型名 / 请至少输入一个 Key / 存在重复的 Key」。**生成后自动逐个直发一次测试**（内联测，不要求先保存），卡片测试行显示各自结果，批量提示汇报「测试通过 N / 总数」。
-- **卡片**：标题行（显示名称 + 启用勾选 + 改名 + 测试 + 删）／字段行（接口格式 → 该档露出的参数 → 并发 → 端点 → 模型 → key → 保持端点）。**没有用途下拉**。默认档会多出「思考参数（格式）」与「思考强度」两个下拉；格式行的 `auto` 按端点/模型名识别（§3.4）。
-- **角色徽标**：按三处选择解析出该端点的实际用途，显示 `翻译 + Agent` / `翻译端点` / `Agent 端点` / `工作区端点` / `未使用`。
+- 端点列表使用 `POOL_ITEMS` 管理草稿。新增、复制、编辑、重置预设后可测试当前草稿或保存整个端点池。复制为新条目时使用独立身份。
+- 在 Responses 弹窗切换 OAuth 时，`effectiveEndpoint()` 统一返回 `https://api.openai.com/v1`，覆盖「保持端点」。同次编辑切回 API Key 恢复原地址。预览、模型目录、探测、提交和保存使用同一地址。OAuth 载荷不带普通 Key 或继承标志，服务端校验地址和保留头，强制 `store:false`、`stream:true` 并过滤不支持的字段。
+- **角色徽标**按翻译、Agent 和各通道的固定端点解析。通道显示 `翻译区N`，多重用途用 ` + ` 连接。无通道命中时按 `workspaceOverride` 补充 `工作区端点`。轮转池内的端点不因此获得通道徽标。
+- **胶囊左键菜单**：点击端点胶囊打开浮动菜单，除「设为翻译端点 / 设为 Agent 端点」外新增「设为翻译区1 / 设为翻译区2」——直接 `POST /workspace/config { laneUpdate: { index: 0|1, workerId } }` 写入 GPT 工作区两条 lane（「翻译区」即工作区端点）。当前占用项禁用并标「当前」，未保存项标「先保存」、停用项标「已停用」并禁用；成功后同步 `POOL_LANES` / `POOL_SEL` / 下拉与胶囊徽标，`llmAdjusted` 时 toast 提示并发上限已调整。
 - **统计行**：`协议 <protocol> · 翻译 <成功/失败/请求数> · Agent <成功/失败/请求数>`，数据来自 `GET /settings` 的 `workers`（含 `poolForWorkspace()` 的 per-worker 统计）。
-- **改名按钮**：`POST /settings/rename-worker {from,to}`——服务端原子迁移 `workers[].id`、`workerOff` 键与三处选择键（`llm.workerId` / `agent.llm.workerId` / `workspace.workerId`+`secondaryWorkerId`），成功后重载整池；重名 409、不存在 404。`POOL_DIRTY` 时先拒绝（改名会重载整池，不能冲掉未保存编辑）。id 是全链路关联键，**不支持在卡片里直接编辑**（保存合并按 id 对位）。
-- **测试按钮**：每张卡一个「测试」，已保存端点调 `POST /workspace/test-worker {id}`；**未保存的新卡片**（含「＋ 空端点」与批量生成）把当前表单值作为内联 `worker` 对象直测（`POST /workspace/test-worker {worker}`，服务端不查池），结果**显示在卡片内**（通过/失败 + 错误信息 + 延迟），不只走 toast；停用或池外的端点也能测。
-- `preserveEndpoint` 语义对齐站点：**手工指定过端点就默认勾上**，勾上时切接口格式不改端点；取消勾选则重置为该档默认端点。
-- 空池**不放占位卡**（会被误当成一个端点保存），只给一行提示。
-- 所有控件靠 `data-f` 认身份，**不用 `children` 下标**（原实现用 `row.children[0..2]`，加控件必然串位）。
-- 保存 `POST /settings { workers, workerOff }`，每一行都提交 `true/false`；提示「端点池已保存并生效」。
-- **未保存保护**：卡片增删改会置 `POOL_DIRTY` 标志；切到设置页时若标志为真则**不重绘**端点池（避免丢掉正在编辑的内容）；保存后清除标志。标志为假时才用 `/settings` 的最新数据重绘。
+- 改名走 `POST /settings/rename-worker {from,to}`，同步更新停用表、用途、通道和子池引用。保存 `POST /settings {workers,workerOff}` 后重读配置。
+- 快捷切换角色或通道只更新选择、下拉和徽标。必要的整池重载按已保存的 `id` 重新绑定弹窗，`_uid` 只标识草稿。目标消失时保留输入并提示冲突，禁止将修改写到其它端点。迟到结果不得覆盖新弹窗。
+- `POOL_DIRTY` 保护其它未保存条目。密钥复制仅限回环控制台的 `POST /settings/worker-key`，明文只进剪贴板。
 - 凭据摘要：`端点池 N 个（启用 x / 停用 y）· 翻译：<id> · Agent：<id>`。
 
 ### 6.2 设置页「翻译设置」与「Agent 设置」
@@ -265,26 +247,25 @@ qwen3 的提示词兜底与强度联动：显式非 `none` 强度 → **不追�
 
 ### 6.3 GPT 工作区页
 
-- **运行控制**顶部：`工作区端点 <select id="ws-worker">`，选项 = 「跟随翻译设置（当前：<生效翻译端点>）」+ 所有启用端点。改动即 `POST /workspace/config { workerId }`，toast「下一个工作区任务生效」。轮询只在选项签名变化时重建，避免 1.5s 刷新打断下拉。
+- 运行控制按通道显示启用端点和轮转选项，主通道可跟随翻译设置。更改对下一任务生效。
 - 旁边一个「**端点池（设置）→**」按钮（`#ws-pool-manage`），切到设置页端点池——端点的**编辑/启停/测试/统计**全部在设置页完成（§6.1），工作区页**不再渲染只读端点卡片**。
 - 运行控制里另有「**账号续期：未配置/已配置 →**」链接（`#ws-auth-link`），跳到设置页「站点与凭据 → 账号自动续期」（spec-18 §7）。
 
 ## 7. 油猴侧
 
-本轮**未改动**油猴脚本的端点语义；以下为 spec-15 首批实施时的既有约定：
+浏览器端自行维护站点翻译器。向 daemon 同步凭据时只带 `token`、`origin`、`auto`，详见 spec-11。
 
-- `readWorkspaceGptWorkers` 透传 `concurrency` 与 `profile`：站点配好的接口格式与思考参数不该在同步时丢。
 - **引擎段只支持 openai-completions**：浏览器直连 Anthropic 类端点会被 CORS 拦（上游要靠 `anthropic-dangerous-direct-browser-access`），daemon 走 `daemon/proxy.mjs` 没这个问题。
-- 油猴队列工具栏的「运行翻译器 ▾」是**浏览器端自己的队列**，与 daemon 的三个端点下拉互不影响。
+- 油猴队列工具栏的「运行翻译器 ▾」只作用于浏览器端队列，与 daemon 的端点选择互不影响。
 
 ## 8. 不变量
 
-1. `config.workers` 是端点清单的唯一事实源；`off` 与三个 `workerId` 永远按 id 关联，id 变了等于换了一个新端点。
-2. key 明文只在本机：所有读接口一律掩码，保存时空值按 id 沿用。
-3. `concurrency` 永远不参与调度——并发只由两个全局并发门决定。
-4. 内部消息形状是 OpenAI 中立的；任何协议细节都不许渗进 `agent-*` / `estimateTokens`。
-5. `UI_HTML` 是模板字面量：内嵌 JS 里写正则 `\/` 会被吃掉变除法（`/^https?:\/\//i` → 除法，页面静默半残），一律用 `startsWith` 之类；换行写 `'\\n'` 或 `String.fromCharCode(10)`。
-6. 默认档的思考参数只在**显式选了强度**时发送；站点推送 `profile:{id:'',values:{}}` 时行为与旧版逐字相同。
+1. 以 `config.workers` 为清单，停用表、角色与通道按 id 关联。
+2. 设置查询只传掩码，API Key 留空按保存的 id 沿用。
+3. 调度使用 `maxInFlight` 与 `threshold.concurrencyLimit`，限额按调度器实例计算。
+4. 中立消息和专用回放数据分开保存，协议格式由 `llm-protocol.mjs` 转换。
+5. 控制台改动后验证整页脚本解析和交互。
+6. 思考参数按有效协议和型号处理，最终请求合并后再校验。
 7. think 框剥离只影响 `content`；`reasoning` 永远不参与行数校验、段缓存键与重试判定。
 8. 「必须选一个」：翻译/Agent 选择为空或失效时落到第一个启用端点，**不做全池轮转**；工作区空值跟随翻译设置。
 9. `workerRoles` 是遗留键：不读、不写、不迁移角色；任何新代码都不许再依赖它。
@@ -294,12 +275,9 @@ qwen3 的提示词兜底与强度联动：显式非 `none` 强度 → **不追�
 
 | 套件 | 覆盖 |
 |---|---|
-| `daemon/protocol-test.mjs`（78） | 端点归一化 ×3 协议 ×4 输入形态、查询串保留、请求头 ×3 + openrouter 特例、请求体 ×3（system 位置 / tools 三形状 / 工具回填三形状 / 角色合并 / max_tokens 必填 / store:false）、profile 参数注入 ×5 + `__default__` 剥离、**默认档 10 种思考格式 + 自动识别矩阵 + 值收敛 + qwen3 `/no_think` 联动**、**think 框多标签/属性/多块/未闭合**、**reasoning 字段回落**、响应解析 ×3 |
-| `daemon/pool-test.mjs`（34） | 归一化与字段裁剪、`poolEnabled`、`resolveWorkerId` 矩阵（命中/停用/缺失/空池/候选顺序）、`resolveSelections`、`poolSummary`、迁移不再产生 roles、`/auth` 合并保留停用、保存合并（含整表 `workerOff` 重新启用、掩码 key 继承、默认档思考字段、未带 profile 沿用旧值）、`findWorker` |
-| `daemon/daemon-test.mjs`（182） | key 合并、默认选择 = 第一个启用端点、翻译/Agent 选择经真实 mock 请求验证使用对应 key、停用选中端点后自动回落并落库、`/auth` 按 id 保留停用与选择、整池保存重新启用、三协议翻译请求、三协议 Agent 工具往返、**默认档各家思考参数经真实 mock 发出**、**think 框剥离/reasoning 回落**、`/workspace` 的 pool/selection、`/workspace/config` 覆盖校验、`/workspace/test-worker`、**`/settings` 下发端点统计**、`/ui` 端点池与两个下拉断言、**`/ui` 无 `ws-pool-fold`、有 `ws-pool-manage` 与端点测试入口** |
-| `daemon/translate-test.mjs`（35） | 分段/缓存/上下文/选择端点后的调用路径（含自定义调度器兜底） |
-| `daemon/quality-test.mjs`（38） | 质检/处理链/提示词/术语 IO/LG 对齐等纯函数 |
-| `tools/.e2e-pool-gui.js`（24） | 端点池标题、无用途下拉、翻译/Agent 两个下拉、批量添加与接口格式联动、选择保存与回读、摘要文案、默认档思考字段、整池保存保留选择、空池清空选择 |
-| `tools/.e2e-workspace-gui.js`（45） | 队列/镜像/控制面、`#ws-worker` 渲染与持久化、**工作区页不再有只读端点卡**、**设置页端点卡的角色徽标/统计/测试按钮**、队列分页/签名跳过/↑↓/拖拽/筛选/清空、账号块与工作区入口 |
+| `daemon/protocol-test.mjs`、`daemon/pool-test.mjs` | 请求体、响应终态、型号矩阵、预设与保存重载、旧配置及第三方兼容 |
+| `daemon/agent-test.mjs`、`daemon/daemon-test.mjs` | 工具回放、预算、端点选择、交错用量、并发与实际派发、配置拒绝时零发送 |
+| `daemon/chatgpt-oauth-test.mjs`、`daemon/acp-test.mjs` | OAuth 替身与本机 ACP 路径 |
+| `tools/.e2e-pool-gui.js`、`tools/.e2e-workspace-gui.js` | 切换、编辑、冲突、迟到结果、保存重开、徽标及通道 |
 
 `mock-llm/server.mjs` 相应加了 `/v1/responses` 与 `/v1/messages` 两条路由：进来时把请求体归一成 `messages` 让老逻辑复用，出应答时按协议转回各自形状（含 `function_call` / `tool_use` 两种工具响应）。

@@ -6,11 +6,18 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const imp = (name) => import(pathToFileURL(path.join(here, name)).href);
-const { Store } = await imp('store.mjs');
+const { Store, workspaceLogDirFor } = await imp('store.mjs');
 const { createReviewService } = await imp('review-service.mjs');
 
 const TEST_DB = path.join(here, '.test-review.db');
+const removeLogDirFor = (dbPath) => {
+  const logDir = workspaceLogDirFor(dbPath);
+  const parent = path.dirname(logDir);
+  if (path.basename(parent) === 'logs') return;
+  try { fs.rmSync(parent, { recursive: true, force: true }); } catch { }
+};
 for (const suffix of ['', '-wal', '-shm']) { try { fs.unlinkSync(TEST_DB + suffix); } catch { } }
+removeLogDirFor(TEST_DB);
 const store = new Store(TEST_DB);
 const quiet = { log: () => { }, error: () => { }, warn: () => { } };
 
@@ -460,5 +467,6 @@ await t('缺少 store/makeClient → deps_unavailable', () => {
 
 store.close();
 for (const suffix of ['', '-wal', '-shm']) { try { fs.unlinkSync(TEST_DB + suffix); } catch { } }
+removeLogDirFor(TEST_DB);
 console.log(`\n审校队列：${pass} 通过 / ${fail} 失败`);
 process.exit(fail ? 1 : 0);

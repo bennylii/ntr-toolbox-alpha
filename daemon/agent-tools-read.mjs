@@ -123,6 +123,7 @@ export function createReadTools({ store, engine, makeClient, log = console, text
     },
     {
       name: 'list_chapters',
+      readScope: r => ['catalog', r.book],
       description: '列出一本书的章节目录（章数、chapterId、标题、原文时间、卷归属）。只读，不抓整本正文。'
         + '文库可传 volumeId 只看某卷；页码用 offset/limit。想知道「这本书有多少章 / 某章在哪」时先调它。',
       parameters: {
@@ -167,6 +168,7 @@ export function createReadTools({ store, engine, makeClient, log = console, text
     },
     {
       name: 'read_chapter',
+      readScope: r => ['chapter', r.book, r.book.startsWith('wenku:') ? r.volumeId : '', r.chapterId],
       description: '读取某一章的原文与译文（按段落对齐：jp = 日文原文，zh = 该译者的译文，未译处为空串）。'
         + '只读单章，不抓整本；用 offset/limit/maxChars 控制返回体积。段号 n 从 1 开始，可直接引用。'
         + '原文为空（sourceEmpty=true）且是 web 六源站时，可调 sync_source(scope=chapter) 同步原文后再读。',
@@ -259,8 +261,9 @@ export function createReadTools({ store, engine, makeClient, log = console, text
     },
     {
       name: 'list_reviews',
+      readScope: (_, args) => ['reviews', args.book || ''],
       description: '列出审校队列（chapter_edits）：待审/已应用/已驳回/失效的逐行修句提案。只读，不写站点。'
-        + '用来回答「还有多少条待审 / 哪些已应用 / 哪些因原文变化失效」；应用请让用户在控制台「审校」页操作。',
+        + '可用来查看进度或为 delegate_review 选取同一本书的待审 GPT 提案编号。',
       parameters: {
         type: 'object',
         properties: {
@@ -285,7 +288,7 @@ export function createReadTools({ store, engine, makeClient, log = console, text
           total: out.total,
           summary: out.summary,
           reviews: out.rows.map((r) => ({
-            id: r.id, bookKey: r.bookKey, chapterId: r.chapterId, lineNo: r.lineNo,
+            id: r.id, bookKey: r.bookKey, chapterId: r.chapterId, volumeId: r.volumeId, translator: r.translator, lineNo: r.lineNo,
             source: r.source, state: r.state, at: r.createdAt, error: r.error,
             oldText: cut(r.oldText, 200), newText: cut(r.newText, 200),
           })),

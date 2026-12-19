@@ -332,14 +332,17 @@ export class CrawlerService {
   }
 
   // ---- Agent sync_source：单章原文同步（抓 + 写回一个临界区；失败不静默回退）----
-  async syncChapter({ providerId, novelId, chapterId, client, force = false }) {
+  async syncChapter({ providerId, novelId, chapterId, client, force = false, signal, beforeWrite }) {
     return this.runExclusive(async () => {
+      if (signal?.aborted) throw new Error('aborted');
       const chapter = await this.#getChapterRaw(providerId, novelId, chapterId);
+      if (signal?.aborted) throw new Error('aborted');
       const paragraphs = Array.isArray(chapter && chapter.paragraphs) ? chapter.paragraphs : [];
       // 空段落绝不写站点：宁可失败也不能把源站章节清空成 0 段
       if (paragraphs.length === 0) {
         throw Object.assign(new Error('源站章节为空（0 段），拒绝写入站点'), { code: 'crawler_empty_chapter' });
       }
+      beforeWrite?.(paragraphs.map(p => String(p ?? '')));
       const result = await writeChapterSource({ client, providerId, novelId, chapterId, paragraphs, force: force === true });
       return { paragraphs: paragraphs.length, ...result };
     });

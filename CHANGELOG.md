@@ -2,6 +2,151 @@
 
 All notable changes 按版本记录；版本号跟随油猴脚本 `@version`。
 
+## 未发布（user.js + daemon v0.8.0-alpha.26）
+
+### 新增（助手待发送队列）
+
+- 助手回复或等待审批时可继续发送消息。同一会话按顺序逐轮处理，输入框上方能查看和取消待发消息。刷新页面或切换会话后队列保留。停止、失败或重启服务后，点「继续发送」可从剩余的第一条接着发。
+
+### 新增（助手上下文压缩与网络自动重发）
+
+- 助手输入 `/compact` 可手动压缩上下文：已结束的旧轮次并入摘要，保留最近消息，不删除时间线；运行中拒绝执行。历史太短、没有旧轮次或摘要失败会说明原因。
+- 模型请求遇到网络波动、429/5xx、超时等可恢复失败时自动按指数退避重发，默认首次 5 秒、封顶 300 秒、次数不限；设置页可调整或关闭，等待中可用 `/stop` 中断。内容过滤、截断、凭据等确定性错误不重发。
+
+### 修复（架构审阅的 20 项问题）
+
+**升级前请先备份数据库和同级 `logs/`**。首次用新版运行 `status` 也可能迁移日志。使用过 Responses 流式翻译的项目，请按[升级与历史译文复核](daemon/README.md#升级与历史译文复核)检查旧译文。各批次的复现条件和验证结果见[修复记录](docs/alpha-26-repair-plan.md#实施结果与验证边界)。
+
+- **响应完整性**。Responses 流必须有一致的完成事件。断流按传输预算重试，耗尽后该段失败。残句不会进入段缓存或上传，损坏的工具批次整批停止。其它 HTTP 协议显式开流会在发送前提示。段缓存升级为 `v2:`，保留旧行和完成进度。可按书和时段查候选章，在工作区指定起始段试译后人工复核。
+- **请求调度**。全局和单端点并发在派发时一起扣减，RPM 按实际发送间隔计算。令牌准备不占请求名额，重发、重试和探测重新排队。翻译与 Agent 各自限流，术语任务使用任务输出上限。并行请求的用量分开记录。
+- **助手会话**。Google 工具回放保留原始顺序、签名和服务端 ID。切换协议时隔离专用数据，Qwen3 不再改写原文。中断时补齐工具回执，数据变更后只允许重读受影响的范围。对话、摘要和标题按最终请求预留输出空间，重启恢复保存的助手参数。最新指令和工具组仍超限时保留原文并提示所需窗口。
+- **翻译与队列**。已有章节失败后再遇内存超限也会停当前通道。补发和二分时保留原译整行相同的合法缩写。生产队列停止生成站点写回操作，首次启动服务后将遗留操作退役并保存原状态、载荷和时间。
+- **日志**。按完整数据库路径隔离任务和前端日志。旧目录有歧义时保留原件并提示，迁移中断后可重试。日志详情从末尾分块读取，空闲轮询不读任务日志文件。
+- **模型与控制台**。修正 OpenAI 官方 `gpt-5-mini` 预设和采样参数，按 Gemini 型号校验思考预算或强度。OAuth 预览、测试、保存统一使用官方地址。快捷切换用途时保留草稿，整池刷新后按已保存 ID 关联弹窗，目标消失时提示冲突。
+- **用户脚本**。面板版本与脚本头一致，开发版生成前校验版本。手动、自动和控制台请求共用同页在途推送，服务端确认成功后才更新指纹。失败时允许用相同凭据重试。
+
+### 修复（助手：历史工具调用丢失工具名 → read_skill/list_skills 死循环）
+
+- 现象：live 会话 `d067c85b`（318 条消息）连续 **101 次 `read_skill(agent-charter)` + 53 次 `list_skills`**，24/100 步上限反复触发；模型一直停在「加载技能」，从未进入术语任务。
+- 根因：`daemon/agent-session.mjs` 的 `buildMessages` 把历史 assistant 工具调用写成了 **OpenAI 线上形状** `{type:'function', function:{name,arguments}}`，而 `daemon/llm-protocol.mjs` 的三协议转换只读内部中立形状 `{id,name,args,argsRaw}`。发请求时工具名变成空串、参数变成 `{}`（用 live 会话前 8 条消息复跑，wire request 实测 `function.name:""` / `function.arguments:"{}"`）；模型看到自己调用了一个「无名工具」，于是不断重试同一个技能。
+- 修复：`buildMessages` 改为输出中立形状；`llm-protocol.buildRequest` 在边界统一归一化 `tool_calls`（兼容旧 OpenAI 线上形状，防止其它调用方再踩）；`DEFAULT_AGENT_SYSTEM` 明确「同一会话内 agent-charter 只需成功加载一次」。
+- 测试：`agent-test` **56/0**（新增 `buildMessages → buildRequest` 工具名/参数不丢失回归）、`protocol-test` **91/0**（新增旧形状兼容）、`daemon-test` **242/0**。修复后用同一 live 会话历史复跑，4 个工具调用均恢复为 `read_skill` + `{"name":"agent-charter"}`。
+
+### 新增（助手：运行中的会话显示转圈）
+
+- 侧栏会话行的运行中指示由静态小方块改为**旋转圆环**（`.sess-run` + `@keyframes nta-spin`），当前会话标题前也显示同款小转圈（`#agent-runspin`，随 `AGENT.running` 显隐）；`prefers-reduced-motion` 下保留圆环但停止旋转。
+- 运行状态实时化（此前侧栏 `running` 只在打开助手页/切换标签时由 `/agent/config` 刷新，发消息后不亮）：快照是权威值，活动事件（`user_message`/`assistant_message`/`tool_result`/`step`/`doing`/`decision`/`question`）即时点亮、`turn_end` 熄灭；`agentSend` 在 `/agent/message` 返回后立即置位——既有会话再次运行也会亮（不只是新建会话）。`agentMarkRunning` 仅在状态变化时重渲染侧栏，事件流刷新不会整表重建。
+- 测试：headless Chrome + 慢速假 LLM 实测两轮（新建会话 / 既有会话）：运行中 `.sess-run` 与 `#agent-runspin` 的 `animation-name` 均为 `nta-spin`，结束后两者都消失；`.e2e-agent-session-ops` **16/16**、`/ui` 内联脚本解析通过。
+
+### 新增（助手：会话标题自动生成）
+
+- 背景：新建会话的标题只是占位（`agent` / 首条消息切片 / 「新会话」），会话一多侧栏全是无意义名字；手动重命名又容易忘。
+- 存储（`daemon/store.mjs`）：`agent_sessions` 新增 `titleAuto`（`1` = 标题仍是占位、可在首轮结束后自动生成一次；`0` = 固定/用户命名）。旧库启动补列时把 `''` / `'agent'` / `'新会话'` 升级为 `titleAuto=1`（只升级明显占位的历史会话）；`createAgentSession` / `touchAgentSession` 支持该字段。
+- 生成（`daemon/agent-session.mjs` `generateTitle`）：仅当 `titleAuto=1` 时用**第一条用户消息**请求模型起短标题（`TITLE_SYSTEM`，≤20 汉字；`cleanAgentTitle` 去引号/书名号/首尾标点、限长 30），成功写库并置 `titleAuto=0`；模型失败或空标题则保留占位、下轮重试。生成期间用户手动改名（已被置 0）不会覆盖。
+- 触发（`daemon/agent-loop.mjs`）：首轮成功收尾（无工具调用的最终答复）后异步生成，不阻塞返回；成功后 `emit({type:'title'})`，SSE 推给控制台。`/agent/message` 自动建会话、CLI `agent` 新建会话、控制台三个建会话入口均带 `autoTitle`；`/agent/session/rename` 置 `titleAuto=0`。
+- 前端（`daemon/ui/agent.js`）：SSE 收到 `title` 立即更新顶栏会话名与侧栏会话行；轮询回落路径在 snapshot 标题变化时同样刷新；`/new [标题]` 显式给标题时不自动改名。
+- 测试：`agent-test` **55/0**（新增 generateTitle 清洗/titleAuto=0 不调用、runTurn 首轮结束发 `title` 事件 3 条）；`daemon-test` **242/0**（新增 1 条 HTTP：autoTitle 会话自动生成标题 + `title` 事件重放 + 重命名后不再覆盖）；`quality-test` **38/0**；`.e2e-agent-ui-mention` **13/13**、`.e2e-agent-session-ops` **16/16**。临时 daemon + headless Chrome 实测：建 autoTitle 会话发首条消息后，顶栏 `#agent-title` 与侧栏会话行都自动变为生成标题。mock 对「会话标题生成器」请求不再覆盖 `stats.lastSystem`（后台标题请求会干扰依赖该字段的助手 e2e）。
+
+### 新增（控制台项目页：一键刷新文件名 / 单本「获取标题」）
+
+- 背景：很多书只登记未跑过翻译，`books.title` 一直为空；侧栏「当前项目」与顶栏切换器用 `title || key` 兜底，于是一大批书直接显示成 `web:provider/id` 这种像地址的 key（live 库 1708 本里约 1229 本无标题）。之前只有跑翻译/术语管线时才会顺带写入站点书名。
+- 接口（`daemon/server.mjs`）：`POST /books {action:'refresh-titles', keys:[...], offset?, limit?}`——按「书 key 快照 + offset/limit 分页」拉站点元数据补标题（`titleZh||titleJp||title`），有界并发 4、单批 ≤200；用快照+offset 推进，避免「站点也没标题的书」被反复重选空转；遇到 401 立即停批并回 `needAuth:true`；返回 `{total, checked, updated, unchanged, failed, nextOffset, done, errors}`。单本 = `keys:[key]`。
+- 前端（`daemon/ui/books.js` + `layout.html`）：项目页工具栏新增「一键刷新文件名」按钮 + 进度（对当前所有「无标题」书分批刷，每批后刷新列表显示进度，凭据失效即停并提示）；每张无标题卡片在操作区多一个「获取标题」按钮，只刷该本。标题补上后卡片不再显示 key、单卡按钮自动消失（摘要签名含标题，变化即重建 head）。
+- 测试：临时 daemon + mock 8790 实测 `refresh-titles` 分页（limit=2，3 批把 3/6 本补成「mock 测试书」）、单本路径、`keys:[]`→400；headless Chrome 实测「一键刷新文件名」与单卡「获取标题」按钮均把地址替换为书名、单卡按钮随之消失。`daemon-test` **241/0**（新增 1 条）、`quality-test` **38/0**。
+
+### 新增（助手界面：书籍名可点击打开站点页面）
+
+- 布局（`daemon/ui/layout.html` + `styles.css`）：助手页顶部原来同时挤着「状态行 + 技能/系统指令/停止」，宽屏也会折成两行。现把顶部收敛为**单行**（＋新会话 / 自动批准写入 / 会话标题 / 绑定徽标 / 重命名 / 删除），把状态行与「技能 / 系统指令 / 停止」移到输入框上方的**底栏工具栏**（`.composer-toolbar`，宽度对齐 `--col`，状态过长省略号；≤700px 顶部仍自动换行）。
+- 会话范围（`daemon/ui/agent.js` `renderAgentSessions`）：侧栏「项目 / 会话」**只铺当前项目（`PROJECT`）+ 未绑定（通用）**的会话，其他项目不再显示（项目多时列表不再被无关会话塞满）；当前打开会话所属项目始终保留，避免切到别的项目的会话后它从列表消失；计数改为「匹配 / 当前范围内」。切换顶部当前项目会立即重新过滤；打开会话导致所属项目变化时也会重渲染侧栏。
+
+- 助手页里显示书籍名的地方现在都能点开对应站点页面（新标签 `target=_blank` + `rel=noopener noreferrer`）：顶栏「绑定：<书名>」徽标（`#agent-book-badge`）、状态行「项目 <书名>」（`#agent-status`），以及侧栏会话分组标题（`.sess-group`）。「通用会话」（未绑定书）保持纯文本不可点。
+- 链接生成（`daemon/ui/agent.js` 的 `agentBookSiteUrl(key)`，纯前端）：复用 `/status` 每本书已带的 `kind/providerId/novelId/origin`——`web:<p>/<id>→/novel/<p>/<id>`、`wenku:<id>→/wenku/<id>`；origin 取书自带 origin，**回环/私网/mock 一律回退 `https://n.novelia.cc`**（与 `workspace-runner` 的 `pickSiteOrigin` 同口径，避免把用户指到 127.0.0.1）。无标题书的标签回退成 key，但链接仍按 providerId/novelId 正常生成。不新增 `/status` 字段（不加轮询负载）。
+- 测试：临时 daemon 播种 4 本书（真实 origin / mock origin / 文库 / 空标题）+ 5 个会话，headless Chrome 实测——web/文库/空标题/通用 四种会话的徽标、状态行、分组标题 href 全部正确；mock origin 的 `http://127.0.0.1:8790` 正确回退为 `https://n.novelia.cc/novel/mock/m1`；通用会话无 `<a>`。`daemon-test` **241/0**（`/ui` 守卫新增「包含 agentBookSiteUrl + agent-book-link」断言）、`quality-test` **38/0**。
+
+### 修复（控制台「项目」页：项目过多时打开/展开卡死）
+
+- 背景：live 库有 **1708 个项目**。原 `renderBooks()` 每次 `refresh()` 都为全部项目各建一张 `.proj-card`（innerHTML 解析 + 每张约 6 个事件监听），并 `table.innerHTML=''` 整表重建；`renderProjectSelect()` / `renderJobs()` 每次 refresh 还各重建 1708 个 `<option>`。打开项目页或任何会触发 `refresh()` 的操作（含展开后的应用/恢复）都会一次性铺 2.5 万+ DOM 节点、绑上万监听，主线程长时间阻塞 → 表现为「卡死」。`/status` 另有 N+1：对每本书各跑一次 `listProgress` 只取条数（1708 次查询）。
+- 渲染（`daemon/ui/books.js`）：项目列表改为**窗口化渲染**——默认只渲染前 `BOOKS_RENDER_PAGE`（60）张卡片，不足靠「显示更多」按钮按页加载；顶部新增搜索框 `#books-query`（标题 / key，大小写不敏感，150ms 防抖）+ 计数 `#books-count`。渲染改为**增量对账**：仅创建窗口内的新卡片、按 `bookSummarySig` 签名判断是否需要替换 head（签名未变不重解析、保留已展开的 `.proj-detail`），窗口外的卡片连同 LG 定时器一并销毁；用渲染序号丢弃并发渲染的旧结果。
+- 选择器缓存（`daemon/ui/core.js` / `jobs-status.js`）：`renderProjectSelect()` 与 `renderJobs()` 的 `job-book` 选项按「书籍列表 + 当前项目」签名缓存，列表不变时不再重写上千 `<option>`。
+- 服务端（`daemon/store.mjs` + `server.mjs`）：新增 `progressCountsByBook()`（一次 `GROUP BY`），`/status` 用它替代逐书 `listProgress().length`。
+- 测试：用 1708 本（各 30 章）临时库 + headless Chrome 实测——完整渲染 108ms/25,620 节点 → **7ms/900 节点**；现有卡片重渲染 147ms → **4ms**；连续 3 次 `refresh()` 1,716ms → **183ms**；展开详情 422ms → **19ms**（搜索、显示更多、展开详情、进度/规则/警告/章节表均正常）。服务端 `/status` 的进度统计 247ms → **19ms（13×）**。`quality-test` **38/0**、`daemon-test` **240/0**（含 `/ui` 内联脚本解析守卫）。
+- 说明：默认只显示前 60 个项目，可在搜索框按标题 / key 过滤，或点「显示更多」翻页；「共 N 个项目 · 当前显示前 M」实时反映总量与匹配数。
+
+### 新增（端点池：胶囊菜单「设为翻译区1 / 设为翻译区2」）
+
+- 交互（`daemon/ui/pool.js`）：设置页端点胶囊左键菜单新增「设为翻译区1」「设为翻译区2」，直接把该端点写入 GPT 工作区两条 lane（`POST /workspace/config { laneUpdate: { index: 0|1, workerId } }`，即工作区端点 1/2）；与既有角色项一致，当前占用的通道项禁用并标「当前」，未保存项 / 停用项标「先保存 / 已停用」并禁用；成功后同步设置页下拉、胶囊徽标与工作区状态，toast 标明「翻译区N（工作区端点 N）」，启用第二条通道触发 `llmAdjusted` 时同时提示并发上限已调整。
+- 接口（`daemon/server.mjs`）：`GET /settings` 新增 `workspaceLanes`（工作区各通道当前 `workerId`，通道设为 `__pool__` 时带 `workerIds`），不改动既有 `selection` 形状；前端 `POOL_LANES` 随 `loadSettings` 同步（`skipPool` 时也更新）。
+- 角色徽标（`formatWorkerRoles`）：显式分配到工作区通道的端点显示 `翻译区1` / `翻译区2`（单一角色不加「端点」后缀），无 lane 命中时才按原 `workspaceOverride` 显示 `工作区`；`__pool__` 不显示 lane 徽标；多角色沿用 ` + ` 连接。
+- 测试：`daemon-test` **240/0**（`/settings.workspaceLanes` 随 `secondaryWorkerId` 保存更新）；`tools/.e2e-pool-gui.js` **78/78**（菜单含两项、点击落库工作区 lane 0/1 并更新胶囊徽标、重开菜单当前项禁用、未保存副本两项禁用且提示先保存，并还原 lane 与 `maxInFlight`）；`workspace-test` 73/0。
+- 文档：spec-15 §5/§6.1/§9、`daemon/README.md`、`docs/architecture.md` 同步。
+
+### 新增（控制台：侧栏「项目 / 会话」搜索）
+
+- 交互（`daemon/ui/layout.html` + `styles.css` + `agent.js`）：侧栏「项目 / 会话」标题下新增搜索框（`#side-sessions-query`），按会话标题、项目标题、`bookKey` 实时过滤会话行（大小写不敏感）；有过滤时计数显示「匹配 / 总数」，无匹配显示「无匹配会话」，Esc 清空；折叠侧栏时搜索框随之隐藏；窄屏（侧栏整体隐藏）与移动端会话下拉不受影响（仍为全量列表）。
+- 验证：`daemon/ui.mjs` 组装的单 `<script>` 内联脚本 `new Function` 解析通过、`/ui` 冒烟 HTTP 200 且含搜索框。
+
+### 新增（控制台：前端日志模式 DevTools + 落盘 daemon）
+
+- 背景：前端（`daemon/ui/*`）原先零日志、零错误捕获，agent 轨迹或渲染/性能问题发生时全在浏览器里悄悄发生，daemon 侧看不到，难以定位。
+- 采集（`daemon/ui/diag.js`，随控制台页内联；**无页面面板**）：开关开启后把关键事件打到浏览器 DevTools 控制台并批量上报 daemon。类别：`console.error/warn/info`、`window.onerror` / `unhandledrejection`、`fetch` 失败与慢请求（>2s）、SSE 连接/重连/错误与每条 agent 事件（debug 级）、性能（`longtask`>50ms、内存采样）。按「最低级别」过滤；环形缓冲上限 400 条，800ms 批量 flush（失败 5s 退避、页面隐藏/卸载时 `keepalive` 补发，不递归记录 `/ui-log` 自身）。
+- `POST /ui-log` 向当前库的 `ui/ui-YYYYMMDD.ndjson` 追加日志，每次最多 500 条，服务端补 `at`。`GET /ui-log` 可列出、下载或查看最近记录，`POST /ui-log {action:'clear'}` 清空。生产库使用 `daemon/logs/ui/`，其它文件库使用同级 `logs/by-db/<数据库标识>/ui/`，启动清理 3 天前文件。
+- 设置页（`daemon/ui/layout.html` 本地服务 → 前端日志）：启用开关、最低级别、网络/SSE/性能三类开关（存 localStorage，不写 daemon 设置）、刷新/下载/清空按钮、目录与文件大小展示。
+- 验证：UI 内联脚本 `new Function` 解析通过；临时 daemon 冒烟 `POST /ui-log`（count=2，非对象条目跳过、空 entries 400）/ `GET list|download|read` / `clear` 全通、`/ui` 200 含区块。
+
+### 变更（GPT 工作区：旧任务日志搬磁盘 + 追加写 + 定期清理）
+
+- 背景：旧实现把每个任务的日志数组整体塞在 `workspace_jobs.logJson`，运行中每来一条日志（`pushLog`）就 `updateWorkspaceJob({logs})` 整段重写最近 1000 条 JSON——写放大严重（1100 条日志 ≈ 逐条重写几十万行 JSON），且旧日志永久占着 SQLite（live 库 1715 行 / 87630 条 / 约 22MB，单任务最多 1000 条，更早日志被截掉）。
+- 每个任务的日志追加到 `workspace/<task-sha1>.ndjson`。`daemon.db` 沿用同级 `logs/`，其它文件库使用同级 `logs/by-db/<数据库标识>/`，标识为含扩展名的规范化完整路径的 SHA-256。内存库各用独立临时目录。`logCount` 记录总条数，超过 1000 也保留。列表元数据查询不读取文件，详情默认取最近 1000 条。
+- 旧库迁移：启动时 `#migrateLegacyLogs()` 分小批（每批 50 行）把现有 `logJson` 搬到 NDJSON、清空 `logJson` 并写入准确 `logCount`，记录 `store.lastLogMigration = {rows, logs}`，serve 启动日志打印迁移统计；迁移一次性，二次启动不重复。
+- 运行期零写放大（`workspace-runner.mjs`）：`pushLog` 只 `appendWorkspaceLogs` 追加文件 + 更新内存里的 `activeLogs` 条目（最近 120 条 tail + 实时总数），**不再逐条 UPDATE SQLite**；任务收尾（`finally`）一次性 `setWorkspaceLogCount` 写回总数并清缓存。没有 `appendWorkspaceLogs` 的旧测试桩回退旧 logs 补丁路径。
+- 读路径：`state()` 默认（`logs=active`）对运行中任务用内存 tail/总数，无内存条目回退读文件尾 120 条；`logs=tail|all|full` 按需读盘 120 条；`logs=none|0` 不带；`compact=1` 语义不变。`GET /workspace/logs?task=` 返回 `logCount`（可 >1000）+ 最近 1000 条；控制台日志浮层计数显示服务器总数：「显示 X / 共 M 条（仅显示最近 1000 条）」，加载中显示「共 M 条（日志加载中…）」。
+- 清理与联动：`pruneWorkspaceLogs({maxAgeMs = 7 天, keepTasks})` 按文件 mtime 删除过期文件与无对应任务的孤儿文件（删除文件时对应行 `logCount=0` 并清 `logJson`），跳过 `keepTasks` 与 `state='running'`，文件缺失但 `logCount>0` 的残留行归零；`WorkspaceRunner.pruneLogs()` 自动把运行中 lane 与 `activeLogs` 任务加入 `keepTasks`。`serve` 启动立即清理一次并每 6h 清理（unref timer，退出/启动失败时 clear）。删除任务/`clear-done`/`clear-queue`/`clear-records`/`forgetBook` 同步删日志文件；`recover()` 对崩溃遗留的 running 行先 `recountWorkspaceLog` 按磁盘重算再重置为 pending（文件缺失时计数归零）。
+- `workspace-test` 覆盖运行期追加 1107 条日志、收尾写总数、旧库迁移、孤儿与过期清理、删除任务、恢复重计和多库隔离。各测试库只清理自己使用的日志目录。
+- 真机重启验证（live `daemon/daemon.db`）：启动日志「旧任务日志迁移到磁盘：2213 个任务 / 87630 条」；磁盘生成 **1715** 个 NDJSON（21.0MB），DB `logJson` 非空行 **0**、`logCount` 合计 87630（1715 行 >0，单任务最大 1000）；`GET /workspace?logs=active&compact=1` 约 2.89MB / 首次 120ms，`logs=tail` 1715 行可读盘取回 120 条，`/workspace/logs?task=` 返回 1000 条；HTTP 服务正常、空闲 3s CPU 0ms / RSS ≈119MB，旧 PID 已替换，端点池 126 个 worker 全部启用、`zen1` 选择未变，3080 的 dsh 进程未受影响。
+- 文档：spec-14 §4/§6/§9、`daemon/README.md`、AGENTS 陷阱、`docs/architecture.md` 同步为「磁盘 NDJSON + 追加写 + 总条数 + 7 天清理」。
+
+### 变更（端点池 / 任务队列同步彻底退役：页面只推凭据）
+
+- 背景：alpha.25 把「刷 token」与「导入翻译器」拆成两个信号，但仍保留 `withWorkers:true` 与「从站点导入翻译器」入口；用户确认 daemon 端点已远多于站点工作区，同步没有意义，且任何整表覆盖都有再次清空端点池的风险。本版直接把同步通道删掉，而不是继续加护栏。
+- 油猴移除工作区快照上行、`workspace_ops` 应用和工作区指纹。`daemonPushCredentials` 仅推送 `{token, origin, auto}`，内部意图为 `manual`、`auto` 或 `console-credentials`。指纹只含 `token` 和 `origin`。工作区任务仍可通过「加入 Daemon 队列」直投。
+- daemon：`POST /auth` 永久忽略任何 `workers` 数组并清凭据同步请求，端点池只在控制台设置页维护；`/ping` 固定 `pendingAuthWorkers:false`、`pendingWorkspace:false`、`pendingWorkspaceOps:0`；`/workspace/snapshot|request` 与 `/workspace/ops/claim|ack|retry` 对旧版页面只回 `{ok:true,disabled:true}`（不导入、不墓碑、不写回）；`auth-request.mjs` 只记 `{at,ua}`，删除 `withWorkers`/`isAuthRequestSatisfied`。
+- 控制台：删除「从站点导入翻译器」、工作区「镜像/快照/自动导入/从站点抓取新任务/同步已完成/恢复墓碑」等同步控件与死分支；队列页只保留本机任务（直投 + 原生新建）。端点卡片菜单与基础设置弹窗新增「复制 API Key」（`POST /settings/worker-key`，仅回环 Origin；明文只进剪贴板，不落 DOM、不写日志），取代原来的「显示」按钮。
+- 兼容：旧版油猴仍可推 token（`/auth` 接受并忽略 workers）；旧版轮询 `/workspace/snapshot` 会得到 disabled 响应，不报错也不影响本机队列。
+- 测试：`daemon-test` 240/0、`workspace-test` 69/0、`translate-test` 78/0、`auth-request-test` 7/0、`quality-test` 38/0、`lg-align-test` 65/0、`engine-test` 98/0；`.e2e-daemon-sync` 40/0、`.e2e-token-sync` 27/0、`.e2e-workspace-gui` 107/0、`.e2e-daemon-queue-add` 58/58。
+- 文档：AGENTS、`daemon/README.md`、`docs/architecture.md` §4.2/§4.3.1/§4.10/API 表、spec-11/14/15/17 更新为「同步已停用」，历史段落保留标注。
+
+### 修复（GPT 工作区：已完成任务重试无效 / ↑↓ 按钮没反应）
+
+- 症状 1：live 队列 2213 行（done 429 / pending 1784）里点 done 行的「重试」，行只从 done 变回 pending，却保留历史 `sortOrder`（done 最大 1707、pending 已到 2220），实际排到 1784 条待处理之后；端点没开跑时也不会自己动，看起来就是「重试无效」。
+- 修法：`retry` 对 `done` 行**一律重新排队到队首**（`queuedTop = top || wasDone`）；若所有 lane 空闲、端点 1 没有被用户显式暂停、任务可执行且书锁空闲，直接启动端点 1 并置「跑完即停」——只跑这本，不顺手跑其它 pending。返回 `{wasDone,queuedTop,autoStarted,autoStartSkipped}`，跳过原因（已有端点运行 / 端点已暂停 / 正在停止 / 任务不可执行 / 书锁被占用）写进 toast。`pause()` 只给真正暂停的 lane 标 `userPaused`，`start()` 清除；`failed`/`ignored` 重试仍是「只重置为 pending，等用户点开始」。
+- 症状 2：↑/↓ 走控制面 `move-up/move-down`，服务端只按全量 `sortOrder` 换相邻行；默认筛选隐藏 done/ignored 行，一次点击可能只跨过看不见的行（live 里运行行前一格就是已完成行），视觉上完全没有变化。
+- 修法：控制台新增纯函数 `wsMoveOrder(all, rows, task, dir)`，按**当前筛选下可见的行**定位相邻行，再提交完整顺序复用既有 `reorder`；相邻行正在运行时拒绝并提示「上一行/下一行正在运行，不能越过」，可见列表首/尾提示「已经在最前面/最后面」。拖拽提示去掉「并写回站点」。
+- 测试：`workspace-test` 62→64（done 重试置顶 + 空闲端点自动开跑且跑完即停、显式暂停过的端点不自动开跑、failed 重试不自动开跑）；`.e2e-workspace-gui` 102→107（`wsMoveOrder` 隐藏 done 行/边界/运行中相邻行、done 重试 toast）；`daemon-test` 240/0 覆盖控制面 done 重试返回自动开跑标记。
+
+### 修复（GPT 工作区：没跑完就被上报完成）
+
+- 症状：live 队列 429 条 `done` 里有 **262 条**进度没跑完（`progress.total>0 && finished<total`，如 14/18、1/14、0/395；9 条 `total=0` 是档位过滤后无目标的合法完成），日志在章节中途无失败/无暂停记录就出现「完成」。根因：翻译管线 `shouldStop()` 含内存守护（`rssLimitMB` 默认 500MB，daemon 基线已约 300MB）和 `maxChapters`，提前 `break` 后只按 `failed===0` 判 `done`，且停止原因没进入 `stats`，runner 同样只看 `failed===0`。
+- 管线：`translate-pipeline.mjs` 记录 `stopReason`（`aborted` / `memory` / `max-chapters`），`stats` 恒带 `aborted`、`stopped`、`complete`、`chaptersDone`；内存提前停止时本次运行 `state='failed'`、进度 `phase='failed'` 并写明「内存超过上限…提前停止（未完成）」，`maxChapters` 保留 `done` 但 `complete=false`（恰好处理完最后一章算 `complete=true`）。翻译管线 `rssLimitMB` 500→**2048**（`index.mjs` 的 `TRANSLATE_RSS_LIMIT_MB`，`translate-pipeline` 默认同步；术语管线保持 500）。
+- runner：`workspace-runner.mjs` 捕获本 job 自己的 `AbortController`（暂停信号/`!lane.running` 都按暂停回 `pending`，不再受同 lane 重启影响）；`stats.failed>0` 仍标「失败 N 章」；`stats.complete===false && stopped!=='max-chapters'` → `state='failed'` + 明确 `error`（含 `finished/total` 与原因）、`progress.phase='failed'`，绝不标 `done`；`stopped==='memory'` 时自动停该 lane（不标 `userPaused`，手动/重试仍可再开）避免后续任务连环失败。
+- 历史修正：`store.repairIncompleteDoneWorkspaceJobs()` 在启动时一次性执行（标记 `config.workspaceIncompleteDoneMigrated`），只把 `state='done'` 且 `progress.total>0 && progress.finished<progress.total` 的行改成 `failed`（清 `finishedAt`，error「历史误报完成：进度未完成（x/y），已改为失败可重试」）；完整完成与 `total=0` 保持 `done`。live 重启后修正 **262** 条。
+- 测试：`workspace-test` 64→67（memory/incomplete→failed + 停端点且不领后续任务、非内存 incomplete 不自动停端点、历史修正一次性且保留完整/total=0）；`translate-test` 76→78（tiny `rssLimitMB` 触发 memory 停止：`stopped/complete/aborted/chaptersDone` 与 run `state='failed'`；`maxChapters` 边界）；`daemon-test` 240/0、`quality-test` 38/0。
+- 文档：spec-14 §4（失败/完整性语义 + 历史修正）、§9 测试计数；AGENTS 陷阱、`daemon/README.md`「失败语义 / 自愈与监控」。
+
+### 修复（GPT 工作区：`/workspace` 全量日志轮询导致内存与 CPU 持续增长）
+
+- 症状/诊断：空闲状态下 daemon RSS 在 300–500MB+ 摆动、CPU 60–98%；`GET /workspace` 响应约 13.8MB（2213 行队列、1715 行带最多 120 条日志，共 32,501 条 / 5.3M 字符），控制台「GPT 工作区」页每 1.5s 全量轮询且请求会重叠，每次都解析全表 `logJson` 并序列化整份响应；`/workspace` 里 `tombstones` 计数也遍历全表解析日志。
+- 服务端：`GET /workspace` 新增查询参数 `logs` 与 `compact`。`logs=active`（**默认**）只给正在运行的 lane 当前任务带最近 120 条日志，其余行的 `logs=[]` 但保留准确的 `logCount`；`logs=tail|all|full` 恢复旧口径（所有行带最近 120 条），`logs=none|0` 一律不带。`compact=1` 省去 UI 轮询不需要的 `siteJobs`/`siteRecords`/`snapshot`/`ops`/`lastImport`/`tombstones`（返回空值占位，非 compact 响应字段不变）。`workspace_jobs` 新增 `logCount` 列，启动时一次性迁移并回填历史行；`addWorkspaceJob`/`updateWorkspaceJob` 维护计数（按落库上限 1000 条计），`listWorkspaceJobsMeta()` 查询不解析 `logJson`；`workspaceTombstoneCount(marker)` 用 SQL `instr(error, ?)` 直接统计，不再全表解析日志。
+- 控制台：工作区轮询改为**单飞无重叠**（`wsRefresh()` 共享在途 Promise，期间的新刷新在本次结束后补跑一轮），**自适应间隔**（有 lane 运行/停止中/等待锁 = 1500ms，空闲 = 3000ms），请求 `GET /workspace?logs=active&compact=1`。任务日志弹窗对非活动行懒拉 `GET /workspace/logs?task=` 并缓存全量日志（最多保留最近 3 个任务；非活动行按 `row.updatedAt`/`logCount` 判缓存过期，活动行仍按末条日志签名；加载中显示「日志加载中…」）。
+- 兼容：不带参数的 `GET /workspace` 仍保留全部旧字段（仅日志收紧为活动任务），未刷新的旧控制台页也能立即受益；需要旧响应形态的调用方可传 `?logs=tail`。
+- 测试：`workspace-test` 67→69（`logCount` 维护/旧库无列迁移回填/`listWorkspaceJobsMeta()` 不解析日志、`state()` 的默认 active / 活动 lane / tail / none / compact 语义 + 墓碑 SQL 计数）；`daemon-test` 240/0（Phase 5 扩展：默认非活动行 `logs=[]` 且 `logCount` 准确、`logs=tail`、模拟运行中 lane 默认带日志、`logs=none`、`compact=1` 占位字段、`/workspace/logs?task=` 全量日志；`add` 测试改为校验默认不带日志 + `?logs=tail` 可取回）。
+- 文档：spec-14 §4/§6/控制面/§9、`daemon/README.md`、AGENTS 陷阱更新为 `logs` 模式 / `compact` / `logCount` / 单飞自适应轮询。
+
+### 修复（Agent：同一轮内反复调用同一工具同参数死循环、烧光步数）
+
+- 症状/诊断：从 live daemon 会话快照看到，模型对 `read_skill({name:'agent-charter'})` 同工具、同参数、同结果连续调用约 150 次（穿插 `list_skills`），直到步数耗尽；主循环原先对「重复工具调用」没有任何防护，模型一进入复读就会把单轮步数预算全部烧在同一个无副作用调用上。
+- 修复（`daemon/agent-loop.mjs`）：`runTurn` 内新增**单轮内重复调用防护**。每次工具调用按「工具名 + 参数稳定序列化（对象键排序）」（`toolCallSig`，`argsRaw`/`args` 的不同 JSON 写法归一为同一签名）计数——第一次正常执行；第二次**不执行**、回填 `repeated_tool_call` 警告给模型一次自我纠正机会；第三次直接终止本轮，落一条 assistant 说明并返回 `{ ok:false, error:'repeated_tool_call' }`。`repeatSeen` 只在单轮内创建，不跨用户消息继承；首次执行、超步数、取消、模型失败等原有终止路径不变。
+- 测试（`daemon/agent-test.mjs`）：新增「同工具同参数第二次警告不执行、第三次终止本轮」「同工具不同参数各自独立计数不误判」两条用例；原「超步数终止（max_steps）」用例改为轮转不同参数，避免被新防护抢先触发、专测步数预算。`agent-test` **52/0** 全绿。
+
 ## 未发布（user.js + daemon v0.8.0-alpha.25）
 
 ### 改进（控制台 / 工作区 / 托盘 / 油猴：六阶段体验与可靠性路线）

@@ -1,8 +1,19 @@
 # spec-17 工作区双向同步（快照上行 + 操作/完成状态下行）
 
-状态：**已实施**（v0.8.0-alpha.3 未发布批次）。关联：spec-14（串行工作区执行器）、spec-11（凭据/连接通道）。
+状态：**已停用**（2026-12 起任务队列同步撤销）。关联：spec-14（串行工作区执行器）、spec-11（凭据/连接通道）。
 
-实现文件：`daemon/store.mjs`（`workspace_ops`）、`daemon/workspace-runner.mjs`（入队/claim/ack/导入对账）、`daemon/workspace-task.mjs`（快照归一化）、`daemon/server.mjs`（`/workspace/ops/*`、`/ping`）、`ntr-toolbox-alpha.user.js`（`daemonApplyWorkspaceOps`、快照 `records`、强推）。
+> **现状**：油猴不再推 `workspace-gpt` 快照、也不再应用 daemon 下发的 `workspace_ops`；`POST /workspace/snapshot|request` 与 `/workspace/ops/claim|ack|retry` 对旧版页面只回 `{ok:true,disabled:true}`（数据丢弃、不入队、不墓碑、不写回），`/ping.pendingWorkspace=false`、`pendingWorkspaceOps=0`。任务只走「加入 Daemon 队列」直投与控制台原生表单。下文为历史实现记录（`workspace_jobs`/`workspace_ops` 表、runner 内部导入/墓碑逻辑仍保留用于旧库数据与测试）。
+
+## 现行约定与旧库升级
+
+- 默认 `WorkspaceRunner` 禁用回放，`site` 和 `daemon` 两种来源的排序、重试、清空、暂停、失败和完成都只更新本机队列。重排也跳过站点写回载荷构造。只有内部测试夹具可显式传入 `legacyReplay:true` 来验证历史快照、租约和来源隔离。
+- `POST /workspace/control` 的 `ops-retry`、`reimport` 返回 `disabled:true`。`revive-tombstones` 仅恢复带指定墓碑标记的旧站点行，跳过原生行和有待写回操作的行。旧页面领取结果为 `ops:[]`。
+- `serve` 取得数据库实例锁后、构造运行器前执行 `Store.retireWorkspaceOps()`。同一事务内按需补可空列 `previousState`，把 `pending`、`inflight`、`failed` 原状态存入该列并转为 `retired`。原载荷、时间及已应用记录保留。重复启动不复制记录，CLI 查询不执行退役。
+- `retired` 不参与领取、重试、待发计数和墓碑保护。过期租约重置和旧操作清理只在显式回放时执行。回退程序时保留退役状态，不重新投递。
+
+## 历史实现记录（以下各节均已停用）
+
+旧版实现涉及 `daemon/store.mjs`、`daemon/workspace-runner.mjs`、`daemon/workspace-task.mjs`、`daemon/server.mjs` 和油猴的快照与操作桥。现行队列执行规则见 [spec-14](spec-14-serial-workspace.md)。
 
 ---
 
@@ -68,13 +79,13 @@ appliedAt INTEGER DEFAULT 0
 |---|---|---|
 | 单任务重试（failed/ignored → pending） | `retry` | `{description, top:false\|true}` |
 | 重试未完成（本地 **failed 与 ignored** → pending） | `retry-all` | `{top:false\|true, tasks?:[…]}`（一条，不逐任务） |
-| 上移/下移/置顶/置底 | `move` | `{direction:'up'|'down'|'top'|'bottom'}` |
-| 删除 | `delete` | `{scope:'jobs'|'all'}`（done/failed/记录来源才删记录） |
+| 上移/下移/置顶/置底 | `move` | `{direction:'up'\|'down'\|'top'\|'bottom'}` |
+| 删除 | `delete` | `{scope:'jobs'\|'all'}`（done/failed/记录来源才删记录） |
 | 清空已完成 | `clear-done` | `{}` |
 | 清空队列（不含运行中） | `clear-queue` | `{tasks:[…]}` |
 | 清空完成记录 | `clear-records` | `{tasks:[…]}` |
 | 重排顺序（拖拽/批量） | `reorder` | `{tasks:[…]}`（完整顺序） |
-| 任务完成/失败 | `complete` | `{state:'done'|'failed', progress, description, finishAt}` |
+| 任务完成/失败 | `complete` | `{state:'done'\|'failed', progress, description, finishAt}` |
 | 暂停/中断 | `progress` | `{progress, description?}` |
 
 `retry` 是**单任务**；`retry-all` 只写一条，由页面一次处理所有未完成记录，避免 N 条重复。

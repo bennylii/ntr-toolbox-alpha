@@ -2,10 +2,26 @@
 // 原则：进程内不驻留章节正文（工作区内存问题的正面修复）；进度/段缓存/指标全部落库。
 import { DatabaseSync } from 'node:sqlite';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import { logRootFor, migrateLogDirectory, migrateInlineLogs, readTail, countLines } from './log-files.mjs';
+import path from 'node:path';
 import { LOCK_TTL_MS, lockPid, pidAlive } from './book-lock.mjs';
 
 export const CHAPTER_PREVIEW_MAX_CHAPTERS = 15;
 export const CHAPTER_PREVIEW_MAX_BYTES = 1024 * 1024;
+// 工作区任务日志：每任务一个 append-only NDJSON 文件；定期清理超过保留期的旧文件与孤儿文件。
+export const WORKSPACE_LOG_LIMIT = 1000;
+export const WORKSPACE_LOG_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+
+export const workspaceLogDirFor = dbPath => path.join(logRootFor(dbPath), 'workspace');
+export const uiLogDirFor = dbPath => path.join(logRootFor(dbPath), 'ui');
+
+const workspaceLogTaskHash = (task) => crypto.createHash('sha1').update(String(task)).digest('hex');
+const workspaceLogFileName = (task) => workspaceLogTaskHash(task) + '.ndjson';
+
+// 前端（控制台页）日志目录：与工作区日志同源派生，额外一层 ui/。
+export const UI_LOG_RETENTION_MS = 3 * 24 * 60 * 60 * 1000;
+export const UI_LOG_MAX_ENTRIES_PER_REQ = 500;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS books (
@@ -45,14 +61,19 @@ CREATE TABLE IF NOT EXISTS prompts (
 CREATE TABLE IF NOT EXISTS agent_sessions (
   id TEXT PRIMARY KEY, bookKey TEXT DEFAULT '', title TEXT DEFAULT '', state TEXT DEFAULT 'idle',
   personality TEXT DEFAULT '', summary TEXT DEFAULT '', summaryUpTo INTEGER DEFAULT 0,
-  createdAt INTEGER, updatedAt INTEGER
+  titleAuto INTEGER DEFAULT 0, createdAt INTEGER, updatedAt INTEGER
 );
 CREATE TABLE IF NOT EXISTS agent_messages (
   id INTEGER PRIMARY KEY AUTOINCREMENT, sessionId TEXT, seq INTEGER, role TEXT,
   content TEXT DEFAULT '', toolCallsJson TEXT DEFAULT '', toolCallId TEXT DEFAULT '',
-  name TEXT DEFAULT '', usageJson TEXT DEFAULT '', at INTEGER
+  name TEXT DEFAULT '', usageJson TEXT DEFAULT '', replayJson TEXT, at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_agent_messages_session ON agent_messages(sessionId, seq);
+CREATE TABLE IF NOT EXISTS agent_outbox (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, sessionId TEXT NOT NULL, message TEXT NOT NULL,
+  approvalMode TEXT NOT NULL, skillsJson TEXT NOT NULL, at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_outbox_session ON agent_outbox(sessionId, id);
 CREATE TABLE IF NOT EXISTS agent_decisions (
   id INTEGER PRIMARY KEY AUTOINCREMENT, sessionId TEXT, kind TEXT, payloadJson TEXT DEFAULT '',
   status TEXT DEFAULT 'pending', at INTEGER, resolvedAt INTEGER, resolutionJson TEXT DEFAULT ''
@@ -94,6 +115,7 @@ CREATE TABLE IF NOT EXISTS workspace_jobs (
   currentChapter TEXT DEFAULT '',
   error TEXT DEFAULT '',
   logJson TEXT DEFAULT '',
+  logCount INTEGER DEFAULT 0,
   sortOrder INTEGER DEFAULT 0,
   createdAt INTEGER,
   updatedAt INTEGER,
@@ -108,6 +130,7 @@ CREATE TABLE IF NOT EXISTS workspace_ops (
   task TEXT NOT NULL,
   payloadJson TEXT DEFAULT '',
   state TEXT NOT NULL DEFAULT 'pending',
+  previousState TEXT,
   claimId TEXT DEFAULT '',
   claimedAt INTEGER DEFAULT 0,
   error TEXT DEFAULT '',
@@ -162,7 +185,7 @@ const workspaceJobRow = (row) => {
     ...rest,
     progress: parseJson(progressJson, null),
     siteProgress: parseJson(siteProgressJson, null),
-    logs: parseJson(logJson, []),
+    logs: [],
   };
 };
 
@@ -180,10 +203,19 @@ const WS_UPDATABLE = new Set([
 
 export class Store {
   constructor(dbPath) {
+    this.dbPath = dbPath;
+    this.logRoot = logRootFor(dbPath);
+    this.logDir = path.join(this.logRoot, 'workspace');
+    this.uiLogDir = path.join(this.logRoot, 'ui');
+    this.pendingLogMigration = new Set();
+    this.uiCounts = new Map();
+    this.lastLogMigration = { rows: 0, logs: 0 };
     this.db = new DatabaseSync(dbPath);
-    this.db.exec('PRAGMA journal_mode = WAL;');
-    this.db.exec(SCHEMA);
-    this.#migrate();
+    try {
+      this.db.exec('PRAGMA journal_mode = WAL;');
+      this.db.exec(SCHEMA);
+      this.#migrate();
+    } catch (e) { this.close(); throw e; }
   }
 
   // 旧库就地补列：existing rows 一律视为站点快照来源
@@ -193,6 +225,59 @@ export class Store {
       this.db.exec("ALTER TABLE workspace_jobs ADD COLUMN origin TEXT DEFAULT 'site'");
     }
     this.db.exec("UPDATE workspace_jobs SET origin = 'site' WHERE origin IS NULL OR origin = ''");
+    if (!cols.some((c) => c.name === 'logCount')) {
+      this.db.exec('ALTER TABLE workspace_jobs ADD COLUMN logCount INTEGER DEFAULT 0');
+      // 一次性回填历史行日志条数，避免每次 /workspace 都解析全部 logJson
+      this.db.exec(`UPDATE workspace_jobs SET logCount = CASE
+        WHEN logJson IS NULL OR logJson = '' THEN 0
+        WHEN json_valid(logJson) AND json_type(logJson) = 'array' THEN json_array_length(logJson)
+        ELSE 0 END
+        WHERE logJson IS NOT NULL AND logJson <> ''`);
+    }
+    // 会话自动标题：titleAuto=1 表示标题仍是占位（可在首轮结束后自动生成一次），
+    // 生成成功或用户手动重命名后置 0。旧库补列时把明显是占位的标题升级为待生成。
+    const sessCols = this.db.prepare('PRAGMA table_info(agent_sessions)').all();
+    if (!this.db.prepare('PRAGMA table_info(agent_messages)').all().some(c => c.name === 'replayJson')) {
+      this.db.exec('ALTER TABLE agent_messages ADD COLUMN replayJson TEXT');
+    }
+    if (!sessCols.some((c) => c.name === 'titleAuto')) {
+      this.db.exec('ALTER TABLE agent_sessions ADD COLUMN titleAuto INTEGER DEFAULT 0');
+      this.db.exec("UPDATE agent_sessions SET titleAuto = 1 WHERE title = '' OR title = 'agent' OR title = '新会话'");
+    }
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      migrateLogDirectory(this);
+      this.db.exec('COMMIT');
+    } catch (e) { this.db.exec('ROLLBACK'); throw e; }
+    this.#migrateLegacyLogs();
+  }
+
+  // 旧版把任务日志塞在 workspace_jobs.logJson（每任务最多 1000 条）。启动时分小批搬到磁盘 NDJSON，
+  // 搬完清空 logJson 并写入准确 logCount；之后 SQLite 不再保存日志正文。
+  #migrateLegacyLogs() {
+    let rows = 0;
+    let logsTotal = 0;
+    const select = this.db.prepare("SELECT task, logJson FROM workspace_jobs WHERE logJson IS NOT NULL AND logJson <> '' LIMIT 50");
+    const update = this.db.prepare("UPDATE workspace_jobs SET logJson = '', logCount = ? WHERE task = ?");
+    for (;;) {
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        const batch = select.all();
+        for (const row of batch) {
+          const { count, backup } = migrateInlineLogs(this.workspaceLogPath(row.task), row.logJson);
+          if (backup) this.logMigrationWarning = `旧日志冲突或格式异常，原始记录已保存在 ${this.logDir} 下的 *.legacy-*.json`;
+          update.run(count, row.task);
+          rows += 1;
+          logsTotal += count;
+        }
+        this.db.exec('COMMIT');
+        if (batch.length < 50) break;
+      } catch (e) {
+        try { this.db.exec('ROLLBACK'); } catch { }
+        throw e;
+      }
+    }
+    this.lastLogMigration = { rows, logs: logsTotal };
   }
 
   // ---- config（token / workers） ----
@@ -214,11 +299,13 @@ export class Store {
     `).run(book.key, book.kind, book.providerId, book.novelId, book.origin || '', book.title || '', book.sourceLanguage || 'JA');
   }
   getBook(key) { return this.db.prepare('SELECT * FROM books WHERE key = ?').get(key) || null; }
+  bookOrigin(book) { return book.origin || this.getConfig('origin') || 'https://n.novelia.cc'; }
   listBooks() { return this.db.prepare('SELECT * FROM books ORDER BY key').all(); }
   setBookTitle(key, title) { this.db.prepare('UPDATE books SET title = ? WHERE key = ?').run(title, key); }
   setTextHash(key, hash) { this.db.prepare('UPDATE books SET lastTextHash = ? WHERE key = ?').run(hash, key); }
   setBookState(key, state) { this.db.prepare('UPDATE books SET state = ?, lastRunAt = ? WHERE key = ?').run(state, Date.now(), key); }
   forgetBook(key) {
+    const wsTasks = this.db.prepare('SELECT task FROM workspace_jobs WHERE bookKey = ?').all(key).map((r) => String(r.task));
     for (const sql of [
       'DELETE FROM books WHERE key = ?',
       'DELETE FROM progress WHERE bookKey = ?',
@@ -232,14 +319,36 @@ export class Store {
       'DELETE FROM memories WHERE bookKey = ?',
       'DELETE FROM chapter_preview WHERE bookKey = ?',
     ]) this.db.prepare(sql).run(key);
+    for (const task of wsTasks) this.deleteWorkspaceLogs(task);
   }
 
   // ---- 章节进度（断点续跑） ----
   getProgress(bookKey, chapterKey) {
     return this.db.prepare('SELECT * FROM progress WHERE bookKey = ? AND chapterKey = ?').get(bookKey, chapterKey) || null;
   }
+  // 旧段缓存不含协议与终态。进度可覆盖，日志标题也不一定是 chapterKey，分开给出证据。
+  translationCandidates(bookKey, from = 0, to = Date.now()) {
+    const runs = this.db.prepare(`SELECT id, startedAt, finishedAt, state FROM runs
+      WHERE bookKey=? AND job='translate' AND startedAt<=? AND (finishedAt IS NULL OR finishedAt=0 OR finishedAt>=?) ORDER BY id`).all(bookKey, to, from);
+    const chapters = this.db.prepare(`SELECT chapterKey, updateAt FROM progress
+      WHERE bookKey=? AND state='done' AND updateAt BETWEEN ? AND ? ORDER BY updateAt`).all(bookKey, from, to);
+    const logs = [];
+    for (const { task } of this.db.prepare('SELECT task FROM workspace_jobs WHERE bookKey=?').all(bookKey)) {
+      for (const e of this.readWorkspaceLogs(task, { limit: 0 }).logs) {
+        if (e?.at >= from && e.at <= to && e.scope === 'chapter' && /^完成第/.test(e.msg)) logs.push({ at: e.at, chapter: e.chapter, segments: e.segments });
+      }
+    }
+    return { bookKey, from, to, runs, chapters, logs, uncertainty: '旧记录缺少协议和终态，进度可能被覆盖，日志可能过期。候选章需逐章复核。' };
+  }
   listProgress(bookKey) {
     return this.db.prepare('SELECT * FROM progress WHERE bookKey = ? ORDER BY chapterKey').all(bookKey);
+  }
+  // 按书聚合章节数（/status 用：避免对每本各查一次 listProgress 的 N+1；几千本书时省下上千次查询）
+  progressCountsByBook() {
+    const rows = this.db.prepare('SELECT bookKey, COUNT(*) AS n FROM progress GROUP BY bookKey').all();
+    const out = {};
+    for (const r of rows) out[r.bookKey] = Number(r.n) || 0;
+    return out;
   }
   setProgress(bookKey, chapterKey, { glossaryUuid, state }) {
     this.db.prepare(`
@@ -338,24 +447,26 @@ export class Store {
   }
 
   // ---- Agent：会话 / 消息 / 决定（审批与追问） ----
-  createAgentSession({ id, bookKey = '', title = '', personality = '' }) {
+  createAgentSession({ id, bookKey = '', title = '', personality = '', titleAuto = 0 }) {
     const sid = id || crypto.randomUUID();
     const now = Date.now();
-    this.db.prepare('INSERT INTO agent_sessions(id, bookKey, title, state, personality, createdAt, updatedAt) VALUES(?, ?, ?, ?, ?, ?, ?)')
-      .run(sid, bookKey || '', title || '', 'idle', personality || '', now, now);
+    this.db.prepare('INSERT INTO agent_sessions(id, bookKey, title, state, personality, createdAt, updatedAt, titleAuto) VALUES(?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(sid, bookKey || '', title || '', 'idle', personality || '', now, now, titleAuto ? 1 : 0);
     return sid;
   }
   getAgentSession(id) {
     return this.db.prepare('SELECT * FROM agent_sessions WHERE id = ?').get(String(id || '')) || null;
   }
   listAgentSessions(limit = 20) {
-    return this.db.prepare('SELECT * FROM agent_sessions ORDER BY updatedAt DESC LIMIT ?').all(limit);
+    return this.db.prepare(`SELECT s.*, (SELECT count(*) FROM agent_outbox WHERE sessionId = s.id) AS queuedCount
+      FROM agent_sessions s ORDER BY updatedAt DESC LIMIT ?`).all(limit);
   }
-  touchAgentSession(id, { state, title } = {}) {
+  touchAgentSession(id, { state, title, titleAuto } = {}) {
     const row = this.getAgentSession(id);
     if (!row) return;
-    this.db.prepare('UPDATE agent_sessions SET updatedAt = ?, state = ?, title = ? WHERE id = ?')
-      .run(Date.now(), state === undefined ? row.state : state, title === undefined ? row.title : title, id);
+    this.db.prepare('UPDATE agent_sessions SET updatedAt = ?, state = ?, title = ?, titleAuto = ? WHERE id = ?')
+      .run(Date.now(), state === undefined ? row.state : state, title === undefined ? row.title : title,
+        titleAuto === undefined ? (Number(row.titleAuto) || 0) : (titleAuto ? 1 : 0), id);
   }
   setAgentPersonality(id, text) {
     this.db.prepare('UPDATE agent_sessions SET personality = ?, updatedAt = ? WHERE id = ?')
@@ -365,25 +476,59 @@ export class Store {
     this.db.prepare('UPDATE agent_sessions SET summary = ?, summaryUpTo = ?, updatedAt = ? WHERE id = ?')
       .run(String(summary || ''), Number(summaryUpTo) || 0, Date.now(), id);
   }
-  appendAgentMessage({ sessionId, role, content = '', toolCalls = null, toolCallId = '', name = '', usage = null }) {
+  // 待发送项没有历史 seq，模型、标题和摘要只能看到已开始的轮次。
+  queueAgentMessage(sessionId, message, { approvalMode, pinnedSkills }) {
+    const row = this.db.prepare('INSERT INTO agent_outbox(sessionId, message, approvalMode, skillsJson, at) VALUES(?, ?, ?, ?, ?)')
+      .run(sessionId, message, approvalMode, JSON.stringify(pinnedSkills), Date.now());
+    return Number(row.lastInsertRowid);
+  }
+  listQueuedAgentMessages(sessionId) {
+    return this.db.prepare('SELECT id, message, approvalMode, at FROM agent_outbox WHERE sessionId = ? ORDER BY id').all(sessionId);
+  }
+  nextQueuedAgentMessage(sessionId) {
+    const row = this.db.prepare('SELECT id, message, approvalMode, skillsJson FROM agent_outbox WHERE sessionId = ? ORDER BY id LIMIT 1').get(sessionId);
+    return row && { queuedId: row.id, message: row.message, approvalMode: row.approvalMode, pinnedSkills: JSON.parse(row.skillsJson) };
+  }
+  cancelQueuedAgentMessage(sessionId, id) {
+    return this.db.prepare('DELETE FROM agent_outbox WHERE sessionId = ? AND id = ?').run(sessionId, id).changes > 0;
+  }
+  // 出队与写入用户原文同一事务。进程中断后只保留其中一份，绝不自动重跑已开始的轮次。
+  commitQueuedAgentMessage(sessionId, id, content) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      if (!this.cancelQueuedAgentMessage(sessionId, id)) throw new Error('待发送消息已被处理');
+      this.appendAgentMessage({ sessionId, role: 'user', content });
+      this.db.exec('COMMIT');
+    } catch (e) { this.db.exec('ROLLBACK'); throw e; }
+  }
+  recoverAgentOutbox() {
+    // 仅由持锁的 serve 启动调用。旧审批已无等待者，不能挡住手动继续后的新审批。
+    this.db.prepare(`UPDATE agent_decisions SET status = CASE WHEN kind = 'write' THEN 'rejected' ELSE 'cancelled' END,
+      resolvedAt = ?, resolutionJson = ? WHERE status = 'pending' AND sessionId IN (SELECT sessionId FROM agent_outbox)`)
+      .run(Date.now(), JSON.stringify({ reason: 'restart' }));
+    this.db.exec("UPDATE agent_sessions SET state = 'idle' WHERE state = 'running' AND id IN (SELECT sessionId FROM agent_outbox)");
+  }
+  appendAgentMessage({ sessionId, role, content = '', toolCalls = null, toolCallId = '', name = '', usage = null, replay = null }) {
     const last = this.db.prepare('SELECT COALESCE(MAX(seq), 0) AS s FROM agent_messages WHERE sessionId = ?').get(sessionId);
     const seq = (last ? last.s : 0) + 1;
     const r = this.db.prepare(`
-      INSERT INTO agent_messages(sessionId, seq, role, content, toolCallsJson, toolCallId, name, usageJson, at)
-      VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO agent_messages(sessionId, seq, role, content, toolCallsJson, toolCallId, name, usageJson, at, replayJson)
+      VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(sessionId, seq, role || '', String(content == null ? '' : content),
       toolCalls ? JSON.stringify(toolCalls) : '', toolCallId || '', name || '',
-      usage ? JSON.stringify(usage) : '', Date.now());
+      usage ? JSON.stringify(usage) : '', Date.now(), replay && role === 'assistant' ? JSON.stringify(replay) : null);
     return { id: Number(r.lastInsertRowid), seq };
   }
-  listAgentMessages(sessionId, { afterSeq = 0, limit = 0 } = {}) {
-    const rows = limit > 0
-      ? this.db.prepare('SELECT * FROM agent_messages WHERE sessionId = ? AND seq > ? ORDER BY seq LIMIT ?').all(sessionId, afterSeq, limit)
-      : this.db.prepare('SELECT * FROM agent_messages WHERE sessionId = ? AND seq > ? ORDER BY seq').all(sessionId, afterSeq);
-    return rows.map((r) => ({
+  listAgentMessages(sessionId, { afterSeq = 0, limit = 0, withReplay = false } = {}) {
+    // 默认查询连原始签名也不取。内部模型视图只得到解析后的回放对象。
+    const rows = this.db.prepare(`SELECT id, sessionId, seq, role, content, toolCallsJson, toolCallId, name, usageJson, at
+      ${withReplay ? ', replayJson' : ''} FROM agent_messages WHERE sessionId = ? AND seq > ? ORDER BY seq LIMIT ?`)
+      .all(sessionId, afterSeq, limit > 0 ? limit : -1);
+    return rows.map(({ replayJson, ...r }) => ({
       ...r,
       toolCalls: r.toolCallsJson ? JSON.parse(r.toolCallsJson) : null,
       usage: r.usageJson ? JSON.parse(r.usageJson) : null,
+      ...(replayJson ? { replay: JSON.parse(replayJson) } : {}),
     }));
   }
   // 压缩后裁掉已被摘要覆盖的历史（保留 seq > upToSeq）
@@ -396,11 +541,12 @@ export class Store {
     const r = this.db.prepare('DELETE FROM agent_messages WHERE sessionId = ? AND seq >= ?').run(sessionId, Number(fromSeq) || 0);
     return Number(r.changes) || 0;
   }
-  // 删除会话：连带消息与决定（schema 无外键，手动三连）
+  // 会话的历史、待发送项和决定均无外键，随会话删除。
   deleteAgentSession(id) {
     const sid = String(id || '');
     if (sid === '' || !this.getAgentSession(sid)) return false;
     this.db.prepare('DELETE FROM agent_messages WHERE sessionId = ?').run(sid);
+    this.db.prepare('DELETE FROM agent_outbox WHERE sessionId = ?').run(sid);
     this.db.prepare('DELETE FROM agent_decisions WHERE sessionId = ?').run(sid);
     this.db.prepare('DELETE FROM agent_sessions WHERE id = ?').run(sid);
     return true;
@@ -441,6 +587,19 @@ export class Store {
   listAgentDecisions(sessionId, limit = 20) {
     return this.db.prepare('SELECT * FROM agent_decisions WHERE sessionId = ? ORDER BY id DESC LIMIT ?').all(sessionId, limit)
       .map((r) => ({ ...r, payload: r.payloadJson ? JSON.parse(r.payloadJson) : null, resolution: r.resolutionJson ? JSON.parse(r.resolutionJson) : null }));
+  }
+
+  // 自动审校事件直接落终态，不进入等待用户操作的 pending 决策队列。
+  recordReviewEvent(sessionId, event) {
+    const now = Date.now();
+    this.db.prepare(`INSERT INTO agent_decisions(sessionId,kind,payloadJson,status,at,resolvedAt)
+      VALUES(?, 'review', ?, 'recorded', ?, ?)`).run(sessionId, JSON.stringify(event), now, now);
+  }
+  reviewEvents(sessionId, after = 0, batchId = '') {
+    return this.db.prepare(`SELECT id, at, payloadJson FROM agent_decisions
+      WHERE sessionId = ? AND kind = 'review' AND id > ? AND (? = '' OR json_extract(payloadJson, '$.batchId') = ?)
+      ORDER BY id LIMIT 200`).all(sessionId, after, batchId, batchId)
+      .map(r => ({ id: r.id, at: r.at, ...JSON.parse(r.payloadJson) }));
   }
 
   // ---- 章节级元数据（质检 RETRY_THRESHOLD 用；只有 daemon 自己翻的章才有记录） ----
@@ -544,33 +703,328 @@ export class Store {
       : Number(this.db.prepare('DELETE FROM chapter_preview').run().changes) || 0;
   }
 
+  // ---- 工作区任务日志（磁盘 append-only NDJSON；SQLite 只留 logCount 指标） ----
+  #ensureLogDir() {
+    fs.mkdirSync(this.logDir, { recursive: true });
+  }
+  workspaceLogPath(task) {
+    return path.join(this.logDir, workspaceLogFileName(task));
+  }
+  // 全量替换（add/update 的 logs 补丁与旧库迁移用）；空列表删除文件
+  writeWorkspaceLogs(task, logs, { limit = WORKSPACE_LOG_LIMIT } = {}) {
+    const list = Array.isArray(logs) ? logs : [];
+    const lim = Math.max(1, Math.floor(Number(limit) || WORKSPACE_LOG_LIMIT));
+    const tail = list.slice(-lim);
+    if (tail.length === 0) {
+      this.deleteWorkspaceLogs(task);
+      return 0;
+    }
+    const lines = [];
+    for (const entry of tail) {
+      try {
+        const line = JSON.stringify(entry);
+        if (line !== undefined) lines.push(line);
+      } catch { /* 单条不可序列化日志跳过 */ }
+    }
+    if (lines.length === 0) {
+      this.deleteWorkspaceLogs(task);
+      return 0;
+    }
+    this.#ensureLogDir();
+    fs.writeFileSync(this.workspaceLogPath(task), lines.join('\n') + '\n', 'utf8');
+    return lines.length;
+  }
+  // 追加一条/一批日志（运行中热路径：只追加文件，不 UPDATE SQLite）
+  appendWorkspaceLogs(task, entries) {
+    const list = (Array.isArray(entries) ? entries : [entries]).filter((x) => x !== undefined && x !== null);
+    if (list.length === 0) return 0;
+    let chunk = '';
+    let count = 0;
+    for (const entry of list) {
+      try {
+        const line = JSON.stringify(entry);
+        if (line === undefined) continue;
+        chunk += line + '\n';
+        count += 1;
+      } catch { /* 跳过不可序列化条目 */ }
+    }
+    if (count === 0) return 0;
+    this.#ensureLogDir();
+    fs.appendFileSync(this.workspaceLogPath(task), chunk, 'utf8');
+    return count;
+  }
+  deleteWorkspaceLogs(task) {
+    try {
+      fs.unlinkSync(this.workspaceLogPath(task));
+      return true;
+    } catch (e) {
+      if (e && e.code === 'ENOENT') return false;
+      throw e;
+    }
+  }
+  // 读取日志文件：count 为文件内总条数，logs 为最近 limit 条（默认 1000，供 /workspace/logs）
+  readWorkspaceLogs(task, { limit = WORKSPACE_LOG_LIMIT, knownCount } = {}) {
+    const count = knownCount ?? this.db.prepare('SELECT logCount FROM workspace_jobs WHERE task=?').get(task)?.logCount;
+    const tail = readTail(this.workspaceLogPath(task), limit, count);
+    if (this.pendingLogMigration.has(task) && !tail.count) tail.count = Number(count) || 0;
+    return tail;
+  }
+  setWorkspaceLogCount(task, count) {
+    const n = Math.max(0, Math.floor(Number(count) || 0));
+    const r = this.db.prepare("UPDATE workspace_jobs SET logCount = ?, logJson = '' WHERE task = ?").run(n, String(task));
+    return (Number(r.changes) || 0) > 0;
+  }
+  // 以磁盘文件为准重算 logCount（崩溃重启恢复 running 行用）
+  recountWorkspaceLog(task, { update = true } = {}) {
+    if (this.pendingLogMigration.has(task)) return this.getWorkspaceJobMeta(task)?.logCount || 0;
+    const count = countLines(this.workspaceLogPath(task));
+    if (update) this.setWorkspaceLogCount(task, count);
+    return count;
+  }
+  // 定期清理：删除过期日志文件与无对应任务的孤儿文件；被删文件的对应行 logCount 归零。
+  // keepTasks（运行中/活动任务）一律跳过；row.state === 'running' 也跳过（防两进程竞争）。
+  pruneWorkspaceLogs({ maxAgeMs = WORKSPACE_LOG_RETENTION_MS, keepTasks = [] } = {}) {
+    const result = { removed: 0, orphans: 0, expired: 0, freedBytes: 0, kept: 0 };
+    let names = [];
+    try { names = fs.readdirSync(this.logDir); } catch (e) {
+      if (e?.code !== 'ENOENT') throw e;
+    }
+    const rows = this.db.prepare('SELECT task, state, logCount FROM workspace_jobs').all();
+    const byHash = new Map(rows.map((row) => [workspaceLogTaskHash(row.task), row]));
+    const keep = new Set((Array.isArray(keepTasks) ? keepTasks : [keepTasks]).map(String).filter(Boolean));
+    const now = Date.now();
+    const ageLimit = maxAgeMs === undefined || maxAgeMs === null
+      ? WORKSPACE_LOG_RETENTION_MS
+      : Math.max(0, Number(maxAgeMs) || 0);
+    const zeroCount = this.db.prepare("UPDATE workspace_jobs SET logCount = 0, logJson = '' WHERE task = ?");
+    const fileHashes = new Set();
+    for (const name of names) {
+      if (!name.endsWith('.ndjson')) continue;
+      const full = path.join(this.logDir, name);
+      let stat = null;
+      try { stat = fs.statSync(full); } catch { continue; }
+      if (!stat.isFile()) continue;
+      const hash = name.slice(0, -'.ndjson'.length);
+      fileHashes.add(hash);
+      const row = byHash.get(hash);
+      if (!row) {
+        try {
+          fs.unlinkSync(full);
+          result.removed += 1;
+          result.orphans += 1;
+          result.freedBytes += Number(stat.size) || 0;
+        } catch { /* 删除失败下轮再试 */ }
+        continue;
+      }
+      const task = String(row.task);
+      if (keep.has(task) || row.state === 'running') {
+        result.kept += 1;
+        continue;
+      }
+      if (now - Number(stat.mtimeMs || 0) >= ageLimit) {
+        try {
+          fs.unlinkSync(full);
+          result.removed += 1;
+          result.expired += 1;
+          result.freedBytes += Number(stat.size) || 0;
+          zeroCount.run(task);
+        } catch { /* 删除失败下轮再试 */ }
+      } else {
+        result.kept += 1;
+      }
+    }
+    // 文件已丢失但 DB 仍记着 logCount 的残留行归零
+    for (const row of rows) {
+      if (!(Number(row.logCount) > 0)) continue;
+      const task = String(row.task);
+      if (keep.has(task) || row.state === 'running') continue;
+      if (!this.pendingLogMigration.has(task) && !fileHashes.has(workspaceLogTaskHash(task))) zeroCount.run(task);
+    }
+    return result;
+  }
+
+  // ---- 前端（控制台页）日志：DevTools + 落盘 daemon/logs/ui（诊断 agent 轨迹 / 前端性能问题） ----
+  #ensureUiLogDir() { fs.mkdirSync(this.uiLogDir, { recursive: true }); }
+  #uiLogDayName(d = new Date()) {
+    const p = (n) => String(n).padStart(2, '0');
+    return 'ui-' + d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '.ndjson';
+  }
+  // 追加一批前端日志（每日一个 NDJSON 文件；服务端补 at 时间戳；单请求条数封顶防滥用）
+  appendUiLogs(entries) {
+    const list = (Array.isArray(entries) ? entries : []).slice(0, UI_LOG_MAX_ENTRIES_PER_REQ);
+    if (list.length === 0) return 0;
+    this.#ensureUiLogDir();
+    const now = Date.now();
+    let chunk = '';
+    let count = 0;
+    for (const e of list) {
+      if (!e || typeof e !== 'object') continue;
+      const rec = e.at ? e : { at: now, ...e };
+      try {
+        const line = JSON.stringify(rec);
+        if (line === undefined) continue;
+        chunk += line + '\n';
+        count += 1;
+      } catch { /* 跳过不可序列化条目 */ }
+    }
+    if (count === 0) return 0;
+    const file = path.join(this.uiLogDir, this.#uiLogDayName());
+    const prev = this.uiCounts.get(file);
+    const size = fs.existsSync(file) ? fs.statSync(file) : null;
+    fs.appendFileSync(file, chunk, 'utf8');
+    if (!size || (prev && prev.size === size.size && prev.mtime === size.mtimeMs)) {
+      const st = fs.statSync(file);
+      this.uiCounts.set(file, { size: st.size, mtime: st.mtimeMs, count: (size ? prev.count : 0) + count });
+    }
+
+    return count;
+  }
+  // 列出日志文件（按 mtime 倒序）
+  uiLogFiles() {
+    let names = [];
+    try { names = fs.readdirSync(this.uiLogDir); } catch (e) {
+      if (e && e.code === 'ENOENT') return [];
+      throw e;
+    }
+    const out = [];
+    for (const name of names) {
+      if (!name.endsWith('.ndjson')) continue;
+      const full = path.join(this.uiLogDir, name);
+      let st = null;
+      try { st = fs.statSync(full); } catch { continue; }
+      if (!st.isFile()) continue;
+      out.push({ name, size: st.size, mtime: st.mtimeMs });
+    }
+    out.sort((a, b) => (b.mtime || 0) - (a.mtime || 0));
+    return out;
+  }
+  // 读取最近日志（默认最新文件最近 limit 条，供设置页查看）
+  readUiLogs({ file = '', limit = 200 } = {}) {
+    const files = this.uiLogFiles();
+    const pick = file && files.some((f) => f.name === file) ? file : ((files[0] && files[0].name) || '');
+    if (!pick) return { file: '', dir: this.uiLogDir, count: 0, logs: [] };
+    const full = path.join(this.uiLogDir, pick);
+    const { size, mtime } = files.find(f => f.name === pick);
+    const prev = this.uiCounts.get(full);
+    const known = prev && prev.size === size && prev.mtime === mtime ? prev.count : undefined;
+    const tail = readTail(full, limit, known);
+    this.uiCounts.set(full, { size, mtime, count: tail.count });
+    return { file: pick, dir: this.uiLogDir, ...tail };
+  }
+  // 读取指定文件原文（下载用；空则取最新）
+  readUiLogText(file) {
+    const files = this.uiLogFiles();
+    const pick = file && files.some((f) => f.name === file) ? file : ((files[0] && files[0].name) || '');
+    if (!pick) return null;
+    try { return { file: pick, text: fs.readFileSync(path.join(this.uiLogDir, pick), 'utf8') }; } catch { return null; }
+  }
+  clearUiLogs() {
+    this.uiCounts.clear();
+    let names = [];
+    try { names = fs.readdirSync(this.uiLogDir); } catch (e) {
+      if (e && e.code === 'ENOENT') return 0;
+      throw e;
+    }
+    let n = 0;
+    for (const name of names) {
+      if (!name.endsWith('.ndjson')) continue;
+      try { fs.unlinkSync(path.join(this.uiLogDir, name)); n += 1; } catch { /* 忽略 */ }
+    }
+    return n;
+  }
+  // 清理过期前端日志文件（默认保留 3 天）
+  pruneUiLogs({ maxAgeMs = UI_LOG_RETENTION_MS } = {}) {
+    let names = [];
+    try { names = fs.readdirSync(this.uiLogDir); } catch (e) {
+      if (e && e.code === 'ENOENT') return { removed: 0 };
+      throw e;
+    }
+    const now = Date.now();
+    let removed = 0;
+    for (const name of names) {
+      if (!name.endsWith('.ndjson')) continue;
+      const full = path.join(this.uiLogDir, name);
+      let st = null;
+      try { st = fs.statSync(full); } catch { continue; }
+      if (!st.isFile()) continue;
+      if (now - Number(st.mtimeMs || 0) >= maxAgeMs) {
+        try { fs.unlinkSync(full); removed += 1; } catch { /* 忽略 */ }
+      }
+    }
+    return { removed };
+  }
+
   // ---- 串行工作区队列（旧 GPT/Sakura 工作区的 daemon 持久化） ----
   addWorkspaceJob(job) {
     const now = Date.now();
+    const logs = Array.isArray(job.logs) ? job.logs : [];
     const r = this.db.prepare(`
       INSERT OR IGNORE INTO workspace_jobs(
         task, description, bookKey, kind, volumeId, level, startIndex, endIndex, origin,
         state, progressJson, siteProgressJson, siteCreateAt, siteFinishAt,
-        currentChapter, error, logJson, sortOrder, createdAt, updatedAt
-      ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        currentChapter, error, logJson, logCount, sortOrder, createdAt, updatedAt
+      ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       job.task, job.description || '', job.bookKey || '', job.kind || '', job.volumeId || '',
       job.level || '', job.startIndex || 0, job.endIndex || 65535, job.origin === 'daemon' ? 'daemon' : 'site',
       job.state || 'pending', job.progress ? JSON.stringify(job.progress) : '',
       job.siteProgress ? JSON.stringify(job.siteProgress) : '',
       job.siteCreateAt || 0, job.siteFinishAt || 0, job.currentChapter || '', job.error || '',
-      job.logs ? JSON.stringify(job.logs) : '', job.sortOrder || 0, job.createdAt || now, now,
+      '', 0,
+      job.sortOrder || 0, job.createdAt || now, now,
     );
-    return (Number(r.changes) || 0) > 0;
+    const inserted = (Number(r.changes) || 0) > 0;
+    if (inserted) {
+      if (logs.length > 0) {
+        const count = this.writeWorkspaceLogs(job.task, logs, { limit: logs.length });
+        if (count > 0) this.setWorkspaceLogCount(job.task, count);
+      } else {
+        // 同一任务被 raw SQL 删除后重建时清掉旧日志文件，避免串日志
+        try { this.deleteWorkspaceLogs(job.task); } catch { /* 忽略 */ }
+      }
+    }
+    return inserted;
   }
-  getWorkspaceJob(task) {
+  // 不读日志文件，logs 恒为 []：热路径/列表/轮询使用
+  getWorkspaceJobMeta(task) {
     return workspaceJobRow(this.db.prepare('SELECT * FROM workspace_jobs WHERE task = ?').get(String(task)));
   }
+  // 兼容旧调用：从磁盘水合最近 1000 条日志（单任务非热路径）
+  getWorkspaceJob(task) {
+    const row = this.getWorkspaceJobMeta(task);
+    if (!row) return null;
+    if (Number(row.logCount) > 0) {
+      try { row.logs = this.readWorkspaceLogs(row.task, { limit: WORKSPACE_LOG_LIMIT }).logs; } catch { row.logs = []; }
+    }
+    return row;
+  }
   getWorkspaceJobById(id) {
-    return workspaceJobRow(this.db.prepare('SELECT * FROM workspace_jobs WHERE id = ?').get(Number(id) || 0));
+    const row = workspaceJobRow(this.db.prepare('SELECT * FROM workspace_jobs WHERE id = ?').get(Number(id) || 0));
+    if (row && Number(row.logCount) > 0) {
+      try { row.logs = this.readWorkspaceLogs(row.task, { limit: WORKSPACE_LOG_LIMIT }).logs; } catch { row.logs = []; }
+    }
+    return row;
   }
   listWorkspaceJobs() {
-    return this.db.prepare('SELECT * FROM workspace_jobs ORDER BY sortOrder ASC, id ASC').all().map(workspaceJobRow);
+    return this.listWorkspaceJobsMeta();
+  }
+  // 供 /workspace 轮询状态使用：只带 logCount，不读日志文件
+  listWorkspaceJobsMeta() {
+    const rows = this.db.prepare(`
+      SELECT id, task, description, bookKey, kind, volumeId, level, startIndex, endIndex, origin,
+             state, progressJson, siteProgressJson, siteCreateAt, siteFinishAt, currentChapter,
+             error, logCount, sortOrder, createdAt, updatedAt, startedAt, finishedAt
+        FROM workspace_jobs ORDER BY sortOrder ASC, id ASC
+    `).all();
+    return rows.map((row) => {
+      const { progressJson, siteProgressJson, ...rest } = row;
+      return {
+        ...rest,
+        progress: parseJson(progressJson, null),
+        siteProgress: parseJson(siteProgressJson, null),
+        logs: [],
+      };
+    });
   }
   nextWorkspaceJob() {
     return workspaceJobRow(this.db.prepare("SELECT * FROM workspace_jobs WHERE state = 'pending' ORDER BY sortOrder ASC, id ASC LIMIT 1").get());
@@ -591,10 +1045,19 @@ export class Store {
   updateWorkspaceJob(task, patch = {}) {
     const sets = [];
     const values = [];
+    let logsWrite = null;
     for (const [key, value] of Object.entries(patch || {})) {
       if (key === 'progress') { sets.push('progressJson = ?'); values.push(value ? JSON.stringify(value) : ''); continue; }
       if (key === 'siteProgress') { sets.push('siteProgressJson = ?'); values.push(value ? JSON.stringify(value) : ''); continue; }
-      if (key === 'logs') { sets.push('logJson = ?'); values.push(value ? JSON.stringify(value.slice(-1000)) : ''); continue; }
+      if (key === 'logs') {
+        const tail = Array.isArray(value) ? value.slice(-WORKSPACE_LOG_LIMIT) : [];
+        logsWrite = tail;
+        sets.push('logJson = ?');
+        values.push('');
+        sets.push('logCount = ?');
+        values.push(tail.length);
+        continue;
+      }
       if (!WS_UPDATABLE.has(key)) continue;
       sets.push(`${key} = ?`);
       values.push(value);
@@ -604,19 +1067,43 @@ export class Store {
     values.push(Date.now());
     values.push(String(task));
     const r = this.db.prepare(`UPDATE workspace_jobs SET ${sets.join(', ')} WHERE task = ?`).run(...values);
-    return (Number(r.changes) || 0) > 0;
+    const changed = (Number(r.changes) || 0) > 0;
+    if (changed && logsWrite) {
+      if (logsWrite.length > 0) {
+        const written = this.writeWorkspaceLogs(task, logsWrite, { limit: WORKSPACE_LOG_LIMIT });
+        if (written !== logsWrite.length) this.setWorkspaceLogCount(task, written);
+      } else {
+        this.deleteWorkspaceLogs(task);
+      }
+    }
+    return changed;
   }
   deleteWorkspaceJob(task) {
-    return (Number(this.db.prepare('DELETE FROM workspace_jobs WHERE task = ?').run(String(task)).changes) || 0) > 0;
+    const key = String(task);
+    const removed = (Number(this.db.prepare('DELETE FROM workspace_jobs WHERE task = ?').run(key).changes) || 0) > 0;
+    if (removed) {
+      try { this.deleteWorkspaceLogs(key); } catch { /* 文件清理失败不阻塞删任务 */ }
+    }
+    return removed;
   }
   clearWorkspaceJobs(state) {
-    return (Number(this.db.prepare('DELETE FROM workspace_jobs WHERE state = ?').run(String(state)).changes) || 0);
+    const tasks = this.db.prepare('SELECT task FROM workspace_jobs WHERE state = ?').all(String(state)).map((r) => String(r.task));
+    const n = Number(this.db.prepare('DELETE FROM workspace_jobs WHERE state = ?').run(String(state)).changes) || 0;
+    for (const task of tasks) {
+      try { this.deleteWorkspaceLogs(task); } catch { /* 忽略 */ }
+    }
+    return n;
   }
   clearWorkspaceJobsByStates(states) {
     const list = (Array.isArray(states) ? states : [states]).map(String).filter(Boolean);
     if (list.length === 0) return 0;
     const marks = list.map(() => '?').join(', ');
-    return (Number(this.db.prepare(`DELETE FROM workspace_jobs WHERE state IN (${marks})`).run(...list).changes) || 0);
+    const tasks = this.db.prepare(`SELECT task FROM workspace_jobs WHERE state IN (${marks})`).all(...list).map((r) => String(r.task));
+    const n = Number(this.db.prepare(`DELETE FROM workspace_jobs WHERE state IN (${marks})`).run(...list).changes) || 0;
+    for (const task of tasks) {
+      try { this.deleteWorkspaceLogs(task); } catch { /* 忽略 */ }
+    }
+    return n;
   }
   // 全序写入：tasks 按数组顺序排在前，未列出的任务保持原相对顺序排在后面
   setWorkspaceJobOrder(tasks) {
@@ -658,13 +1145,62 @@ export class Store {
   recoverWorkspaceJobs() {
     return (Number(this.db.prepare("UPDATE workspace_jobs SET state = 'pending', error = '', updatedAt = ? WHERE state = 'running'").run(Date.now()).changes) || 0);
   }
+  // 历史数据修正：旧版把「内存超限提前停止」等未跑完的任务也标成 done（total>0 且 finished<total）。
+  // 改为 failed 可重试；total=0（档位过滤后无目标）与 finished>=total 保持 done。
+  repairIncompleteDoneWorkspaceJobs() {
+    const rows = this.db.prepare("SELECT task, progressJson FROM workspace_jobs WHERE state = 'done'").all();
+    const seeds = [];
+    for (const row of rows) {
+      let p = null;
+      try { p = row.progressJson ? JSON.parse(row.progressJson) : null; } catch { p = null; }
+      if (!p || typeof p !== 'object') continue;
+      const total = Number(p.total) || 0;
+      const finished = Number(p.finished) || 0;
+      if (total > 0 && finished < total) seeds.push({ task: String(row.task), p, total, finished });
+    }
+    if (seeds.length === 0) return 0;
+    const now = Date.now();
+    const upd = this.db.prepare("UPDATE workspace_jobs SET state = 'failed', finishedAt = 0, error = ?, progressJson = ?, updatedAt = ? WHERE task = ? AND state = 'done'");
+    let changed = 0;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const { task, p, total, finished } of seeds) {
+        const error = `历史误报完成：进度未完成（${finished}/${total}），已改为失败可重试`;
+        const progress = { ...p, phase: 'failed', message: error, at: now };
+        changed += Number(upd.run(error, JSON.stringify(progress), now, task).changes) || 0;
+      }
+      this.db.exec('COMMIT');
+    } catch (e) {
+      try { this.db.exec('ROLLBACK'); } catch { }
+      throw e;
+    }
+    return changed;
+  }
   workspaceJobStats() {
     const counts = {};
     for (const row of this.db.prepare('SELECT state, COUNT(*) AS n FROM workspace_jobs GROUP BY state').all()) counts[row.state] = row.n;
     return counts;
   }
+  // 同步墓碑计数：SQL 直接过滤，不读取/解析 logJson（/workspace 轮询路径用）
+  workspaceTombstoneCount(marker = '') {
+    const row = this.db.prepare(
+      "SELECT COUNT(*) AS n FROM workspace_jobs WHERE COALESCE(origin, '') <> 'daemon' AND state = 'ignored' AND instr(error, ?) > 0"
+    ).get(String(marker || ''));
+    return Number(row && row.n) || 0;
+  }
 
   // ---- 工作区写回操作（daemon → 站点 workspace-gpt） ----
+  retireWorkspaceOps() {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      if (!this.db.prepare('PRAGMA table_info(workspace_ops)').all().some(c => c.name === 'previousState')) {
+        this.db.exec('ALTER TABLE workspace_ops ADD COLUMN previousState TEXT');
+      }
+      const result = this.db.prepare("UPDATE workspace_ops SET previousState=state, state='retired' WHERE state IN ('pending','inflight','failed')").run();
+      this.db.exec('COMMIT');
+      return Number(result.changes);
+    } catch (e) { this.db.exec('ROLLBACK'); throw e; }
+  }
   addWorkspaceOp(kind, task, payload = null) {
     const now = Date.now();
     this.db.prepare(`
@@ -832,9 +1368,17 @@ export class Store {
     this.db.prepare('UPDATE proposals SET status = ? WHERE id = ?').run(String(status || 'closed'), Number(id) || 0);
   }
 
-  // ---- 审校队列（chapter_edits）：行级译文修订提案，人工在控制台审校页应用 ----
+  // ---- 审校队列（chapter_edits）：人工和自动批次共用的行级提案 ----
   // 只存 diff：oldText/newText/行号与校验快照，进程内不驻留章节正文。
-  addChapterEdits(rows) {
+  pendingChapterEdits(bookKey, chapterId, volumeId, translator = 'gpt') {
+    return this.db.prepare(`SELECT * FROM chapter_edits WHERE bookKey = ? AND chapterId = ?
+      AND volumeId = ? AND translator = ? AND state = 'pending' ORDER BY lineNo, id`).all(bookKey, chapterId, volumeId, translator);
+  }
+  pendingReviewChapters(bookKey) {
+    return this.db.prepare(`SELECT DISTINCT volumeId, chapterId FROM chapter_edits
+      WHERE bookKey = ? AND translator = 'gpt' AND state = 'pending'`).all(bookKey);
+  }
+  addChapterEdits(rows, { preservePending = false } = {}) {
     const list = Array.isArray(rows) ? rows : [];
     if (list.length === 0) return [];
     const ids = [];
@@ -854,7 +1398,8 @@ export class Store {
         const volumeId = String(r.volumeId || '');
         const translator = String(r.translator || 'gpt');
         const lineNo = Number(r.lineNo) || 0;
-        supersede.run(now, bookKey, chapterId, volumeId, translator, lineNo);
+        const replaced = supersede.run(now, bookKey, chapterId, volumeId, translator, lineNo);
+        if (preservePending && replaced.changes) throw new Error(`第 ${lineNo} 行已有新提案，请重新复核`);
         const info = insert.run(
           bookKey, chapterId, volumeId, translator, lineNo,
           String(r.oldText == null ? '' : r.oldText), String(r.newText == null ? '' : r.newText),
@@ -1103,5 +1648,8 @@ export class Store {
     return removed;
   }
 
-  close() { this.db.close(); }
+  close() {
+    this.db.close();
+    if (this.dbPath === ':memory:') fs.rmSync(this.logRoot, { recursive: true, force: true });
+  }
 }

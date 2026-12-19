@@ -92,7 +92,8 @@ export function pickSiteOrigin(configOrigin, snapshotOrigin) {
 }
 
 export class WorkspaceRunner {
-  constructor({ store, pipeline, crawler = null, log = console }) {
+  constructor({ store, pipeline, crawler = null, log = console, legacyReplay = false }) {
+    this.legacyReplay = legacyReplay === true;
     this.store = store;
     this.pipeline = pipeline;
     this.crawler = crawler;
@@ -100,9 +101,20 @@ export class WorkspaceRunner {
     this.lanes = [0, 1].map((index) => this.#makeLane(index));
     this.crawlerChain = Promise.resolve();
     this.laneWaiters = new Set();
+    // 运行中任务的日志尾（最近 120 条）+ 实时总数：/workspace 默认轮询直接走内存，避免读盘
+    this.activeLogs = new Map();
     this.#migrateConfig();
     this.#syncLanes(this.getConfig().lanes.length);
-    try { this.store.purgeWorkspaceOps(); } catch { /* 旧库/测试桩可能没有表 */ }
+    if (this.legacyReplay) this.store.purgeWorkspaceOps();
+    try {
+      if (typeof this.store.repairIncompleteDoneWorkspaceJobs === 'function' && !this.store.getConfig('workspaceIncompleteDoneMigrated')) {
+        const fixed = this.store.repairIncompleteDoneWorkspaceJobs();
+        this.store.setConfig('workspaceIncompleteDoneMigrated', { at: Date.now(), fixed });
+        if (fixed > 0) this.log.log(`[workspace] 修正历史误报完成任务 ${fixed} 个（进度未完成 → failed，可重试）`);
+      }
+    } catch (e) {
+      try { this.log.error(`[workspace] 历史误报完成修正失败：${(e && e.message) || e}`); } catch { }
+    }
   }
 
   #makeLane(index) {
@@ -112,6 +124,8 @@ export class WorkspaceRunner {
       running: false,
       stopping: false,
       stopAfterBook: false,
+      // 用户显式暂停过这条 lane：重试已完成任务时不再自动开跑，必须手动点「开始」
+      userPaused: false,
       currentTask: '',
       currentBookKey: '',
       activeWorkerId: '',
@@ -139,6 +153,12 @@ export class WorkspaceRunner {
   get stopping() { return this.lanes.some((lane) => lane.stopping); }
   get currentTask() { return (this.lanes.find((lane) => lane.currentTask) || {}).currentTask || ''; }
   get currentTasks() { return this.lanes.map((lane) => lane.currentTask).filter(Boolean); }
+
+  // 热路径只取行元数据（不读日志文件）；旧/桩 store 没有 getWorkspaceJobMeta 时回退
+  #getJobMeta(task) {
+    if (typeof this.store.getWorkspaceJobMeta === 'function') return this.store.getWorkspaceJobMeta(task);
+    return this.store.getWorkspaceJob(task);
+  }
 
   // 旧默认 500/1000 → 新默认 1500/3000/20 行；用户手动改过的值不覆盖
   #migrateConfig() {
@@ -323,6 +343,9 @@ export class WorkspaceRunner {
 
   // 计数：当前带墓碑标记的 site 行（控制台徽标用；不含 daemon 原生行与其它 ignored 原因）
   tombstoneCount() {
+    if (typeof this.store.workspaceTombstoneCount === 'function') {
+      return this.store.workspaceTombstoneCount(TOMBSTONE_MARKER);
+    }
     return this.store.listWorkspaceJobs().filter((row) => row.origin !== 'daemon'
       && row.state === 'ignored'
       && String(row.error || '').includes(TOMBSTONE_MARKER)).length;
@@ -331,6 +354,7 @@ export class WorkspaceRunner {
 
   // ---- 快照导入（幂等；不自动开跑）----
   importSnapshot(body, meta = {}) {
+    if (!this.legacyReplay) return { disabled: true };
     const snapshot = normalizeWorkspaceSnapshot(body);
     if (!snapshot.origin && meta.origin) snapshot.origin = String(meta.origin).slice(0, 200);
     if (!snapshot.page && meta.page) snapshot.page = String(meta.page).slice(0, 200);
@@ -380,7 +404,7 @@ export class WorkspaceRunner {
       if (!parsed.supported) { result.unsupported += 1; continue; }
       seenRecords.add(rec.task);
       const finished = isWorkspaceJobFinished(rec);
-      const row = this.store.getWorkspaceJob(rec.task);
+      const row = this.#getJobMeta(rec.task);
       if (row && row.origin === 'daemon') { result.nativeSkipped += 1; continue; }
       if (modeActive && row) {
         // 完成同步：站点记录确认完成 → 已有 pending/failed 行标 done（其它字段不动）
@@ -451,7 +475,7 @@ export class WorkspaceRunner {
       const parsed = safeParse(job.task);
       if (!parsed.supported) { result.unsupported += 1; continue; }
       seenJobs.add(job.task);
-      const row = this.store.getWorkspaceJob(job.task);
+      const row = this.#getJobMeta(job.task);
       if (row && row.origin === 'daemon') { result.nativeSkipped += 1; continue; }
       const finished = isWorkspaceJobFinished(job);
       if (modeActive && row) {
@@ -563,7 +587,7 @@ export class WorkspaceRunner {
       for (const row of rows) {
         const task = row.origin === 'daemon' ? row.task : orderedSite[siteIndex++];
         if (!task) continue;
-        const current = this.store.getWorkspaceJob(task);
+        const current = this.#getJobMeta(task);
         if (current && Number(current.sortOrder) !== rank) this.store.updateWorkspaceJob(task, { sortOrder: rank });
         rank += 1;
       }
@@ -685,7 +709,7 @@ export class WorkspaceRunner {
         result.unsupported.push({ task: item.task, reason: parsed.reason || '不可执行' });
         continue;
       }
-      const row = this.store.getWorkspaceJob(item.task);
+      const row = this.#getJobMeta(item.task);
       if (row) {
         result.existing += 1;
         result.tasks.push({ task: row.task, state: row.state, existing: true, origin: row.origin });
@@ -719,7 +743,7 @@ export class WorkspaceRunner {
         result.tasks.push({ task: item.task, state: 'pending', existing: false, origin: 'daemon' });
       } else {
         result.existing += 1;
-        const row = this.store.getWorkspaceJob(item.task);
+        const row = this.#getJobMeta(item.task);
         result.tasks.push({ task: item.task, state: row ? row.state : '', existing: true, origin: row ? row.origin : 'site' });
       }
       order += 1;
@@ -753,6 +777,7 @@ export class WorkspaceRunner {
       lane.running = true;
       lane.stopping = false;
       lane.stopAfterBook = false;
+      lane.userPaused = false;
       lane.abortController = new AbortController();
       lane.loopPromise = this.#runLoop(lane)
         .catch((err) => { this.log.error(`[workspace] 端点 ${lane.index + 1} 循环异常：${(err && err.message) || err}`); })
@@ -812,6 +837,7 @@ export class WorkspaceRunner {
       lane.running = false;
       lane.stopping = Boolean(lane.loopPromise);
       lane.stopAfterBook = false;
+      lane.userPaused = true;
       if (lane.abortController) lane.abortController.abort();
       this.#wakeWaitingLanes();
       paused.push(index);
@@ -917,13 +943,53 @@ export class WorkspaceRunner {
     return run;
   }
 
+  // 运行中任务的日志状态：启动时读文件尾（120 条）与总条数，运行期只追加文件 + 更新内存，
+  // 任务收尾再一次性把 logCount 写回 SQLite（避免每条日志重写整段 JSON / 频繁写库）。
+  #beginActiveLogs(job) {
+    const task = String((job && job.task) || '');
+    let tail = [];
+    let count = 0;
+    if (typeof this.store.readWorkspaceLogs === 'function') {
+      try {
+        const got = this.store.readWorkspaceLogs(task, { limit: 120, knownCount: job.logCount });
+        tail = Array.isArray(got.logs) ? got.logs : [];
+        count = Number(got.count) || 0;
+      } catch { /* 文件读失败按空日志起步 */ }
+    } else if (Array.isArray(job && job.logs)) {
+      tail = job.logs.slice(-120);
+      count = job.logs.length;
+    }
+    const entry = { tail: [...tail], count };
+    this.activeLogs.set(task, entry);
+    return entry;
+  }
+  #flushActiveLogs(task) {
+    const key = String(task || '');
+    const entry = this.activeLogs.get(key);
+    if (!entry) return;
+    try {
+      if (typeof this.store.setWorkspaceLogCount === 'function') this.store.setWorkspaceLogCount(key, entry.count);
+    } catch { /* 计数写回失败不阻塞任务收尾 */ }
+    this.activeLogs.delete(key);
+  }
   async #runJob(job, lane) {
+    this.#beginActiveLogs(job);
+    try {
+      return await this.#runJobBody(job, lane);
+    } finally {
+      this.#flushActiveLogs(job.task);
+    }
+  }
+  async #runJobBody(job, lane) {
     if (!lane.running) {
-      const current = this.store.getWorkspaceJob(job.task) || job;
+      const current = this.#getJobMeta(job.task) || job;
       const progress = { ...(current.progress || {}), phase: 'aborted', message: '已暂停', at: Date.now() };
       this.store.updateWorkspaceJob(job.task, { state: 'pending', startedAt: 0, currentChapter: '', error: '', progress });
       return;
     }
+    // 捕获本 job 自己的取消控制器：暂停→立刻重新开始会换掉 lane.abortController，
+    // 旧 job 收尾时不能再拿 lane.running / 新 controller 判断自己的归属。
+    const jobAbort = lane.abortController;
     const parsed = safeParse(job.task);
     if (!parsed.supported) {
       this.store.updateWorkspaceJob(job.task, { state: 'ignored', error: parsed.reason || '不可执行', finishedAt: Date.now() });
@@ -941,7 +1007,8 @@ export class WorkspaceRunner {
       });
     }
     const config = this.getConfig();
-    let logs = Array.isArray(job.logs) ? [...job.logs] : [];
+    const appendToDisk = typeof this.store.appendWorkspaceLogs === 'function';
+    let legacyLogs = appendToDisk ? null : (Array.isArray(job.logs) ? [...job.logs] : []);
     const pushLog = (entry) => {
       if (!entry) return;
       const msNum = entry && typeof entry === 'object' ? Number(entry.ms) : NaN;
@@ -961,8 +1028,17 @@ export class WorkspaceRunner {
           ...(entry.segments !== undefined ? { segments: entry.segments } : {}),
           ...(Number.isFinite(msNum) && msNum >= 0 ? { ms: Math.round(msNum) } : {}),
         };
-      logs = [...logs, item].slice(-1000);
-      this.store.updateWorkspaceJob(job.task, { logs });
+      const active = this.activeLogs.get(job.task) || this.#beginActiveLogs(job);
+      active.tail.push(item);
+      if (active.tail.length > 120) active.tail.splice(0, active.tail.length - 120);
+      active.count += 1;
+      if (appendToDisk) {
+        // 热路径只追加 NDJSON 文件，不逐条 UPDATE SQLite（logCount 收尾一次写回）
+        try { this.store.appendWorkspaceLogs(job.task, [item]); } catch { /* 日志写失败不阻塞翻译 */ }
+      } else {
+        legacyLogs = [...legacyLogs, item].slice(-1000);
+        this.store.updateWorkspaceJob(job.task, { logs: legacyLogs });
+      }
     };
     const startedAt = Number(job.startedAt) || Date.now();
     this.store.updateWorkspaceJob(job.task, {
@@ -1020,7 +1096,7 @@ export class WorkspaceRunner {
 
     try {
       const result = await this.pipeline.runBook(parsed.bookKey, {
-        signal: lane.abortController ? lane.abortController.signal : undefined,
+        signal: jobAbort ? jobAbort.signal : undefined,
         options: {
           translatorId: 'gpt',
           level: parsed.level,
@@ -1046,8 +1122,9 @@ export class WorkspaceRunner {
         beforeChapter,
       });
       const stats = (result && result.stats) || {};
-      if (stats.aborted || !lane.running) {
-        const current = this.store.getWorkspaceJob(job.task) || job;
+      const jobAborted = Boolean(stats.aborted || stats.stopped === 'aborted' || jobAbort?.signal.aborted);
+      if (jobAborted || !lane.running) {
+        const current = this.#getJobMeta(job.task) || job;
         const progress = { ...(current.progress || {}), phase: 'aborted', message: '已暂停', at: Date.now() };
         this.store.updateWorkspaceJob(job.task, {
           state: 'pending', startedAt: 0, currentChapter: '', error: '', progress,
@@ -1062,13 +1139,22 @@ export class WorkspaceRunner {
         pushLog(nowLog('run', '已暂停（已完成的章/段已缓存，继续时复用）', 'warn'));
         return;
       }
-      if (Number(stats.failed) > 0) {
+      const targets = Number(stats.targets) || 0;
+      const finished = (Number(stats.uploaded) || 0) + (Number(stats.skipped) || 0);
+      const stopped = String(stats.stopped || '');
+      const incomplete = stopped === 'memory' || (stats.complete === false && stopped !== 'max-chapters');
+      const failed = Number(stats.failed) || 0;
+      if (incomplete || failed > 0) {
+        const cause = stopped === 'memory' ? '内存超过上限，' : (stopped ? `${stopped}，` : '');
+        const reason = incomplete ? `${cause}任务提前停止（未完成：${finished}/${targets}，失败 ${failed} 章）` : `失败 ${failed} 章（可重试）`;
         const progress = {
-          phase: 'failed', finished: (stats.uploaded || 0) + (stats.skipped || 0), total: stats.targets || 0,
-          error: stats.failed || 0, uploaded: stats.uploaded || 0, requests: stats.requests || 0, at: Date.now(),
+          phase: 'failed', finished, total: targets,
+          error: Math.max(1, Number(stats.failed) || 0),
+          uploaded: Number(stats.uploaded) || 0, requests: Number(stats.requests) || 0,
+          message: reason, at: Date.now(),
         };
         this.store.updateWorkspaceJob(job.task, {
-          state: 'failed', error: `失败 ${stats.failed} 章（可重试）`, finishedAt: 0, progress,
+          state: 'failed', error: reason, finishedAt: 0, progress,
         });
         this.#queueOpForRow('complete', job, {
           state: 'failed', description: job.description, progress: {
@@ -1078,7 +1164,14 @@ export class WorkspaceRunner {
           },
           finishAt: 0,
         });
-        pushLog(nowLog('run', `结束：上传 ${stats.uploaded || 0} / 跳过 ${stats.skipped || 0} / 失败 ${stats.failed} / 请求 ${stats.requests || 0}`, 'warn'));
+        pushLog(nowLog('run', reason, 'error'));
+        if (stopped === 'memory') {
+          // 内存已超限，继续领取下一个只会连环失败：主动停这条 lane（不标 userPaused，手动/重试仍可再开）
+          lane.running = false;
+          lane.stopAfterBook = false;
+          pushLog(nowLog('run', '已自动停止该端点（避免后续任务连环失败）', 'warn'));
+          try { this.log.log(`[workspace] 端点 ${lane.index + 1}：${reason}，已自动停止`); } catch { }
+        }
         return;
       }
       const finishedAt = Date.now();
@@ -1101,8 +1194,8 @@ export class WorkspaceRunner {
       pushLog(nowLog('run', `完成：上传 ${stats.uploaded || 0} / 跳过 ${stats.skipped || 0} / 请求 ${stats.requests || 0}`));
     } catch (err) {
       const message = (err && err.message) || String(err);
-      if ((lane.abortController && lane.abortController.signal.aborted) || !lane.running) {
-        const current = this.store.getWorkspaceJob(job.task) || job;
+      if ((jobAbort && jobAbort.signal.aborted) || !lane.running) {
+        const current = this.#getJobMeta(job.task) || job;
         const progress = { ...(current.progress || {}), phase: 'aborted', message: '已暂停', at: Date.now() };
         this.store.updateWorkspaceJob(job.task, {
           state: 'pending', startedAt: 0, currentChapter: '', error: '', progress,
@@ -1119,8 +1212,8 @@ export class WorkspaceRunner {
         return;
       }
       const needAuth = Boolean(err && err.code === 'unauthorized');
-      if (needAuth) { try { requestAuth(this.store, { withWorkers: false, ua: 'daemon/workspace' }); } catch { } }
-      const current = this.store.getWorkspaceJob(job.task) || job;
+      if (needAuth) { try { requestAuth(this.store, { ua: 'daemon/workspace' }); } catch { } }
+      const current = this.#getJobMeta(job.task) || job;
       const progress = {
         ...(current.progress || {}),
         phase: needAuth ? 'need-auth' : 'failed', message, at: Date.now(),
@@ -1141,6 +1234,7 @@ export class WorkspaceRunner {
 
   // ---- 写回操作（daemon → 站点）----
   #queueOp(kind, task, payload = null) {
+    if (!this.legacyReplay) return 0;
     try { return this.store.addWorkspaceOp(kind, task || '', payload); } catch (e) {
       this.log.error(`[workspace] 写回操作入队失败：${(e && e.message) || e}`);
       return 0;
@@ -1158,12 +1252,14 @@ export class WorkspaceRunner {
     };
   }
   claimOps(claimId, limit = 50) {
+    if (!this.legacyReplay) return [];
     return this.store.claimWorkspaceOps(claimId, limit);
   }
   ackOps(claimId, results) {
     return this.store.ackWorkspaceOps(claimId, results);
   }
   retryOps() {
+    if (!this.legacyReplay) return 0;
     return this.store.retryFailedWorkspaceOps();
   }
 
@@ -1205,17 +1301,41 @@ export class WorkspaceRunner {
     };
   }
   retry(task, { top = false } = {}) {
-    const row = this.store.getWorkspaceJob(task);
+    const row = this.#getJobMeta(task);
     if (!row) throw new Error('任务不存在');
     if (row.state === 'running' || this.#runningTasks().has(row.task)) throw new Error('任务正在运行');
+    // 已完成任务重试 = 重新排队：默认放到队首。否则它保留历史 sortOrder，排在全部 pending 之后
+    //（实测 done 最大 1707、pending 1784 条），看起来就像「重试无效」。
+    const wasDone = row.state === 'done';
+    const queuedTop = top || wasDone;
     this.store.updateWorkspaceJob(task, this.#resetRunState(row));
-    if (top) {
+    if (queuedTop) {
       const min = this.store.listWorkspaceJobs().reduce((m, j) => Math.min(m, Number(j.sortOrder) || 0), 0);
       this.store.updateWorkspaceJob(task, { sortOrder: min - 1 });
     }
-    this.#queueOpForRow('retry', row, { description: row.description, top: Boolean(top) });
+    this.#queueOpForRow('retry', row, { description: row.description, top: Boolean(queuedTop) });
     this.#wakeWaitingLanes();
-    return this.store.getWorkspaceJob(task);
+    const auto = wasDone ? this.#maybeAutoStartRetry(row) : { autoStarted: false, autoStartSkipped: '' };
+    return { ...this.store.getWorkspaceJob(task), wasDone, queuedTop, ...auto };
+  }
+
+  // 已完成任务重试：所有 lane 都空闲且用户没显式暂停端点 1 时，直接开跑这一本（跑完即停）。
+  // 失败/忽略行的重试保持原语义：只重置为待处理，等用户点「开始」。
+  #maybeAutoStartRetry(row) {
+    if (this.running) return { autoStarted: false, autoStartSkipped: '已有端点在运行' };
+    const lane = this.lanes[0];
+    if (!lane) return { autoStarted: false, autoStartSkipped: '' };
+    if (lane.userPaused) return { autoStarted: false, autoStartSkipped: '端点 1 已暂停，点「开始」后运行' };
+    if (lane.loopPromise) return { autoStarted: false, autoStartSkipped: '端点 1 正在停止' };
+    const parsed = safeParse(row.task);
+    if (!parsed.supported) return { autoStarted: false, autoStartSkipped: '任务不可执行' };
+    if (parsed.bookKey && this.store.isLockActive(parsed.bookKey)) {
+      return { autoStarted: false, autoStartSkipped: '书锁被占用' };
+    }
+    const started = this.start(0);
+    if (!started.ok) return { autoStarted: false, autoStartSkipped: started.error || '端点 1 未能启动' };
+    this.setStopAfterBook(0, true);
+    return { autoStarted: true, autoStartSkipped: '' };
   }
   retryAll({ top = false } = {}) {
     const reset = [];
@@ -1237,7 +1357,7 @@ export class WorkspaceRunner {
     return reset.length;
   }
   delete(task) {
-    const row = this.store.getWorkspaceJob(task);
+    const row = this.#getJobMeta(task);
     if (!row) throw new Error('任务不存在');
     if (row.state === 'running' || this.#runningTasks().has(row.task)) throw new Error('任务正在运行，先暂停');
     const scope = (row.state === 'done' || row.state === 'failed' || (row.progress && row.progress.fromRecord)) ? 'all' : 'jobs';
@@ -1298,6 +1418,7 @@ export class WorkspaceRunner {
     }
     for (const slot of slots) order.splice(Math.min(slot.index, order.length), 0, slot.task);
     const changed = this.store.setWorkspaceJobOrder(order);
+    if (!this.legacyReplay) return { changed, tasks: order };
     const siteOrder = order.filter((task) => {
       const row = byTask.get(task);
       return row && row.origin !== 'daemon';
@@ -1306,7 +1427,7 @@ export class WorkspaceRunner {
     return { changed, tasks: order };
   }
   moveTop(task) {
-    const row = this.store.getWorkspaceJob(task);
+    const row = this.#getJobMeta(task);
     if (!row) throw new Error('任务不存在');
     if (row.state === 'running') throw new Error('任务正在运行');
     const jobs = this.store.listWorkspaceJobs();
@@ -1316,7 +1437,7 @@ export class WorkspaceRunner {
     return this.store.getWorkspaceJob(task);
   }
   moveBottom(task) {
-    const row = this.store.getWorkspaceJob(task);
+    const row = this.#getJobMeta(task);
     if (!row) throw new Error('任务不存在');
     if (row.state === 'running') throw new Error('任务正在运行');
     const jobs = this.store.listWorkspaceJobs();
@@ -1326,7 +1447,7 @@ export class WorkspaceRunner {
     return this.store.getWorkspaceJob(task);
   }
   moveUp(task) {
-    const row = this.store.getWorkspaceJob(task);
+    const row = this.#getJobMeta(task);
     if (!row) throw new Error('任务不存在');
     if (row.state === 'running') throw new Error('任务正在运行');
     const jobs = this.store.listWorkspaceJobs();
@@ -1341,7 +1462,7 @@ export class WorkspaceRunner {
     return this.store.getWorkspaceJob(task);
   }
   moveDown(task) {
-    const row = this.store.getWorkspaceJob(task);
+    const row = this.#getJobMeta(task);
     if (!row) throw new Error('任务不存在');
     if (row.state === 'running') throw new Error('任务正在运行');
     const jobs = this.store.listWorkspaceJobs();
@@ -1377,13 +1498,25 @@ export class WorkspaceRunner {
     } catch { /* 编码失败不生成链接 */ }
     return '';
   }
-  state() {
-    const rows = this.store.listWorkspaceJobs();
+  // logs 模式：active（默认，仅运行中通道当前任务带最近 120 条）/ tail（所有行带 120 条）/
+  // none（都不带）；compact=true 时省略站点快照镜像与写回统计（控制台 UI 轮询用）。
+  state(options = {}) {
+    const opts = options && typeof options === 'object' ? options : {};
+    const logsMode = String(opts.logs == null ? 'active' : opts.logs).toLowerCase();
+    const compact = opts.compact === true || opts.compact === 1 || opts.compact === '1' || opts.compact === 'true';
+    const includeAllLogs = logsMode === 'tail' || logsMode === 'all' || logsMode === 'full' || logsMode === '1' || logsMode === 'true';
+    const includeActiveLogs = !includeAllLogs && !['none', '0', 'false'].includes(logsMode);
+    const activeTasks = includeActiveLogs && !includeAllLogs
+      ? new Set(this.lanes.map((lane) => lane.currentTask).filter(Boolean))
+      : new Set();
+    const rows = typeof this.store.listWorkspaceJobsMeta === 'function'
+      ? this.store.listWorkspaceJobsMeta()
+      : this.store.listWorkspaceJobs();
     const byTask = new Map(rows.map((r) => [r.task, r]));
     const snapshot = this.store.getConfig('workspaceSnapshot') || null;
     const origin = this.#siteOrigin(snapshot);
-    const withMeta = (job, row) => {
-      const parsed = safeParse(job.task);
+    const withMeta = (job, row, parsedInput) => {
+      const parsed = parsedInput || safeParse(job.task);
       return {
         ...job,
         supported: Boolean(parsed.supported),
@@ -1399,18 +1532,22 @@ export class WorkspaceRunner {
         ...(row ? { fromRecord: Boolean(row.progress && row.progress.fromRecord) } : {}),
       };
     };
-    const siteJobs = (snapshot && Array.isArray(snapshot.jobs) ? snapshot.jobs : []).map((job) => {
-      const row = byTask.get(job.task);
-      return {
-        ...withMeta(job, row),
-        finished: isWorkspaceJobFinished(job),
-        daemonState: row ? row.state : '',
-      };
-    });
-    const siteRecords = (snapshot && Array.isArray(snapshot.records) ? snapshot.records : []).map((rec) => ({
-      ...withMeta(rec, byTask.get(rec.task)),
-      finished: isWorkspaceJobFinished(rec),
-    }));
+    const siteJobs = compact
+      ? []
+      : (snapshot && Array.isArray(snapshot.jobs) ? snapshot.jobs : []).map((job) => {
+        const row = byTask.get(job.task);
+        return {
+          ...withMeta(job, row),
+          finished: isWorkspaceJobFinished(job),
+          daemonState: row ? row.state : '',
+        };
+      });
+    const siteRecords = compact
+      ? []
+      : (snapshot && Array.isArray(snapshot.records) ? snapshot.records : []).map((rec) => ({
+        ...withMeta(rec, byTask.get(rec.task)),
+        finished: isWorkspaceJobFinished(rec),
+      }));
     const cfg = this.getConfig();
     const lanesCfg = Array.isArray(cfg.lanes) ? cfg.lanes : [];
     const lanes = this.lanes.map((lane) => {
@@ -1431,6 +1568,7 @@ export class WorkspaceRunner {
         running: lane.running,
         stopping: lane.stopping,
         stopAfterBook: lane.stopAfterBook,
+        userPaused: lane.userPaused,
         currentTask: lane.currentTask,
         currentChapter: row ? row.currentChapter : '',
         progress: p,
@@ -1450,8 +1588,8 @@ export class WorkspaceRunner {
       currentTasks: this.currentTasks,
       lanes,
       config: cfg,
-      pendingSyncAt: this.pendingSync(),
-      ops: this.opsStatus(),
+      pendingSyncAt: compact ? 0 : this.pendingSync(),
+      ops: compact ? { pending: 0, inflight: 0, failed: 0, lastError: '' } : this.opsStatus(),
       locks: this.store.listLocks().map((lock) => {
         const pid = lockPid(lock.holder);
         const alive = pid ? pidAlive(pid) : null;
@@ -1468,7 +1606,7 @@ export class WorkspaceRunner {
       crawler: this.crawler && typeof this.crawler.status === 'function'
         ? this.crawler.status()
         : { loaded: false, modulePath: '', providers: [], transport: 'direct', addonVersion: '', lastError: '' },
-      snapshot: snapshot ? {
+      snapshot: !compact && snapshot ? {
         at: snapshot.at, origin: snapshot.origin, page: snapshot.page, auto: snapshot.auto,
         readable: snapshot.readable, truncated: snapshot.truncated,
         workersCount: snapshot.workersCount, uncompletedCount: snapshot.uncompletedCount,
@@ -1478,36 +1616,97 @@ export class WorkspaceRunner {
       siteJobs,
       siteRecords,
       queue: rows.map((row) => {
-        const meta = withMeta(row, row);
-        const rawLogs = Array.isArray(meta.logs) ? meta.logs : [];
+        const parsed = safeParse(row.task);
+        const active = this.activeLogs.get(row.task);
+        let logCount = active
+          ? (Number(active.count) || 0)
+          : (row.logCount != null ? (Number(row.logCount) || 0) : (Array.isArray(row.logs) ? row.logs.length : 0));
+        const showLogs = includeAllLogs || (includeActiveLogs && activeTasks.has(row.task));
+        let logs = [];
+        if (showLogs) {
+          if (active) {
+            logs = active.tail.slice(-120);
+            logCount = Math.max(logCount, Number(active.count) || 0);
+          } else if (typeof this.store.readWorkspaceLogs === 'function') {
+            try {
+              const file = this.store.readWorkspaceLogs(row.task, { limit: 120, knownCount: logCount });
+              logs = Array.isArray(file.logs) ? file.logs.slice(-120) : [];
+              logCount = Number(file.count) || 0;
+            } catch { logs = []; }
+          } else if (Array.isArray(row.logs)) {
+            logs = row.logs.slice(-120);
+            logCount = Math.max(logCount, row.logs.length);
+          }
+        }
+        const meta = withMeta(row, row, parsed);
         return {
           ...meta,
-          logCount: rawLogs.length,
-          logs: rawLogs.slice(-120),
-          reason: safeParse(row.task).reason || safeParse(row.task).warning || '',
-          bookKey: safeParse(row.task).bookKey || row.bookKey,
+          logCount,
+          logs,
+          reason: parsed.reason || parsed.warning || '',
+          bookKey: parsed.bookKey || row.bookKey,
         };
       }),
       stats: this.store.workspaceJobStats(),
-      tombstones: this.tombstoneCount(),
-      lastImport: this.store.getConfig('workspaceLastImport') || null,
+      tombstones: compact ? 0 : this.tombstoneCount(),
+      lastImport: compact ? null : (this.store.getConfig('workspaceLastImport') || null),
     };
   }
 
+  // 日志浮层按需加载：总数以文件/运行态为准，logs 最多返回最近 1000 条
   getJobLogs(task) {
-    const row = this.store.getWorkspaceJob(String(task || ''));
+    const key = String(task || '');
+    const row = this.#getJobMeta(key);
     if (!row) return null;
-    const logs = Array.isArray(row.logs) ? row.logs : [];
-    return { task: row.task, logCount: logs.length, logs };
+    let logs = [];
+    let count = Number(row.logCount) || 0;
+    if (typeof this.store.readWorkspaceLogs === 'function') {
+      try {
+        const got = this.store.readWorkspaceLogs(row.task, { limit: 1000, knownCount: this.activeLogs.get(row.task)?.count ?? count });
+        logs = Array.isArray(got.logs) ? got.logs : [];
+        count = Number(got.count) || 0;
+      } catch { logs = []; }
+    } else if (typeof this.store.getWorkspaceJob === 'function') {
+      const full = this.store.getWorkspaceJob(row.task);
+      logs = Array.isArray(full && full.logs) ? full.logs : [];
+      count = Math.max(count, logs.length);
+    }
+    const active = this.activeLogs.get(row.task);
+    if (active) count = Math.max(count, Number(active.count) || 0);
+    return { task: row.task, logCount: count, logs };
+  }
+
+  // 定期清理磁盘日志：过期文件与孤儿文件；运行中/活动任务自动跳过
+  pruneLogs(options = {}) {
+    const opts = options && typeof options === 'object' ? options : {};
+    if (typeof this.store.pruneWorkspaceLogs !== 'function') {
+      return { removed: 0, orphans: 0, expired: 0, freedBytes: 0, kept: 0 };
+    }
+    const keep = new Set(this.#runningTasks());
+    for (const task of this.activeLogs.keys()) keep.add(task);
+    const extra = Array.isArray(opts.keepTasks) ? opts.keepTasks : (opts.keepTasks ? [opts.keepTasks] : []);
+    for (const task of extra) if (task) keep.add(String(task));
+    const res = this.store.pruneWorkspaceLogs({ ...opts, keepTasks: [...keep] });
+    if (res && res.removed > 0) {
+      const kb = Math.round((Number(res.freedBytes) || 0) / 1024);
+      this.log.log(`[workspace] 清理旧日志 ${res.removed} 个（过期 ${res.expired} / 孤儿 ${res.orphans}，释放 ${kb}KB）`);
+    }
+    return res;
   }
 
   recover() {
     let locks = 0;
     try { locks = this.store.releaseLocksFromDeadProcesses() + this.store.releaseStaleLocks(); } catch { /* 旧库/测试桩可能没有锁清理 */ }
     // 崩溃/重启遗留的 running → pending；同时清掉上次运行的相位/文案（need-auth 等不再残留）
-    const all = this.store.listWorkspaceJobs();
+    const all = this.store.listWorkspaceJobsMeta();
     const rows = all.filter((r) => r.state === 'running');
-    for (const row of rows) this.store.updateWorkspaceJob(row.task, this.#resetRunState(row));
+    for (const row of rows) {
+      // 运行中日志在磁盘，异常退出后 logCount 可能停在启动/收尾值：按文件重算一次
+      try {
+        if (typeof this.store.recountWorkspaceLog === 'function') this.store.recountWorkspaceLog(row.task, { update: true });
+      } catch { /* 日志文件缺失等忽略，下次 prune 归零 */ }
+      this.store.updateWorkspaceJob(row.task, this.#resetRunState(row));
+    }
     // pending 行上残留的 need-auth 文案也清掉（下一轮会重新判断鉴权）；failed 行保留，重试逻辑负责
     const pendingAuth = all.filter((r) => r.state === 'pending' && r.progress && r.progress.phase === 'need-auth');
     for (const row of pendingAuth) {

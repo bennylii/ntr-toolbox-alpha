@@ -1,7 +1,10 @@
-// tools/.run-daemon-stub.mjs —— 「Daemon 连接 / GPT 工作区 / 写回 / Addon 桥」e2e 用的 stub（端口 7343）
+// tools/.run-daemon-stub.mjs —— 「Daemon 连接 / Addon 桥 / 加入队列」e2e 用的 stub（端口 7343）
+// 现状口径：只同步凭据（token）——端点清单 / 工作区快照 / 双向写回均已停用。
+//   旧版页面若仍推 workers / snapshot / ops，stub 照真实 daemon 的应答（忽略 / disabled），
+//   同时保留计数供 e2e 断言「页面根本没再发这些请求」。
 // 路由：GET /ping、POST /auth、GET /last、POST /request-auth、POST /workspace/snapshot、POST /request-workspace、POST /reset
 //       POST /workspace/control（action=add 记录 lastAdd；其它 action 返回 ok）
-//       POST /workspace/ops/claim|ack|retry、POST /seed-ops
+//       POST /workspace/ops/claim|ack|retry、POST /seed-ops（历史路由，仅为兼容旧测试）
 //       GET /browser/next、POST /browser/hello|result|seed
 // 跑法：node tools/.run-daemon-stub.mjs （另开一个终端，与 e2e 同时运行）
 import http from 'node:http';
@@ -9,10 +12,11 @@ import http from 'node:http';
 let last = {};
 let authCount = 0;
 let pendingAuth = false;          // /request-auth 置位、/auth 清位
-let pendingAuthWorkers = false;   // /request-auth 的 withWorkers（是否连带翻译器清单）
-let lastWorkspace = {};           // 最近一次 /workspace/snapshot 请求体
-let workspaceCount = 0;
-let pendingWorkspace = false;     // /request-workspace 置位、快照到达清位
+const pendingAuthWorkers = false; // 永不请求翻译器清单（保留字段只为旧断言可读）
+let lastWorkspace = {};           // 最近一次 /workspace/snapshot 请求体（真实 daemon 已丢弃）
+let workspaceCount = 0;           // 页面是否还在推快照（应恒 0）
+let workspaceRequestCount = 0;    // 控制台/页面是否还在请求快照同步（应恒 0）
+let pendingWorkspace = false;     // 旧字段，恒 false（保留给 /ping 形状）
 let ops = [];                     // {id,kind,task,payload,state,claimId,error}
 let nextOpId = 1;
 let ackCount = 0;
@@ -54,43 +58,38 @@ http.createServer(async (req, res) => {
   if (req.method === 'GET' && url.pathname === '/ping') {
     json(res, 200, {
       ok: true, name: 'ntr-daemon', port: 7343, version: 'v0.0.0-stub',
-      pendingAuth, pendingWorkspace,
+      pendingAuth, pendingWorkspace: false,
       pendingAuthWorkers,
-      pendingWorkspaceOps: pendingOps().length,
+      pendingWorkspaceOps: 0,
       browserBridgeActive: bridgeQueue.length > 0,
       crawler: { loaded: false, providers: [], transport: 'auto' },
     }, headers);
     return;
   }
   if (req.method === 'POST' && url.pathname === '/request-auth') {
-    const body = await readJson(req).catch(() => ({}));
+    await readJson(req).catch(() => ({}));
     pendingAuth = true;
-    // 与真实 daemon 的 requestAuth 同语义：TTL 窗口内 withWorkers 取或，仅凭据请求不得降级挂起的导入
-    pendingAuthWorkers = (body && body.withWorkers === true) || pendingAuthWorkers;
+    // 与真实 daemon 同语义：只刷凭据，旧版 withWorkers 参数被忽略
     json(res, 200, { ok: true, withWorkers: pendingAuthWorkers }, headers);
     return;
   }
   if (req.method === 'POST' && url.pathname === '/request-workspace') {
-    pendingWorkspace = true;
-    json(res, 200, { ok: true }, headers);
+    workspaceRequestCount += 1;
+    json(res, 200, { ok: true, disabled: true }, headers);
     return;
   }
   if (req.method === 'POST' && url.pathname === '/auth') {
     last = await readJson(req);
     authCount += 1;
-    // 与真实 /auth 同语义：带清单的推送才满足挂起请求；只带 token 的推送留着 flag（TTL 兜底）
-    if (Array.isArray(last && last.workers) || !pendingAuthWorkers) {
-      pendingAuth = false;
-      pendingAuthWorkers = false;
-    }
+    // 与真实 daemon 同语义：任意推送都清位（不再等翻译器清单）
+    pendingAuth = false;
     json(res, 200, { ok: true }, headers);
     return;
   }
   if (req.method === 'POST' && url.pathname === '/workspace/snapshot') {
     lastWorkspace = await readJson(req);
     workspaceCount += 1;
-    pendingWorkspace = false;
-    json(res, 200, { ok: true, imported: 0, updated: 0, revived: 0, finished: 0, tombstoned: 0, unsupported: 0, records: 0 }, headers);
+    json(res, 200, { ok: true, disabled: true, imported: 0, revived: 0 }, headers);
     return;
   }
   if (req.method === 'POST' && url.pathname === '/workspace/control') {
@@ -246,6 +245,7 @@ http.createServer(async (req, res) => {
       __count: authCount,
       workspace: lastWorkspace,
       __workspaceCount: workspaceCount,
+      __workspaceRequestCount: workspaceRequestCount,
       __ops: ops,
       __opsApplied: ackResults.filter((x) => x.ok === true).length,
       __ackCount: ackCount,
@@ -263,8 +263,8 @@ http.createServer(async (req, res) => {
   }
   if (req.method === 'POST' && url.pathname === '/reset') {
     const body = await readJson(req);
-    last = {}; authCount = 0; pendingAuth = false; pendingAuthWorkers = false;
-    lastWorkspace = {}; workspaceCount = 0; pendingWorkspace = false;
+    last = {}; authCount = 0; pendingAuth = false;
+    lastWorkspace = {}; workspaceCount = 0; workspaceRequestCount = 0; pendingWorkspace = false;
     ops = []; nextOpId = 1; ackCount = 0; ackResults = [];
     lastAdd = {}; addCount = 0; addAttempts = 0; addBodies = []; nativeTasks = [];
     addBehavior = body.addBehavior || null;

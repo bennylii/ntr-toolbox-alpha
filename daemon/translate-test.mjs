@@ -158,7 +158,7 @@ await t('translateSegment：多行段里的纯符号行不占编号、原位回�
   assert.deepEqual(out, ['她哭了', '※※※', '他笑了'], '符号行原位保留，不串位');
   assert.equal([...sent[0].matchAll(/^#\d+:/gm)].length, 2, '只发 2 个正文行');
 });
-await t('binaryTranslate：逐行兜底遇到纯符号行不请求、原样返回', async () => {
+await t('binaryTranslate：免译段不请求、原样返回', async () => {
   let symbolCalls = 0;
   const out = await T.binaryTranslate(['※※※'], {
     call: async () => { symbolCalls += 1; return { ok: true, content: '' }; }, glossary: {},
@@ -185,6 +185,18 @@ await t('translateSegment：段内纯符号行不参与中文判定（日文漏�
 });
 
 console.log('== 重试 / 二分 ==');
+await t('完整、补发、二分一律只豁免原文原样短拉丁串', async () => {
+  for (const token of ['OK','AI','USA','X','é']) {
+    for (const first of [{ content: '#1:你好\n#2:' + token }, { content: '#1:你好' }, { truncated: true }]) {
+      const replies = [first, ...(first.truncated ? [{ content: '#1:你好' }] : []), { content: '#1:' + token }];
+      const result = await T.translateSegment(['こんにちは', token], { call: () => ({ ok: true, ...replies.shift() }) });
+      assert.deepEqual(result, ['你好', token]);
+    }
+  }
+  for (const [src, dst] of [['こんにちは','OK'],['Hello world','Hello world'],['こんにちは','こんにちは'],['冷','A']]) {
+    await assert.rejects(T.translateSegment([src], { call: () => ({ ok: true, content: '#1:' + dst }) }));
+  }
+});
 await t('translateSegment：成功后返回；行数不匹配 → 只补缺失行后成功', async () => {
   let calls = 0;
   const ok = await T.translateSegment(['a', 'b'], { call: async () => ({ ok: true, content: '#1:甲\n#2:乙' }) });
@@ -223,18 +235,18 @@ await t('translateSegment：全失败（无编号）走旧路径 → 3 次整段
   );
   assert.equal(calls, 3);
 });
-await t('报错文案：无编号时带出模型原文（能分辨「拒译」而非「行数差一」）', async () => {
+await t('报错文案：无编号时带出模型原文，不笼统报「行数不匹配」', async () => {
   const logs = [];
   await assert.rejects(
     () => T.translateSegment(['甲', '乙'], {
-      call: async () => ({ ok: true, content: '抱歉，这段内容涉及露骨描写，我无法翻译。' }),
+      call: async () => ({ ok: true, content: '没有按要求编号的说明。' }),
       log: (m) => logs.push(m),
     }),
     /翻译失败：重试次数过多/,
   );
   assert.equal(logs.length, 3);
   assert.ok(logs.every((l) => l.includes('未按 #编号 格式输出')), '不再笼统报「行数不匹配」');
-  assert.ok(logs[0].includes('我无法翻译'), '带出模型原文：' + logs[0]);
+  assert.ok(logs[0].includes('没有按要求编号的说明'), '带出模型原文：' + logs[0]);
 });
 await t('translateSegment：补发耗尽（单行补发仍拿不到）→ 3 次调用后失败', async () => {
   let calls = 0;
@@ -269,16 +281,311 @@ await t('translateSegment：非中文输出重试（3 次后失败）', async ()
   );
   assert.equal(calls, 3);
 });
-await t('binaryTranslate：多行段失败时逐行兜底（单行成功/单行回退原文）', async () => {
+await t('binaryTranslate：子段先按半批翻译，部分缺行时只补缺行', async () => {
+  const sizes = [];
   const result = await T.binaryTranslate(['a', 'b', 'c'], {
     call: async (messages) => {
       const user = messages[1].content;
       const count = [...user.matchAll(/^#\d+:/gm)].length;
-      if (count > 1) return { ok: true, content: '#1:坏' };          // 多行总是坏
-      return { ok: true, content: '#1:好' };                          // 单行总是好
+      sizes.push(count);
+      return { ok: true, content: '#1:好' };
     },
   });
   assert.deepEqual(result, ['好', '好', '好']);
+  assert.deepEqual(sizes, [1, 2, 1]);
+});
+
+const sentLines = (messages) => Array.from(messages.at(-1).content.matchAll(/^#\d+:(.*)$/gm), (m) => m[1]);
+
+await t('translateSegment：连续缺行才拆剩余行，已译行与免译行原位保留', async () => {
+  const sent = [];
+  const splits = [];
+  const output = await T.translateSegment(['a', '※※※', 'b', 'c', '\uE0000\uE001', 'd', 'e'], {
+    onSplit: (info) => splits.push(info),
+    call: async (messages) => {
+      sent.push(sentLines(messages));
+      return { ok: true, content: ['#3:丙', '#2:乙', '#3:戊', '#1:甲', '#1:丁'][sent.length - 1] };
+    },
+  });
+  assert.deepEqual(sent, [['a', 'b', 'c', 'd', 'e'], ['a', 'b', 'd', 'e'], ['a', 'd', 'e'], ['a'], ['d']]);
+  assert.deepEqual(splits, [{ total: 2, left: 1, right: 1, reason: 'missing' }]);
+  assert.deepEqual(output, ['甲', '※※※', '乙', '丙', '\uE0000\uE001', '丁', '戊']);
+});
+
+await t('translateSegment：截断即使编号齐全也不采信；先试两半，再递归失败的半段', async () => {
+  const sent = [];
+  const splits = [];
+  const out = await T.translateSegment(['a', 'b', 'c', 'd'], {
+    glossary: { c: '丙' },
+    following: ['参考内容'],
+    onSplit: (info) => splits.push(info),
+    call: async (messages) => {
+      const group = sentLines(messages);
+      sent.push(group);
+      const user = messages.at(-1).content;
+      assert.ok(user.includes('参考内容'));
+      assert.equal(user.includes('c => 丙'), group.includes('c'));
+      if (group.length > 1 && group[0] === 'a') return { ok: true, finishReason: 'length', content: group.map((_, i) => `#${i + 1}:残`).join('\n') };
+      return { ok: true, content: group.map((src, i) => `#${i + 1}:${({ a: '甲', b: '乙', c: '丙', d: '丁' })[src]}`).join('\n') };
+    },
+  });
+  assert.deepEqual(sent, [['a', 'b', 'c', 'd'], ['a', 'b'], ['a'], ['b'], ['c', 'd']]);
+  assert.deepEqual(splits, [
+    { total: 4, left: 2, right: 2, reason: 'truncated' },
+    { total: 2, left: 1, right: 1, reason: 'truncated' },
+  ]);
+  assert.deepEqual(out, ['甲', '乙', '丙', '丁']);
+});
+
+await t('translateSegment：结构化和中英文拒译都立即二分，不原样重发', async () => {
+  for (const response of [
+    { finishReason: 'content_filter', truncated: true, content: '#1:错\n#2:错' },
+    { content: '抱歉，这段内容违反相关政策，我无法翻译。' },
+    { content: '#1:错\nSorry, I cannot translate this text.' },
+  ]) {
+    const sent = [];
+    const splits = [];
+    const out = await T.translateSegment(['a', 'b'], {
+      onSplit: (info) => splits.push(info),
+      call: async (messages) => {
+        const group = sentLines(messages);
+        sent.push(group);
+        if (group.length > 1) return { ok: true, ...response };
+        return { ok: true, content: group[0] === 'a' ? '#1:甲' : '#1:乙' };
+      },
+    });
+    assert.deepEqual(sent, [['a', 'b'], ['a'], ['b']]);
+    assert.deepEqual(splits, [{ total: 2, left: 1, right: 1, reason: 'refused' }]);
+    assert.deepEqual(out, ['甲', '乙']);
+  }
+});
+
+await t('translateSegment：单行收到明确拒译直接失败', async () => {
+  for (const response of [
+    { finishReason: 'content_filter', content: '#1:甲' },
+    { finishReason: 'refusal', content: '' },
+    { finishReason: 'safety', content: '' },
+    { content: '抱歉，这段内容违反相关政策，我无法翻译。' },
+  ]) {
+    let calls = 0;
+    await assert.rejects(() => T.translateSegment(['a'], {
+      call: async () => { calls += 1; return { ok: true, ...response }; },
+    }), /单行仍未译完整.*模型拒绝翻译/);
+    assert.equal(calls, 1);
+  }
+});
+
+await t('translateSegment：HTTP 400 硬拒译立即二分，不按普通请求错误重试', async () => {
+  const refusal = 'HTTP 400：{"error":{"message":"input previously refused by upstream content policy (content_filter)","type":"invalid_request_error","param":null,"code":"content_policy_refusal","retry_after":null},"finish_reason":"content_filter","choices":[{"index":0,"message":{"role":"assistant","content":null},"finish_reason":"content_filter"}]}';
+  const sent = [];
+  const splits = [];
+  const out = await T.translateSegment(['a', 'b'], {
+    onSplit: (info) => splits.push(info),
+    call: async (messages) => {
+      const group = sentLines(messages);
+      sent.push(group);
+      if (group.length > 1) return { ok: false, error: refusal };
+      return { ok: true, content: group[0] === 'a' ? '#1:甲' : '#1:乙' };
+    },
+  });
+  assert.deepEqual(sent, [['a', 'b'], ['a'], ['b']]);
+  assert.deepEqual(splits, [{ total: 2, left: 1, right: 1, reason: 'refused' }]);
+  assert.deepEqual(out, ['甲', '乙']);
+});
+
+await t('translateSegment：HTTP 400 错误体被截断时按 errorCode / finish_reason 识别拒译', async () => {
+  const truncated = 'HTTP 400：{"error":{"message":"[safety] 抱歉，' + '这是一段很长的拒绝说明'.repeat(20) + '…';
+  for (const meta of [{ errorCode: 'content_policy_refusal' }, { errorFinishReason: 'content_filter' }]) {
+    const sent = [];
+    const splits = [];
+    const out = await T.translateSegment(['a', 'b'], {
+      onSplit: (info) => splits.push(info),
+      call: async (messages) => {
+        const group = sentLines(messages);
+        sent.push(group);
+        if (group.length > 1) return { ok: false, error: truncated, ...meta };
+        return { ok: true, content: group[0] === 'a' ? '#1:甲' : '#1:乙' };
+      },
+    });
+    assert.deepEqual(sent, [['a', 'b'], ['a'], ['b']]);
+    assert.deepEqual(splits, [{ total: 2, left: 1, right: 1, reason: 'refused' }]);
+    assert.deepEqual(out, ['甲', '乙']);
+  }
+});
+
+await t('translateSegment：二分后的子段再遇 HTTP 400 拒译继续拆分', async () => {
+  const refusal = 'HTTP 400：{"error":{"code":"content_policy_refusal","message":"input previously refused by upstream content policy (content_filter)"},"finish_reason":"content_filter"}';
+  const sent = [];
+  const splits = [];
+  const out = await T.translateSegment(['a', 'b', 'c', 'd'], {
+    onSplit: (info) => splits.push(info),
+    call: async (messages) => {
+      const group = sentLines(messages);
+      sent.push(group);
+      if (group.length > 1) return { ok: false, error: refusal };
+      const zh = { a: '甲', b: '乙', c: '丙', d: '丁' }[group[0]];
+      return { ok: true, content: `#1:${zh}` };
+    },
+  });
+  assert.deepEqual(sent, [['a', 'b', 'c', 'd'], ['a', 'b'], ['a'], ['b'], ['c', 'd'], ['c'], ['d']]);
+  assert.deepEqual(splits, [
+    { total: 4, left: 2, right: 2, reason: 'refused' },
+    { total: 2, left: 1, right: 1, reason: 'refused' },
+    { total: 2, left: 1, right: 1, reason: 'refused' },
+  ]);
+  assert.deepEqual(out, ['甲', '乙', '丙', '丁']);
+});
+
+await t('translateSegment：单行 HTTP 400 硬拒译直接失败（只发 1 次）', async () => {
+  const refusal = 'HTTP 400：{"error":{"message":"input previously refused by upstream content policy (content_filter)","code":"content_policy_refusal"},"finish_reason":"content_filter"}';
+  let calls = 0;
+  await assert.rejects(() => T.translateSegment(['a'], {
+    call: async () => { calls += 1; return { ok: false, error: refusal }; },
+  }), /翻译失败：单行仍未译完整.*模型拒绝翻译/);
+  assert.equal(calls, 1);
+});
+
+await t('translateSegment：HTTP 403 soft_refusal 不按内容拒译拆分，仍走普通重试', async () => {
+  const soft = 'HTTP 403：{"error":{"message":"input soft-refused by upstream recently (retryable after the suppression window)","code":"soft_refusal","category":"soft"},"finish_reason":"content_filter"}';
+  let calls = 0;
+  const splits = [];
+  await assert.rejects(() => T.translateSegment(['a', 'b'], {
+    onSplit: (info) => splits.push(info),
+    call: async () => { calls += 1; return { ok: false, error: soft, errorCode: 'soft_refusal', errorFinishReason: 'content_filter' }; },
+  }), /翻译失败：重试次数过多/);
+  assert.equal(calls, 3);
+  assert.deepEqual(splits, []);
+});
+
+await t('translateSegment：编号正文里的拒绝台词仍是译文', async () => {
+  assert.deepEqual(await T.translateSegment(['a'], {
+    call: async () => ({ ok: true, content: '#1:抱歉，我无法翻译这句话。' }),
+  }), ['抱歉，我无法翻译这句话。']);
+});
+
+await t('translateSegment：子段截断/拒译也继续二分，直到单行仍失败', async () => {
+  // 截断场景：多行截断立即二分；单行截断直接抛错（无法再分）
+  const sentTrunc = [];
+  await assert.rejects(() => T.translateSegment(['a', 'b'], {
+    call: async (messages) => {
+      sentTrunc.push(sentLines(messages));
+      return { ok: true, truncated: true };
+    },
+  }), /单行仍未译完整/);
+  assert.deepEqual(sentTrunc, [['a', 'b'], ['a']], '截断应触发二分');
+
+  // 拒译场景：多行拒译立即二分；单行拒译直接抛错
+  const sentRef = [];
+  await assert.rejects(() => T.translateSegment(['a', 'b'], {
+    call: async (messages) => {
+      sentRef.push(sentLines(messages));
+      return { ok: true, finishReason: 'refusal' };
+    },
+  }), /模型拒绝翻译/);
+  assert.deepEqual(sentRef, [['a', 'b'], ['a']], '拒译应触发二分');
+});
+
+await t('translateSegment：子段二分后成功', async () => {
+  const sent = [];
+  const out = await T.translateSegment(['a', 'b'], {
+    call: async (messages) => {
+      sent.push(sentLines(messages));
+      if (sent.length === 1) return { ok: true, finishReason: 'refusal' };
+      return { ok: true, content: sent.length === 2 ? '#1:甲' : '#1:乙' };
+    },
+  });
+  assert.deepEqual(sent, [['a', 'b'], ['a'], ['b']]);
+  assert.deepEqual(out, ['甲', '乙']);
+});
+
+await t('translateSegment：请求错误、无编号或非中文本身不触发二分', async () => {
+  for (const fail of [
+    { ok: false, error: 'HTTP 429' },
+    { ok: false, error: 'HTTP 400：{"error":{"code":"invalid_request_error","message":"bad request"}}' },
+    { ok: true, content: '无编号' },
+    { ok: true, content: '#1:こんにちは\n#2:こんにちは\n#3:こんにちは' },
+  ]) {
+    let calls = 0;
+    const splits = [];
+    await assert.rejects(() => T.translateSegment(['a', 'b', 'c'], {
+      onSplit: (info) => splits.push(info),
+      call: async () => { calls += 1; return fail; },
+    }), /翻译失败：重试次数过多/);
+    assert.equal(calls, 3);
+    assert.deepEqual(splits, []);
+  }
+});
+
+await t('translateSegment：本来就只有一行时，截断可重试但不记录拆分', async () => {
+  const sent = [];
+  const splits = [];
+  const out = await T.translateSegment(['a'], {
+    onSplit: (info) => splits.push(info),
+    call: async (messages) => {
+      sent.push(sentLines(messages));
+      return sent.length === 1 ? { ok: true, truncated: true } : { ok: true, content: '#1:甲' };
+    },
+  });
+  assert.deepEqual(sent, [['a'], ['a']]);
+  assert.deepEqual(splits, []);
+  assert.deepEqual(out, ['甲']);
+});
+
+await t('translateSegment：补发无编号不丢已译行，随后拒译只拆仍缺的行', async () => {
+  const sent = [];
+  const out = await T.translateSegment(['a', '※※※', 'b', '', 'c'], {
+    call: async (messages) => {
+      sent.push(sentLines(messages));
+      return [
+        { ok: true, content: '#2:乙' },
+        { ok: true, content: '没有编号的说明' },
+        { ok: true, finishReason: 'refusal' },
+        { ok: true, content: '#1:甲' },
+        { ok: true, content: '#1:丙' },
+      ][sent.length - 1];
+    },
+  });
+  assert.deepEqual(sent, [['a', 'b', 'c'], ['a', 'c'], ['a', 'c'], ['a'], ['c']]);
+  assert.deepEqual(out, ['甲', '※※※', '乙', '', '丙']);
+});
+
+await t('translateSegment：子段失败或中止时不发另一半，不记录不存在的拆分', async () => {
+  for (const [response, error] of [
+    [{ ok: true, truncated: true }, /单行仍未译完整/],
+    [{ ok: true, finishReason: 'refusal' }, /单行仍未译完整.*模型拒绝翻译/],
+    [{ ok: true, content: '#1:こんにちは' }, /子段输出非中文/],
+    [{ ok: false, error: 'HTTP 500' }, /HTTP 500/],
+    [null, /abort/i],
+  ]) {
+    const controller = new AbortController();
+    const sent = [];
+    const splits = [];
+    await assert.rejects(() => T.translateSegment(['a', 'b'], {
+      signal: controller.signal,
+      onSplit: (info) => splits.push(info),
+      call: async (messages) => {
+        const group = sentLines(messages);
+        sent.push(group);
+        if (group.length > 1) return { ok: true, truncated: true };
+        if (!response) controller.abort();
+        return response || { ok: true, content: '#1:甲' };
+      },
+    }), error);
+    assert.deepEqual(sent, [['a', 'b'], ['a']]);
+    assert.deepEqual(splits, [{ total: 2, left: 1, right: 1, reason: 'truncated' }]);
+  }
+});
+
+await t('translateSegment：二分预算按原始段共用，最多额外调用 8 次', async () => {
+  const sent = [];
+  await assert.rejects(() => T.translateSegment(['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'], {
+    call: async (messages) => {
+      const group = sentLines(messages);
+      sent.push(group.join(''));
+      return group.length > 1 ? { ok: true, truncated: true } : { ok: true, content: '#1:译文' };
+    },
+  }), /8 次子段调用上限/);
+  assert.deepEqual(sent, ['abcdefgh', 'abcd', 'ab', 'a', 'b', 'cd', 'c', 'd', 'efgh']);
 });
 await t('全空段直接返回（不请求）', async () => {
   let calls = 0;
@@ -561,7 +868,7 @@ await t('逐段串行提交前段原文+译文；下一章首段不带上一章'
   // 缓存重建：清进度 + 删掉 c1 第二段的段缓存 → 只剩它发请求，且带由缓存第一段重建的成对上下文
   store.db.prepare('DELETE FROM progress WHERE bookKey = ?').run(key);
   const version = processorFromStore(store, key, {}).version;
-  const segKey = crypto.createHash('sha1')
+  const segKey = 'v2:' + crypto.createHash('sha1')
     .update(JSON.stringify(['二'])).update('|').update(version)
     .update('|pairs:' + JSON.stringify([{ s: ['一'], t: ['译一'] }]))
     .digest('hex');
@@ -612,8 +919,8 @@ const makeTr = async (key, paragraphs, extra = {}) => {
       peak = Math.max(peak, inflight);
       try {
         if (extra.delayCall) await tick(extra.delayCall);
-        const final = messages[messages.length - 1].content;
-        const src = final.split('\n').filter((x) => /^#\d+:/.test(x)).map((x) => x.replace(/^#\d+:/, ''));
+        const src = sentLines(messages);
+        if (extra.reply) return extra.reply(src);
         const render = extra.translate || ((s, i) => '译' + s);
         return { ok: true, content: src.map((s, i) => '#' + (i + 1) + ':' + render(s, i)).join('\n') };
       } finally { inflight -= 1; }
@@ -626,12 +933,96 @@ const makeTr = async (key, paragraphs, extra = {}) => {
     ...(extra.withLog === false ? runOpts : { onLog: (e) => logs.push(e), ...runOpts }),
   });
   return {
-    store, calls, uploads, logs, run,
+    store, pipeline, calls, uploads, logs, run,
     peak: () => peak,
     setGlossary(next) { glossary = next; },
     close() { store.close(); fs.rmSync(dir, { recursive: true, force: true }); },
   };
-};await t('前文最多 2 段、后文取下 1 段原文；段缓存键随上下文变化', async () => {
+};
+
+await t('工作区 Responses 断流耗尽后任务失败，换端点跳过旧缓存，恢复后只上传完整译文', async () => {
+  const { LlmScheduler } = await import('./scheduler.mjs');
+  const { WorkspaceRunner } = await import('./workspace-runner.mjs');
+  const { processorFromStore } = await import('./processors.mjs');
+  const { createHash } = await import('node:crypto');
+  const key = 'web:sse/1';
+  const h = await makeTr(key, ['こんにちは']);
+  const sent = [], task = 'web/sse/1?level=all';
+  const workers = ['a', 'b'].map(id => ({ id, model: id, endpoint: 'http://localhost/' + id, profile: { id: 'openai-responses' } }));
+  h.store.setConfig('workers', workers);
+  h.pipeline.scheduler = new LlmScheduler({
+    options: { workers, transportRetries: 1, cooldownSteps: [1], minRetryWaitMs: 1, maxCooldownMs: 1 },
+    fetchImpl: async (_, init) => {
+      sent.push(JSON.parse(init.body).model);
+      return new Response(sent.length === 4
+        ? 'data: {"type":"response.completed","response":{"output_text":"#1:他还没回来"}}\n\n'
+        : 'data: {"type":"response.output_text.delta","delta":"#1:他还没"}\n\n', { headers: { 'content-type': 'text/event-stream' } });
+    },
+  });
+  const runner = new WorkspaceRunner({ store: h.store, pipeline: h.pipeline, log: { log() {}, error() {} } });
+  const run = async workerId => {
+    runner.setConfig({ laneUpdate: { index: 0, workerId } });
+    assert.ok(runner.start(0).ok);
+    await runner.lanes[0].loopPromise;
+    return h.store.getWorkspaceJob(task);
+  };
+  const old = createHash('sha1').update(JSON.stringify(['こんにちは'])).update('|').update(processorFromStore(h.store, key, {}).version).digest('hex');
+  try {
+    h.store.putSeg(key, old, ['他还没']);
+    runner.addTasks([task]);
+    const failed = await run('a');
+    assert.deepEqual([failed.state, failed.progress.error, failed.progress.finished], ['failed', 1, 0]);
+    assert.deepEqual(sent, ['a', 'a']);
+    assert.deepEqual([h.store.listRuns(1)[0].stats.failed, h.uploads.length, h.store.segCount(key), h.store.listProgress(key).filter(x => x.state === 'done').length], [1, 0, 1, 0]);
+    assert.equal(h.store.isLockActive(key), false);
+    runner.retry(task);
+    assert.equal((await run('b')).state, 'done');
+    assert.deepEqual(sent, ['a', 'a', 'b', 'b']);
+    assert.deepEqual(h.uploads.map(u => u.paragraphsZh), [['他还没回来']]);
+    assert.deepEqual(h.store.getSeg(key, 'v2:' + old), ['他还没回来']);
+    assert.deepEqual(h.store.getSeg(key, old), ['他还没']);
+    assert.deepEqual(h.store.translationCandidates(key).chapters.map(c => c.chapterKey), ['c1']);
+    assert.equal(h.uploads.length, 1);
+  } finally { h.close(); }
+});
+
+await t('工作区管线：截断和拒译按实际子段二分，跑完整章才缓存/上传', async () => {
+  const full = ['甲', '乙', '丙', '丁'];
+  for (const [mode, failed, expectedCalls, expectedLogs] of [
+    ['truncated', false, [full, ['甲', '乙'], ['丙', '丁']], ['二分重试（截断）：4 行拆为 2 + 2 行']],
+    ['refused', false, [full, ['甲', '乙'], ['丙', '丁'], ['丙'], ['丁']],
+      ['二分重试（拒译）：4 行拆为 2 + 2 行', '二分重试（拒译）：2 行拆为 1 + 1 行']],
+    ['refused', true, [full, ['甲', '乙'], ['丙', '丁'], ['丙']],
+      ['二分重试（拒译）：4 行拆为 2 + 2 行', '二分重试（拒译）：2 行拆为 1 + 1 行']],
+  ]) {
+    const key = 'web:split/1';
+    const h = await makeTr(key, ['甲', '※※※', '乙', '丙', '丁'], {
+      delayCall: 1,
+      reply: (lines) => {
+        if (mode === 'truncated' && lines.length === 4) return { ok: true, truncated: true };
+        if (mode === 'refused' && (lines.length === 4 || (lines[0] === '丙' && (lines.length > 1 || failed)))) {
+          return { ok: true, finishReason: 'refusal' };
+        }
+        return { ok: true, content: lines.map((s, i) => `#${i + 1}:译${s}`).join('\n') };
+      },
+    });
+    try {
+      const { stats } = await h.run({ translatorId: 'gpt', level: 'all', segmentMode: 'sakura' });
+      assert.deepEqual(h.calls.map((c) => sentLines(c.messages)), expectedCalls);
+      assert.equal(h.peak(), 1, '子段不得并发派发');
+      assert.equal(stats.requests, expectedCalls.length);
+      assert.equal(stats.uploaded, failed ? 0 : 1);
+      assert.equal(stats.failed, failed ? 1 : 0);
+      assert.equal(h.store.segCount(key), failed ? 0 : 1);
+      assert.deepEqual(h.uploads, failed ? [] : [{ chapterId: 'c1', paragraphsZh: ['译甲', '※※※', '译乙', '译丙', '译丁'] }]);
+      assert.deepEqual(h.logs.filter((e) => e.scope === 'retry' && e.msg.includes('二分重试'))
+        .map((e) => e.msg.slice(e.msg.indexOf('二分重试'))), expectedLogs);
+      if (failed) assert.match(stats.failures[0].error, /模型拒绝翻译/);
+    } finally { h.close(); }
+  }
+});
+
+await t('前文最多 2 段、后文取下 1 段原文；段缓存键随上下文变化', async () => {
   const h = await makeTr('web:w/1', ['一', '二', '三', '四']);
   const base = { translatorId: 'gpt', level: 'all', segmentMode: 'sakura', segLength: 1, prevSegLength: 100, prevSegCount: 2, nextSegCount: 1, concurrency: 1 };
   await h.run(base);
@@ -897,7 +1288,7 @@ await t('结构化详细日志：重试原因+detail / 章节跳过原因 / 术�
         if (segCalls === 4) return { ok: true, content: '#1:English only output' };
         return { ok: true, content: '#1:测试译文' };
       }
-      if (segCalls === 1) return { ok: true, content: 'Sorry, I cannot translate this novel content.' };
+      if (segCalls === 1) return { ok: true, content: 'Unnumbered response.' };
       if (segCalls === 2) return { ok: true, content: '#1:阿尔特笑了' };
       return { ok: true, content: '#1:她也笑了' };
     },
@@ -911,7 +1302,7 @@ await t('结构化详细日志：重试原因+detail / 章节跳过原因 / 术�
   assert.equal(r.stats.uploaded, 2, JSON.stringify(r.stats));
   const retryLogs = logs.filter((e) => e.scope === 'retry');
   assert.equal(retryLogs.length, 3, JSON.stringify(retryLogs));
-  assert.ok(retryLogs[0].msg.includes('未按 #编号 输出') && (retryLogs[0].detail || '').includes('Sorry, I cannot translate'), JSON.stringify(retryLogs[0]));
+  assert.ok(retryLogs[0].msg.includes('未按 #编号 输出') && (retryLogs[0].detail || '').includes('Unnumbered response.'), JSON.stringify(retryLogs[0]));
   assert.ok(retryLogs[1].msg.includes('缺少 1/2 行'), JSON.stringify(retryLogs[1]));
   assert.ok(retryLogs[2].msg.includes('输出非中文') && (retryLogs[2].detail || '').includes('English only output'), JSON.stringify(retryLogs[2]));
   const chapMsgs = logs.filter((e) => e.scope === 'chapter').map((e) => e.msg);
@@ -956,7 +1347,8 @@ await t('chapter_preview 实时草稿：逐段写入并于 uploaded/paused 保�
     workers: [{ id: 'w-test' }],
     async call() {
       callN += 1;
-      if (callN === 5) ac.abort();
+      // c2 的第 3 段请求中暂停；即使有迟到的结果，也不应纳入草稿。
+      if (callN === 6) ac.abort();
       return { ok: true, content: `#1:译文${callN}` };
     },
     takeUsage() { return { requests: callN, promptTokens: 1, completionTokens: 1 }; },
@@ -966,6 +1358,7 @@ await t('chapter_preview 实时草稿：逐段写入并于 uploaded/paused 保�
     signal: ac.signal,
     options: { translatorId: 'gpt', level: 'all', segmentMode: 'sakura', segLength: 1, workerId: 'w-test' },
   });
+  assert.equal(callN, 6);
   assert.equal(uploads, 1, '仅上传完 c1，c2 在第 2 段完成后暂停未上传');
   assert.ok(r.stats);
   const p1 = store.getChapterPreview(key, 'c1');
@@ -1027,12 +1420,75 @@ await t('dryRunChapter：只翻前 N 段且零上传/零落盘/零书锁', async
   assert.equal(res.segments[1].lines[0].lineNo, 3, '跳过空行精确映射 1-based 原文行号');
   assert.equal(res.segments[1].lines[0].oldZh, '旧2');
   assert.equal(res.segments[1].lines[0].dryZh, '试译2');
+  const tail = await pipeline.dryRunChapter(key, { chapterId: 'c1', segLength: 1, startSegment: 4, maxSegments: 2, workerId: 'w-test' });
+  assert.deepEqual(tail.segments.map(s => [s.index, s.lines[0].oldZh]), [[4, '旧4']]);
   assert.equal(store.listProgress(key).length, 0, '不写 progress');
   assert.equal(store.segCount(key), 0, '不写 segcache');
   assert.equal(store.listChapterPreviews(key).length, 0, '不写 chapter_preview');
   held.release();
   store.close();
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+await t('首章失败后内存超限，未完成章零上传并释放书锁', async () => {
+  const key = 'web:mem/2';
+  const h = await makeTr(key, ['甲'], { chapters: [{ chapterId: 'a' }, { chapterId: 'b' }], reply: () => ({ ok: false, retryExhausted: true }) });
+  h.pipeline.memoryOk = () => !h.calls.length;
+  try {
+    const { stats } = await h.run({ level: 'all' });
+    assert.deepEqual([stats.failed, stats.stopped, stats.complete, stats.chaptersDone, h.uploads.length, h.store.isLockActive(key)], [1, 'memory', false, 1, 0, false]);
+    assert.equal(h.store.listRuns(1)[0].state, 'failed');
+  } finally { h.close(); }
+});
+await t('内存超限提前停止：stats 明确 stopped/complete/aborted，未处理任何章不谎报完成', async () => {
+  const h = await makeTr('web:mem/1', null, {
+    chapters: [{ chapterId: 'c1' }, { chapterId: 'c2' }],
+    byChapter: { c1: ['甲'], c2: ['乙'] },
+    translate: () => '中文',
+  });
+  const { stats } = await h.run({
+    translatorId: 'gpt', level: 'all', segmentMode: 'sakura', segLength: 1,
+    prevSegLength: 100, prevSegCount: 0, nextSegCount: 0, concurrency: 1,
+    rssLimitMB: 0.000001,
+  });
+  assert.equal(stats.stopped, 'memory');
+  assert.equal(stats.complete, false);
+  assert.equal(stats.aborted, false);
+  assert.equal(stats.chaptersDone, 0);
+  assert.equal(stats.targets, 2);
+  assert.equal(stats.uploaded, 0);
+  assert.equal(h.uploads.length, 0, '提前停止时不上传任何章');
+  const run = h.store.listRuns(1)[0];
+  assert.equal(run.state, 'failed', '内存提前停止的运行记录标 failed 而非 done');
+  assert.equal(run.stats.stopped, 'memory');
+  h.close();
+});
+
+await t('maxChapters 上限：未处理完标 stopped=max-chapters/complete=false；恰好处理完最后一章算 complete', async () => {
+  const h = await makeTr('web:max/1', null, {
+    chapters: [{ chapterId: 'c1' }, { chapterId: 'c2' }],
+    byChapter: { c1: ['甲'], c2: ['乙'] },
+    translate: () => '中文',
+  });
+  const half = await h.run({
+    translatorId: 'gpt', level: 'all', segmentMode: 'sakura', segLength: 1,
+    prevSegLength: 100, prevSegCount: 0, nextSegCount: 0, concurrency: 1, maxChapters: 1,
+  });
+  assert.equal(half.stats.uploaded, 1);
+  assert.equal(half.stats.complete, false);
+  assert.equal(half.stats.stopped, 'max-chapters');
+  assert.equal(half.stats.chaptersDone, 1);
+  h.close();
+
+  const one = await makeTr('web:max/2', ['甲'], { translate: () => '中文' });
+  const full = await one.run({
+    translatorId: 'gpt', level: 'all', segmentMode: 'sakura', segLength: 1,
+    prevSegLength: 100, prevSegCount: 0, nextSegCount: 0, concurrency: 1, maxChapters: 1,
+  });
+  assert.equal(full.stats.uploaded, 1);
+  assert.equal(full.stats.complete, true);
+  assert.equal(full.stats.stopped, '');
+  one.close();
 });
 
 console.log(`\n通过 ${pass}，失败 ${fail}`);

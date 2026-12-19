@@ -268,6 +268,108 @@ t('mergeSavedWorkers：copyKeyFrom 与 useMagpieKey 在 key 为空/掩码时继�
   assert.equal(r.workers[3].key, 'explicit-k', '显式 key 优先');
 });
 
+console.log('== 多行 API Key / 扩展设置 / ACP / OAuth / 内置预设 ==');
+const { buildRequest } = await import('./llm-protocol.mjs');
+t('官方 OpenAI 预设新增、重载、重置均生成可用的 mini 请求', () => {
+  const preset = W.BUILTIN_PRESETS.find(w => w.presetId === 'preset-openai');
+  const saved = W.mergeSavedWorkers({ incoming: [preset] }).workers[0];
+  for (const worker of [preset, W.normalizeWorker(JSON.parse(JSON.stringify(saved))), W.resetWorkerToPreset(saved)]) {
+    const { body } = buildRequest({ worker });
+    assert.equal(body.reasoning_effort, 'minimal');
+    assert.ok(!('temperature' in body || 'top_p' in body));
+  }
+});
+t('Google 数值预算重载保留 0 和动态，OAuth 不继承 Key', () => {
+  const google = W.BUILTIN_PRESETS.find(w => w.presetId === 'preset-google');
+  for (const thinking_budget of [0,-1,2048]) {
+    const w = W.normalizeWorker({ ...google, profile: { id: 'google-native', values: { thinking_budget } } });
+    assert.equal(buildRequest({ worker: w }).body.generationConfig.thinkingConfig.thinkingBudget, thinking_budget);
+  }
+  const oauth = W.BUILTIN_PRESETS.find(w => w.presetId === 'preset-chatgpt');
+  assert.equal(W.mergeSavedWorkers({ existing: [{ ...oauth, authType: 'api_key', key: 'fake' }], incoming: [oauth] }).workers[0].key, '');
+});
+t('parseApiKeys 与 maskApiKeyValue：支持多行分割并遮蔽每行明文', () => {
+  assert.deepEqual(W.parseApiKeys('  sk-aaa111222 \r\n\n sk-bbb333444 '), ['sk-aaa111222', 'sk-bbb333444']);
+  const masked = W.maskApiKeyValue('sk-aaa111222\nsk-bbb333444');
+  assert.equal(masked.split('\n').length, 2);
+  assert.equal(masked.includes('111222'), false);
+  assert.equal(masked.includes('333444'), false);
+  assert.equal(W.maskApiKeyValue('short'), 'sh…');
+});
+
+t('阈值/生成/请求/Agent 归一化：边界钳制且 maxOutputTokens < contextWindow', () => {
+  assert.deepEqual(
+    W.normalizeThreshold({ inputTokenLimit: -5, outputTokenLimit: 4096.8, concurrencyLimit: '3', rpmLimit: 'bad' }),
+    { inputTokenLimit: 0, outputTokenLimit: 4096, concurrencyLimit: 3, rpmLimit: 0 },
+  );
+  assert.deepEqual(
+    W.normalizeGeneration({ temperature: 5, temperatureEnable: true, topP: -1, topPEnable: false }),
+    { temperature: 2, temperatureEnable: true, topP: 0, topPEnable: false },
+  );
+  assert.equal(W.normalizeRequestCfg({ speedLevel: 'fast' }).speedLevel, 'FAST');
+  assert.equal(W.normalizeRequestCfg({ speedLevel: 'NOPE' }).speedLevel, 'DEFAULT');
+  assert.deepEqual(W.normalizeAgentCfg({ contextWindow: 8192, maxOutputTokens: 10000 }), {
+    contextWindow: 8192,
+    maxOutputTokens: 8191,
+  });
+});
+
+t('antigravity-acp 允许空端点；oauth 空端点回落到 https://api.openai.com/v1', () => {
+  const [acp, oa] = W.normalizeWorkers([
+    { id: 'acp1', model: 'gemini-2.5-pro', endpoint: '', profile: { id: 'antigravity-acp' } },
+    { id: 'oa1', model: 'gpt-5.4', endpoint: '', authType: 'oauth', profile: { id: 'openai-responses' } },
+  ]);
+  assert.equal(acp.endpoint, '');
+  assert.equal(acp.profile.id, 'antigravity-acp');
+  assert.equal(oa.authType, 'oauth');
+  assert.equal(oa.endpoint, 'https://api.openai.com/v1');
+});
+
+t('BUILTIN_PRESETS 含 11 项且 resetWorkerToPreset 保留 id 与手填 Key（OAuth/免密预设清空或还原 Key）', () => {
+  assert.equal(W.BUILTIN_PRESETS.length, 11);
+  const ds = W.resetWorkerToPreset({
+    id: '我的 DeepSeek',
+    model: 'wrong-model',
+    endpoint: 'https://wrong.test',
+    key: 'sk-my-secret',
+    presetId: 'preset-deepseek',
+    threshold: { rpmLimit: 99 },
+  });
+  assert.equal(ds.id, '我的 DeepSeek');
+  assert.equal(ds.model, 'deepseek-chat');
+  assert.equal(ds.endpoint, 'https://api.deepseek.com');
+  assert.equal(ds.key, 'sk-my-secret');
+  assert.equal(ds.threshold.rpmLimit, 0);
+
+  const oa = W.resetWorkerToPreset({ id: 'ChatGPT', key: 'stale', presetId: 'preset-chatgpt' });
+  assert.equal(oa.key, '');
+  assert.equal(oa.authType, 'oauth');
+
+  const sak = W.resetWorkerToPreset({ id: 'Sakura', key: 'custom', presetId: 'preset-sakura' });
+  assert.equal(sak.key, 'no_key_required');
+  assert.equal(sak.threshold.outputTokenLimit, 768);
+});
+
+t('mergeAuthWorkers 与 mergeSavedWorkers 保留扩展设置（threshold/generation/request/agent/presetId/authType）', () => {
+  const existing = [w('a', {
+    authType: 'oauth',
+    presetId: 'preset-chatgpt',
+    threshold: { rpmLimit: 12 },
+    generation: { temperature: 0.3, temperatureEnable: true },
+    request: { speedLevel: 'FAST' },
+    agent: { contextWindow: 64000, maxOutputTokens: 4096 },
+  })];
+  const authRes = W.mergeAuthWorkers({ incoming: [w('a', { concurrency: 4 })], existing, off: {} });
+  assert.equal(authRes.workers[0].authType, 'oauth');
+  assert.equal(authRes.workers[0].threshold.rpmLimit, 12);
+  assert.equal(authRes.workers[0].agent.contextWindow, 64000);
+
+  const saveRes = W.mergeSavedWorkers({ incoming: [{ id: 'a', model: 'm-a', endpoint: 'https://e.test', key: '' }], existing });
+  assert.equal(saveRes.workers[0].presetId, 'preset-chatgpt');
+  assert.equal(saveRes.workers[0].request.speedLevel, 'FAST');
+  assert.equal(saveRes.workers[0].agent.maxOutputTokens, 4096);
+});
+
 console.log('');
 console.log(`通过 ${pass}，失败 ${fail}`);
 process.exit(fail === 0 ? 0 : 1);

@@ -135,29 +135,87 @@ function syncExtraLaneFieldsets(s) {
   }
 }
 
+const WS_POLL_ACTIVE_MS = 1500;
+const WS_POLL_IDLE_MS = 3000;
+let WS_POLLING = false;
+let WS_POLL_GEN = 0;
+let WS_REFRESH_PROMISE = null;
+let WS_REFRESH_AGAIN = false;
+
 function wsStopPolling() {
-  if (WS_TIMER) { clearInterval(WS_TIMER); WS_TIMER = null; }
+  WS_POLLING = false;
+  WS_POLL_GEN += 1;
+  if (WS_TIMER) { clearTimeout(WS_TIMER); WS_TIMER = null; }
+}
+
+function wsPollDelayMs() {
+  const s = WS;
+  if (!s) return WS_POLL_IDLE_MS;
+  const lanes = Array.isArray(s.lanes) ? s.lanes : [];
+  const active = !!s.running || !!s.stopping || Number((s.stats || {}).running || 0) > 0
+    || lanes.some(function (l) { return !!(l && (l.running || l.stopping || l.waitingLock)); });
+  return active ? WS_POLL_ACTIVE_MS : WS_POLL_IDLE_MS;
+}
+
+function wsSchedulePoll(gen) {
+  if (!WS_POLLING || gen !== WS_POLL_GEN) return;
+  if (WS_TIMER) { clearTimeout(WS_TIMER); WS_TIMER = null; }
+  WS_TIMER = setTimeout(function () {
+    WS_TIMER = null;
+    if (!WS_POLLING || gen !== WS_POLL_GEN) return;
+    const page = $('tab-workspace');
+    if (!page || !page.classList.contains('active')) { wsStopPolling(); return; }
+    wsRefresh().then(function () {
+      if (!WS_POLLING || gen !== WS_POLL_GEN) return;
+      const p = $('tab-workspace');
+      if (!p || !p.classList.contains('active')) { wsStopPolling(); return; }
+      wsSchedulePoll(gen);
+    });
+  }, wsPollDelayMs());
 }
 
 function wsStartPolling() {
   wsStopPolling();
-  wsRefresh();
-  WS_TIMER = setInterval(function () {
-    const page = $('tab-workspace');
-    if (!page || !page.classList.contains('active')) { wsStopPolling(); return; }
-    wsRefresh();
-  }, 1500);
+  WS_POLLING = true;
+  const gen = WS_POLL_GEN;
+  const page = $('tab-workspace');
+  if (!page || !page.classList.contains('active')) { wsStopPolling(); return; }
+  wsRefresh().then(function () {
+    if (!WS_POLLING || gen !== WS_POLL_GEN) return;
+    const p = $('tab-workspace');
+    if (!p || !p.classList.contains('active')) { wsStopPolling(); return; }
+    wsSchedulePoll(gen);
+  });
 }
 
-async function wsRefresh() {
-  try {
-    const data = await api('/workspace');
-    WS = data;
-    renderWorkspace(data);
-  } catch (e) {
-    const box = $('ws-run-state');
-    if (box) box.textContent = '工作区不可用：' + e.message;
+// 单飞刷新：轮询不会叠加在途请求；期间有新的刷新请求则在本次结束后补跑一轮
+function wsRefresh() {
+  if (WS_REFRESH_PROMISE) {
+    WS_REFRESH_AGAIN = true;
+    return WS_REFRESH_PROMISE;
   }
+  const runOnce = async function () {
+    try {
+      const data = await api('/workspace?logs=active&compact=1');
+      WS = data;
+      renderWorkspace(data);
+    } catch (e) {
+      const box = $('ws-run-state');
+      if (box) box.textContent = '工作区不可用：' + e.message;
+    }
+  };
+  WS_REFRESH_PROMISE = (async function () {
+    try {
+      await runOnce();
+      while (WS_REFRESH_AGAIN) {
+        WS_REFRESH_AGAIN = false;
+        await runOnce();
+      }
+    } finally {
+      WS_REFRESH_PROMISE = null;
+    }
+  })();
+  return WS_REFRESH_PROMISE;
 }
 
 function wsBar(p) {
@@ -465,22 +523,28 @@ function renderWsJobLog(s, opts) {
   }
   if (modal) modal.classList.add('open');
   const p = row.progress || row.siteProgress || {};
-  const rowLogs = row.logs || [];
+  const rowLogs = Array.isArray(row.logs) ? row.logs : [];
   const totalLogsCount = row.logCount != null ? Number(row.logCount) : rowLogs.length;
   const cachedFull = WS_MODAL_FULL_LOGS.get(row.task);
-  // 用「末条日志签名」判断缓存是否过期（日志满 1000 条后 logCount 不再变化，不能按条数比）；
+  const rowUpdatedAt = Number(row.updatedAt || 0);
+  // 轮询响应只给运行中任务带最近 120 条：非活动任务按 row.updatedAt/logCount 判缓存过期，
+  // 活动任务用「末条日志签名」判断（日志满 1000 条后 logCount 不再变化，不能按条数比）；
   // 过期期间用 row.logs（最近 120 条）拼在缓存尾部，全量重拉最多每 3 秒一次
   const logSigOf = function (x) { return x ? ((x.at || '') + ':' + (x.msg || '')) : ''; };
   const tailSig = logSigOf(rowLogs[rowLogs.length - 1]);
   const cachedSig = cachedFull && cachedFull.logs ? logSigOf(cachedFull.logs[cachedFull.logs.length - 1]) : '';
-  const cacheStale = !cachedFull || cachedSig !== tailSig;
+  const cacheStale = !cachedFull || (rowLogs.length > 0
+    ? (cachedSig !== tailSig || Number(cachedFull.logCount) < totalLogsCount)
+    : (totalLogsCount !== Number(cachedFull.logCount) || Number(cachedFull.rowUpdatedAt || 0) !== rowUpdatedAt));
   if (totalLogsCount > rowLogs.length && cacheStale && !WS_MODAL_FULL_PENDING.has(row.task)
     && (!cachedFull || Date.now() - (cachedFull.fetchedAt || 0) > 3000)) {
     WS_MODAL_FULL_PENDING.add(row.task);
     api('/workspace/logs?task=' + encodeURIComponent(row.task)).then(function (r) {
       WS_MODAL_FULL_PENDING.delete(row.task);
       if (r && Array.isArray(r.logs)) {
-        WS_MODAL_FULL_LOGS.set(row.task, { logCount: Number(r.logCount) || r.logs.length, logs: r.logs, fetchedAt: Date.now() });
+        WS_MODAL_FULL_LOGS.set(row.task, {
+          logCount: Number(r.logCount) || r.logs.length, logs: r.logs, fetchedAt: Date.now(), rowUpdatedAt,
+        });
         // 只留最近看过的 3 个任务，避免长期开着控制台时缓存无限增长
         while (WS_MODAL_FULL_LOGS.size > 3) WS_MODAL_FULL_LOGS.delete(WS_MODAL_FULL_LOGS.keys().next().value);
         if (WS_LOG_TASK === row.task && WS) renderWsJobLog(WS, { force: true });
@@ -490,12 +554,13 @@ function renderWsJobLog(s, opts) {
   let rawLogs = rowLogs;
   if (cachedFull && Array.isArray(cachedFull.logs) && cachedFull.logs.length >= rowLogs.length) {
     rawLogs = cachedFull.logs;
-    if (cacheStale) {
+    if (cacheStale && rowLogs.length > 0) {
       let at = -1;
       for (let i = rowLogs.length - 1; i >= 0; i -= 1) { if (logSigOf(rowLogs[i]) === cachedSig) { at = i; break; } }
       rawLogs = cachedFull.logs.concat(at >= 0 ? rowLogs.slice(at + 1) : rowLogs).slice(-1000);
     }
   }
+  const loadingFull = rawLogs.length === 0 && totalLogsCount > 0 && WS_MODAL_FULL_PENDING.has(row.task);
   const lastLog = rawLogs.length ? rawLogs[rawLogs.length - 1] : null;
   const lastSig = lastLog ? ((lastLog.at || '') + ':' + (lastLog.msg || '')) : '';
   const containerKey = 'modal:' + row.task;
@@ -522,13 +587,18 @@ function renderWsJobLog(s, opts) {
   const vSel = $('ws-log-view');
   if (vSel && document.activeElement !== vSel) vSel.value = WS_MODAL_UI.view;
   const rendered = renderWsLogEntries(rawLogs, {
-    containerKey, filter: WS_MODAL_UI.filter, view: WS_MODAL_UI.view, emptyText: '暂无日志',
+    containerKey, filter: WS_MODAL_UI.filter, view: WS_MODAL_UI.view,
+    emptyText: loadingFull ? '日志加载中…' : '暂无日志',
   });
   WS_LAST_MODAL_ITEMS = rendered.items;
   const cnt = $('ws-log-count');
   if (cnt) {
-    cnt.textContent = '显示 ' + rendered.shownCount + ' / 共 ' + rendered.totalCount + ' 条' +
-      (rendered.totalCount >= 1000 ? '（保留最近 1000 条）' : '');
+    const loadedCount = rendered.totalCount;
+    const totalCount = Math.max(loadedCount, Number(totalLogsCount) || 0);
+    let cntText = '显示 ' + rendered.shownCount + ' / 共 ' + totalCount + ' 条';
+    if (loadedCount > 0 && (loadedCount >= 1000 || totalCount > loadedCount)) cntText += '（仅显示最近 ' + loadedCount + ' 条）';
+    else if (loadedCount === 0 && totalCount > 0 && loadingFull) cntText = '共 ' + totalCount + ' 条（日志加载中…）';
+    cnt.textContent = cntText;
   }
   box.innerHTML = rendered.html;
   if (opts?.resetScroll || !wasOpenSig || atBottom) box.scrollTop = box.scrollHeight;
@@ -579,7 +649,7 @@ function renderWsQueue(s) {
   if (info) info.textContent = '共 ' + rows.length + ' 条（全量 ' + all.length + '）';
   if (rows.length === 0) {
     WS_QUEUE_SIG = '';
-    box.innerHTML = '<span class="muted">' + (all.length ? '当前筛选下没有任务。' : '队列为空：等站点快照自动导入、在下方新建 daemon 原生任务，或从 n.novelia.cc 的 NTR ToolBox 加入。') + '</span>';
+    box.innerHTML = '<span class="muted">' + (all.length ? '当前筛选下没有任务。' : '队列为空：在下方新建 daemon 原生任务，或从 n.novelia.cc 的 NTR ToolBox「加入 Daemon 队列」。') + '</span>';
     return;
   }
   const sig = wsQueueSignature(rows, filter, search);
@@ -596,7 +666,10 @@ function renderWsQueue(s) {
       '<button class="btn ghost" title="移到队首" data-ws-act="move-top" data-task="' + esc(row.task) + '"' + (running ? ' disabled' : '') + '>置顶</button>' +
       '<button class="btn ghost" title="移到队尾" data-ws-act="move-bottom" data-task="' + esc(row.task) + '"' + (running ? ' disabled' : '') + '>置底</button>';
     if (row.state === 'failed' || row.state === 'ignored' || row.state === 'done') {
-      actions += '<button class="btn" title="Ctrl/Cmd + 点击 = 置顶重试" data-ws-act="retry" data-task="' + esc(row.task) + '"' + (running ? ' disabled' : '') + '>重试</button>';
+      const retryTitle = row.state === 'done'
+        ? '重试已完成任务：自动排到队首，端点空闲时自动开跑'
+        : 'Ctrl/Cmd + 点击 = 置顶重试';
+      actions += '<button class="btn" title="' + retryTitle + '" data-ws-act="retry" data-task="' + esc(row.task) + '"' + (running ? ' disabled' : '') + '>重试</button>';
     }
     if (row.kind === 'web' || row.kind === 'wenku') {
       actions += '<button class="btn ghost" data-ws-act="preview" data-task="' + esc(row.task) + '">预览</button>';
@@ -621,6 +694,31 @@ function renderWsQueue(s) {
   if (wrap && keepTop) wrap.scrollTop = keepTop;
 }
 
+// ↑/↓ 以「当前筛选下可见的行」为单位移动。服务器只按全量 sortOrder 换相邻行，
+// 而默认筛选会隐藏 done/ignored 行——直接走 move-up 往往只跨过看不见的行，看起来像没反应。
+// 这里算出完整顺序（移到相邻可见行的前/后），再走 reorder；运行中的行是钉住的，不能越过。
+function wsMoveOrder(all, rows, task, dir) {
+  const order = (all || []).map(function (r) { return r.task; });
+  const visible = (rows || []).filter(function (r) { return r && r.task; });
+  const at = visible.findIndex(function (r) { return r.task === task; });
+  if (at < 0) return { error: '任务不在当前列表里' };
+  const nextAt = dir === 'up' ? at - 1 : at + 1;
+  if (nextAt < 0) return { error: '已经在最前面' };
+  if (nextAt >= visible.length) return { error: '已经在最后面' };
+  const neighbor = visible[nextAt];
+  if (neighbor.state === 'running') {
+    return { error: dir === 'up' ? '上一行正在运行，不能越过' : '下一行正在运行，不能越过' };
+  }
+  const from = order.indexOf(task);
+  if (from < 0) return { error: '任务不在队列里' };
+  order.splice(from, 1);
+  let to = order.indexOf(neighbor.task);
+  if (to < 0) return { error: '相邻任务不在队列里' };
+  if (dir === 'down') to += 1;
+  order.splice(to, 0, task);
+  return { tasks: order };
+}
+
 async function wsDropReorder(dragTask, targetTask, after) {
   const all = (WS_QUEUE_ALL || []).map(function (r) { return r.task; });
   const from = all.indexOf(dragTask);
@@ -633,67 +731,8 @@ async function wsDropReorder(dragTask, targetTask, after) {
   try {
     const r = await post('/workspace/control', { action: 'reorder', tasks: all });
     if (r.state) { WS = r.state; renderWorkspace(r.state); } else { wsRefresh(); }
-    toast('顺序已更新并写回站点');
+    toast('顺序已更新');
   } catch (e) { toast(e.message, true); }
-}
-
-function renderWsMirror(s) {
-  const info = $('ws-mirror-info');
-  const box = $('ws-mirror');
-  const age = $('ws-mirror-age');
-  const snap = s.snapshot;
-  if (age) age.textContent = snap ? ' · 最近推送 ' + fmtTime(snap.at) : ' · 尚未收到';
-  if (!info || !box) return;
-  if (!snap) {
-    info.textContent = '还没有收到站点快照：打开 n.novelia.cc 页面并保持油猴「Daemon 连接 → 自动同步」开启，或点上方「手动同步工作区」。';
-    box.innerHTML = '';
-    return;
-  }
-  const li = s.lastImport || {};
-  const bits = [
-    '快照 ' + fmtTime(snap.at),
-    snap.origin || '?',
-    snap.page || '',
-    'workers ' + (snap.workersCount || 0),
-    '站点记录/已完成 ' + (snap.uncompletedCount || 0) + '（快照 ' + (snap.records || 0) + '）',
-    snap.truncated ? '已截断（仅前 500 条）' : '',
-    snap.readable ? '' : '不可读（只更新镜像，不做导入/墓碑）',
-    li.at ? '上次导入：新增 ' + (li.imported || 0) + ' / 更新 ' + (li.updated || 0) + ' / 复活 ' + (li.revived || 0) + ' / 站点已完成 ' + (li.finished || 0) + ' / 墓碑 ' + (li.tombstoned || 0) + ' / 不可执行 ' + (li.unsupported || 0) + ' / 原生保留 ' + (li.nativeSkipped || 0) : '',
-    li.originSkipped ? '本次快照 origin 不可信（模式标记已保留，等可信站点页面推送）' : '',
-  ].filter(Boolean);
-  const modeBits = [];
-  if (li.additive) modeBits.push('补抓导入：新增 ' + (li.imported || 0) + ' / 记录新增 ' + (li.records || 0) + ' / 跳过已有 ' + (li.skippedExisting || 0) + ' / 不可执行 ' + (li.unsupported || 0));
-  if (li.doneSync) modeBits.push('完成同步：站点已完成→done ' + (li.doneMarked || 0) + ' / 完成写回 ' + (li.completeResent || 0) + ' / 跳过已有 ' + (li.skippedExisting || 0));
-  if (modeBits.length && li.at) bits[bits.length ? bits.length - 1 : 0] = modeBits.join(' · ') + ' · 快照时间 ' + fmtTime(li.at);
-  else if (modeBits.length) bits.push(modeBits.join(' · '));
-  info.textContent = bits.join(' · ');
-  const jobs = s.siteJobs || [];
-  if (jobs.length === 0) { box.innerHTML = '<span class="muted">站点队列为空。</span>'; return; }
-  const shown = jobs.slice(0, 200);
-  const body = shown.map(function (job) {
-    const p = job.progress || {};
-    let status = '';
-    if (!job.supported) status = '<span class="ws-badge bad">不可执行</span>' + esc(job.reason || '');
-    else if (job.daemonState) status = '<span class="ws-badge ok">daemon ' + esc(zhStatus(job.daemonState)) + '</span>';
-    else if (job.finished) status = '<span class="ws-badge">站点已完成</span>';
-    else status = '<span class="ws-badge">未导入</span>';
-    return '<tr><td><div class="ws-task">' + wsLink(job, job.task) + '</div><div class="muted">' + wsLink(job, job.description || '') + '</div></td>' +
-      '<td>' + wsBar(p) + '<div class="muted">' + esc(wsProgressLine(p)) + '</div></td>' +
-      '<td>' + (job.finishAt ? fmtTime(job.finishAt) : '—') + '</td>' +
-      '<td>' + status + (job.bookKey ? '<div class="muted">' + esc(job.bookKey) + '</div>' : '') + '</td></tr>';
-  }).join('');
-  box.innerHTML = '<table><tr><th>任务</th><th style="width:160px">站点进度</th><th style="width:140px">完成时间</th><th style="width:200px">导入状态</th></tr>' + body + '</table>' +
-    (jobs.length > shown.length ? '<div class="muted" style="margin-top:4px">只显示前 ' + shown.length + ' 条（共 ' + jobs.length + '）。</div>' : '');
-  const recs = s.siteRecords || [];
-  if (recs.length > 0) {
-    box.innerHTML += '<div class="muted" style="margin-top:8px">站点完成记录（uncompletedJobs，共 ' + recs.length + '）：</div>' +
-      '<table><tr><th>任务</th><th style="width:160px">进度</th><th style="width:140px">完成时间</th></tr>' +
-      recs.slice(0, 200).map(function (rec) {
-        return '<tr><td><div class="ws-task">' + wsLink(rec, rec.task) + '</div><div class="muted">' + wsLink(rec, rec.description || '') + '</div></td>' +
-          '<td>' + wsBar(rec.progress || {}) + '</td>' +
-          '<td>' + (rec.finishAt ? fmtTime(rec.finishAt) : '—') + '</td></tr>';
-      }).join('') + '</table>';
-  }
 }
 
 function renderWsWorker(s, laneIndex) {
@@ -837,20 +876,12 @@ function renderWorkspace(s) {
     const active = lanes.filter(function (l) { return l.currentTask; });
     const bits = [s.running ? ('运行中 ' + Math.max(1, active.length) + ' 个任务') : (s.stopping ? '正在停止…' : '空闲（未开跑）')];
     bits.push('待处理 ' + (stats.pending || 0) + ' / 运行 ' + (stats.running || 0) + ' / 失败 ' + (stats.failed || 0) + ' / 完成 ' + (stats.done || 0) + ' / 忽略 ' + (stats.ignored || 0));
-    if (Number(s.tombstones) > 0) bits.push('同步墓碑 ' + s.tombstones + ' 条（可点「恢复墓碑任务」还原）');
     if (active.length > 0) bits.push(active.map(function (l) { return l.label + '：' + l.currentTask; }).join(' · '));
     if ((s.config || {}).secondaryWorkerId && s.llm && Number(s.llm.maxInFlight) === 1) bits.push('全局并发上限 1，两端点会被串行');
-    if (s.pendingSyncAt) bits.push('已请求站点强推，等待油猴探测（≤5s）');
     run.textContent = bits.join(' · ');
   }
-  const ops = s.ops || {};
   const opsInfo = $('ws-ops-info');
-  if (opsInfo) {
-    const bits = ['站点写回：待同步 ' + (ops.pending || 0) + ' / 进行中 ' + (ops.inflight || 0) + ' / 失败 ' + (ops.failed || 0)];
-    if (ops.lastError) bits.push('最近错误：' + esc(ops.lastError));
-    if ((ops.failed || 0) > 0) bits.push('<button class="btn ghost" data-ws-act="ops-retry">重试失败写回</button>');
-    opsInfo.innerHTML = bits.join(' · ');
-  }
+  if (opsInfo) opsInfo.textContent = '站点写回：已停用（任务只在本机 daemon 队列）';
   const crawlerInfo = $('ws-crawler-info');
   if (crawlerInfo) {
     const cr = s.crawler || {};
@@ -870,17 +901,6 @@ function renderWorkspace(s) {
     if (idle('ws-prevlen')) $('ws-prevlen').value = cfg.prevSegLength == null ? 3000 : cfg.prevSegLength;
     if (idle('ws-prevcount')) $('ws-prevcount').value = cfg.prevSegCount == null ? 2 : cfg.prevSegCount;
     if (idle('ws-nextcount')) $('ws-nextcount').value = cfg.nextSegCount == null ? 1 : cfg.nextSegCount;
-    if (idle('ws-autoimport')) $('ws-autoimport').checked = cfg.autoImport !== false;
-  }
-  const syncSummary = $('ws-sync-summary');
-  if (syncSummary) {
-    const tomb = Number(s.tombstones) || 0;
-    const snapAt = s.snapshot && s.snapshot.at ? fmtTime(s.snapshot.at) : '';
-    const bits = [];
-    if (tomb > 0) bits.push('有 ' + tomb + ' 条墓碑可恢复');
-    if (snapAt) bits.push('最近快照 ' + snapAt);
-    syncSummary.textContent = bits.length ? ('· ' + bits.join(' · ')) : '';
-    syncSummary.classList.toggle('warn', tomb > 0);
   }
   const cfgSummary = $('ws-cfg-summary');
   if (cfgSummary) {
@@ -888,7 +908,7 @@ function renderWorkspace(s) {
     const ml = cfg.segMaxLines == null ? 20 : cfg.segMaxLines;
     const pc = cfg.prevSegCount == null ? 2 : cfg.prevSegCount;
     const nc = cfg.nextSegCount == null ? 1 : cfg.nextSegCount;
-    cfgSummary.textContent = '· ' + sl + ' 字 / ' + ml + ' 行 · 前 ' + pc + ' 段 / 后 ' + nc + ' 段 · ' + (cfg.autoImport !== false ? '自动导入开' : '自动导入关') +
+    cfgSummary.textContent = '· ' + sl + ' 字 / ' + ml + ' 行 · 前 ' + pc + ' 段 / 后 ' + nc + ' 段' +
       (WS_CFG_DIRTY ? ' · * 未保存' : '');
     cfgSummary.classList.toggle('warn', !!WS_CFG_DIRTY);
   }
@@ -912,7 +932,6 @@ function renderWorkspace(s) {
   renderWsJobLog(s);
   if (!WS_DRAG_TASK) renderWsQueue(s);
   renderWsLocks(s);
-  renderWsMirror(s);
   renderWsAuthLink(s);
   if (WS_PREVIEW.open) wsSyncPreviewOnTick(s);
 }
@@ -943,11 +962,14 @@ async function wsAction(action, task, opts) {
     if (WS) renderWsJobLog(WS, { force: true });
     return;
   }
-  if (action === 'ops-retry') {
+  // ↑/↓ 按当前筛选下看得见的行移动（隐藏的 done/ignored 不再吃掉一步）
+  if (action === 'move-up' || action === 'move-down') {
+    const moved = wsMoveOrder(WS_QUEUE_ALL, WS_QUEUE_ROWS, task, action === 'move-up' ? 'up' : 'down');
+    if (!moved.tasks) { toast(moved.error || '无法移动', true); return; }
     try {
-      const r = await post('/workspace/ops/retry', {});
-      toast('已重置 ' + (r.retried || 0) + ' 条失败写回为待同步');
-      wsRefresh();
+      const r = await post('/workspace/control', { action: 'reorder', tasks: moved.tasks });
+      if (r.state) { WS = r.state; renderWorkspace(r.state); } else { wsRefresh(); }
+      toast(action === 'move-up' ? '已上移' : '已下移');
     } catch (e) { toast(e.message, true); }
     return;
   }
@@ -969,6 +991,12 @@ async function wsAction(action, task, opts) {
     if (opts && typeof opts.stop === 'boolean') body.stop = opts.stop;
     const r = await post('/workspace/control', body);
     if (r.state) { WS = r.state; renderWorkspace(r.state); } else { wsRefresh(); }
+    if (action === 'retry' && r.result && r.result.wasDone) {
+      toast(r.result.autoStarted
+        ? '已完成任务已重新排队到队首，端点 1 已自动开跑（跑完这本即停）'
+        : '已完成任务已重新排队到队首' + (r.result.autoStartSkipped ? '（' + r.result.autoStartSkipped + '）' : ''));
+      return;
+    }
     const done = {
       start: lane === null ? '已开始：各端点各取一个任务，任务内串行' : ('端点 ' + (lane + 1) + ' 已开始'),
       pause: lane === null ? '正在暂停：已完成的章/段会缓存' : ('端点 ' + (lane + 1) + ' 正在暂停；未到上传点的章不会上传'),
@@ -979,7 +1007,6 @@ async function wsAction(action, task, opts) {
       'clear-done': '已清空已完成任务',
       'clear-queue': '已清空队列（运行中的任务保留）',
       'clear-records': '已清空完成记录',
-      reimport: '已按最近快照重新导入',
       retry: top ? '已重置为待处理并置顶' : '已重置为待处理',
       delete: '已删除',
       'move-top': '已置顶',
@@ -995,23 +1022,6 @@ async function wsAction(action, task, opts) {
   }
 }
 
-async function wsManualSync(mode) {
-  try {
-    await post('/workspace/request', mode ? { mode: mode } : {});
-    if (mode === 'additive') {
-      toast('已请求站点页面推送；到达后按补抓模式：只新增队列里没有的任务/记录，已有行与顺序不动');
-    } else if (mode === 'doneSync') {
-      toast('已请求站点页面推送；到达后双向对齐完成状态：拉回站点已完成 + 重发已完成行的完成写回');
-    } else {
-      toast('已请求：站点页面会在几秒内推送工作区快照');
-    }
-    setTimeout(wsRefresh, 2500);
-    setTimeout(wsRefresh, 6000);
-  } catch (e) {
-    toast(e.message, true);
-  }
-}
-
 async function wsSaveConfig() {
   try {
     const config = {
@@ -1020,7 +1030,7 @@ async function wsSaveConfig() {
       prevSegLength: Number($('ws-prevlen').value),
       prevSegCount: Number($('ws-prevcount').value),
       nextSegCount: Number($('ws-nextcount').value),
-      autoImport: $('ws-autoimport').checked,
+      autoImport: false,
     };
     await post('/workspace/config', config);
     WS_CFG_DIRTY = false;
@@ -1174,9 +1184,9 @@ function wsRenderPreviewBody() {
   }
 
   if (WS_PREVIEW.tab === 'dryrun') {
-    const tip = '<div class="ws-preview-note"><b>非写入试译说明：</b>复用当前工作区分段、提示词与术语表规则，仅试译本章前 N 段并直接在内存中展示对照；<b>绝不上传站点，也不写进度/段缓存</b>。</div>';
+    const tip = '<div class="ws-preview-note">按工作区规则从指定段开始试译，前文译文仅取自本次试译范围。<b>结果仅供对照，不上传站点，也不写进度或段缓存。</b></div>';
     if (WS_PREVIEW.dryRunning) {
-      body.innerHTML = tip + '<div class="muted">正在调用模型试译当前章节前 ' + esc(($('ws-preview-dryrun-n') && $('ws-preview-dryrun-n').value) || 2) + ' 段…</div>';
+      body.innerHTML = tip + '<div class="muted">正在试译所选段落…</div>';
       if (cnt) cnt.textContent = '试译运行中…';
       return;
     }
@@ -1247,7 +1257,7 @@ function wsRenderPreviewBody() {
     return;
   }
   const banner = !aligned
-    ? '<div class="ws-preview-note">当前章节在站点尚无对齐译文（原文 ' + jp.length + ' 段 / 站点译文 ' + zh.length + ' 段），暂不可手工送审；可等待翻译完成一轮后对照，或切到「实时分段草稿 / 试译前 N 段」。</div>'
+    ? '<div class="ws-preview-note">当前章节在站点尚无对齐译文（原文 ' + jp.length + ' 段 / 站点译文 ' + zh.length + ' 段），暂不可手工送审。可等待翻译完成后对照，或查看实时分段草稿、试译指定段落。</div>'
     : '<div class="ws-preview-note">点击任意行「送审」修改译文并存入本地审校队列（<b>不会直接修改站点</b>，需到侧栏「审校」页核对后点「应用」才写入站点）。</div>';
 
   const rowsHtml = jp.map(function (src, i) {
@@ -1454,6 +1464,7 @@ async function wsRunPreviewDryRun() {
       chapterId: WS_PREVIEW.chapterId,
       volumeId: WS_PREVIEW.volumeId || '',
       maxSegments: maxSegments,
+      startSegment: Math.max(1, Math.floor(Number($('ws-preview-dryrun-start').value) || 1)),
     });
     if (sameCtx()) {
       WS_PREVIEW.dryRun = r;

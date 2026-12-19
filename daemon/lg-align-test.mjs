@@ -921,10 +921,10 @@ await t('createLgReadbackRunner：全一致 → runs done；401 → need-auth + 
   assert.ok(store2.cfg.authRequest && store2.cfg.authRequest.at);
   assert.equal(store2.runs[0].state, 'failed');
 });
-// 跨模块契约：401 自愈写入的必须是「仅凭据」请求，且不能把已挂起的「导入翻译器」请求降级。
-// 这是 auth-request.mjs「withWorkers 取或」的唯一外部依赖方，改回 store.setConfig 会在这里失败。
-await t('lg-import / lg-readback 的 401 自愈不降级已挂起的「凭据 + 翻译器清单」请求', async () => {
-  // 状况 A：lg-import 上传 401，此时用户刚点了「从站点导入翻译器」
+// 跨模块契约：401 自愈写入的必须是「仅凭据」请求——端点池 / 任务队列不再由站点同步，
+// 旧记录里残留的 withWorkers 也会被 requestAuth 丢弃（不再有「导入翻译器」请求）。
+await t('lg-import / lg-readback 的 401 自愈只写「仅凭据」请求（丢弃旧记录的 withWorkers）', async () => {
+  // 状况 A：lg-import 上传 401，旧记录里可能有 withWorkers（历史数据）
   const store = fakeStore();
   store.cfg.authRequest = { at: Date.now(), ua: 'ui', withWorkers: true };
   const runner = createLgImportRunner({ store, makeClient: () => lgClient({ failUpload: 't2' }), log: { log: () => { }, error: () => { } } });
@@ -932,10 +932,10 @@ await t('lg-import / lg-readback 的 401 自愈不降级已挂起的「凭据 + 
     () => runner.runBook('web:mock/x', { options: { txtPath: lgTxt, manifestPath: lgManifestFile, authRetryAttempts: 0 } }),
     /401/,
   );
-  assert.equal(store.cfg.authRequest.withWorkers, true, '401 自愈不得把导入请求降级为仅凭据：' + JSON.stringify(store.cfg.authRequest));
+  assert.equal(store.cfg.authRequest.withWorkers, undefined, '401 自愈只写仅凭据请求：' + JSON.stringify(store.cfg.authRequest));
   assert.equal(store.cfg.authRequest.ua, 'daemon/lg-import', '写入方 UA 更新为实际发起者');
 
-  // 状况 B：lg-readback 401，同样不得降级
+  // 状况 B：lg-readback 401，同样只写仅凭据
   const store2 = fakeStore();
   store2.cfg.authRequest = { at: Date.now(), ua: 'ui', withWorkers: true };
   const badRunner = createLgReadbackRunner({
@@ -946,16 +946,16 @@ await t('lg-import / lg-readback 的 401 自愈不降级已挂起的「凭据 + 
     }),
   });
   await assert.rejects(() => badRunner.runBook('web:mock/x', { options: { txtPath: lgTxt } }), /401/);
-  assert.equal(store2.cfg.authRequest.withWorkers, true, 'lg-readback 401 自愈同样不得降级：' + JSON.stringify(store2.cfg.authRequest));
+  assert.equal(store2.cfg.authRequest.withWorkers, undefined, 'lg-readback 401 自愈同样只写仅凭据：' + JSON.stringify(store2.cfg.authRequest));
 });
-await t('lg-import / lg-readback 的 401 自愈在无挂起请求时只写「仅凭据」（不连带清单）', async () => {
+await t('lg-import 的 401 自愈在无挂起请求时也只写「仅凭据」', async () => {
   const store = fakeStore();
   const runner = createLgImportRunner({ store, makeClient: () => lgClient({ failUpload: 't2' }), log: { log: () => { }, error: () => { } } });
   await assert.rejects(
     () => runner.runBook('web:mock/x', { options: { txtPath: lgTxt, manifestPath: lgManifestFile, authRetryAttempts: 0 } }),
     /401/,
   );
-  assert.equal(store.cfg.authRequest.withWorkers, false, '默认不得带清单（否则会整表覆盖 daemon 端点池）：' + JSON.stringify(store.cfg.authRequest));
+  assert.equal(store.cfg.authRequest.withWorkers, undefined, '不得带清单字段：' + JSON.stringify(store.cfg.authRequest));
   assert.ok(store.cfg.authRequest.at > 0);
 });
 

@@ -75,15 +75,22 @@ function fmtRunStats(stats) {
   return parts.join(' · ') || '—';
 }
 
+let JOB_BOOK_SIG = '';
 function renderJobs(status) {
   const bookSel = $('job-book');
   if (bookSel) {
     const prevBook = bookSel.value;
-    bookSel.innerHTML = (STATE.books || []).map((b) =>
-      '<option value="' + esc(b.key) + '">' + esc(b.title ? (String(b.title).slice(0, 28) + ' (' + b.key + ')') : b.key) + '</option>').join('');
-    if (prevBook && STATE.books.some((b) => b.key === prevBook)) {
+    // 项目很多时避免每次 refresh 重建上千个 <option>：列表不变则跳过 innerHTML。
+    const books = STATE.books || [];
+    const sig = books.map((b) => b.key + '\u0001' + (b.title || '')).join('\u0002');
+    if (sig !== JOB_BOOK_SIG) {
+      bookSel.innerHTML = books.map((b) =>
+        '<option value="' + esc(b.key) + '">' + esc(b.title ? (String(b.title).slice(0, 28) + ' (' + b.key + ')') : b.key) + '</option>').join('');
+      JOB_BOOK_SIG = sig;
+    }
+    if (prevBook && books.some((b) => b.key === prevBook)) {
       bookSel.value = prevBook;
-    } else if (PROJECT && STATE.books.some((b) => b.key === PROJECT)) {
+    } else if (PROJECT && books.some((b) => b.key === PROJECT)) {
       bookSel.value = PROJECT;
     }
   }

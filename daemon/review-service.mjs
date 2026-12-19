@@ -1,6 +1,6 @@
 // daemon/review-service.mjs —— 审校队列服务（server / Agent 工具 / 测试共用的唯一实现）
 //
-// 架构红线：Agent 只能 propose（本地写 chapter_edits，不碰站点），站点写入只发生在人审后 apply。
+// 普通提案只写本地。人工应用和单独授权的自动复核批次共用 apply。
 // 本模块是 apply 的唯一站点写入口；它同时持有书锁、原文/旧译双校验、按章合并上传。
 //
 // chapter_edits 只存行级 diff：oldText/newText/行号 + paragraphJp 的 sha1 快照（sourceHash）。
@@ -20,13 +20,32 @@ const cut = (s, n) => {
   return t.length > n ? t.slice(0, n) + '…' : t;
 };
 const sha1 = (v) => crypto.createHash('sha1').update(String(v)).digest('hex');
-const sourceHashOf = (paragraphJp) => sha1(JSON.stringify(paragraphJp));
+export const sourceHashOf = (paragraphJp) => sha1(JSON.stringify(paragraphJp));
+
+// 队列等待和模型复核会跨越多次网络请求。锁内须确认上下文也没变，包括未改的行。
+export function chapterSnapshot(dto) {
+  return sha1(JSON.stringify([dto.paragraphJp, dto.oldParagraphZh, dto.glossaryId, dto.oldGlossaryId,
+    Object.entries(dto.glossary || {}).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)]));
+}
+
+export function checkPendingRows(store, rows) {
+  const live = new Map(store.getChapterEditsByIds(rows.map(r => r.id)).map(r => [r.id, r]));
+  for (const row of rows) {
+    const current = live.get(row.id);
+    if (current?.state !== 'pending' || ['bookKey', 'chapterId', 'volumeId', 'translator', 'lineNo', 'sourceHash', 'oldText', 'newText']
+      .some(k => current[k] !== row[k])) throw bad(`提案 #${row.id} 在复核期间已变化，请重新复核`, 'review_changed');
+  }
+}
 
 // 与 read_chapter 同判据：段数 0 或全部空白 = 站点还没同步原文
 const sourceEmpty = (jp) => jp.length === 0 || jp.every((p) => String(p == null ? '' : p).trim() === '');
 
 export function createReviewService({ store, makeClient, log = console } = {}) {
   if (!store || typeof makeClient !== 'function') throw bad('ReviewService 需要 store 与 makeClient', 'deps_unavailable');
+  const uploading = new Set();
+  const checkEditable = (ids) => {
+    if (ids.some(id => uploading.has(Number(id)))) throw bad('该提案正在上传，请稍后刷新');
+  };
 
   const getBook = (key) => {
     const book = store.getBook(String(key || ''));
@@ -52,7 +71,7 @@ export function createReviewService({ store, makeClient, log = console } = {}) {
   };
 
   // ---- propose：读站点旧译做校验快照，只写本地队列，绝不调用 uploadChapter ----
-  async function propose(args = {}) {
+  async function propose(args = {}, { expected, check } = {}) {
     const book = getBook(args.book);
     const chapterId = String(args.chapterId || '').trim();
     if (!chapterId) throw bad('缺少 chapterId（先用 list_chapters 拿到）', 'bad_arguments');
@@ -67,6 +86,8 @@ export function createReviewService({ store, makeClient, log = console } = {}) {
     try { read = await readChapter({ book, chapterId, volumeId, translator }); }
     catch (e) { throw bad('读取站点章节失败：' + authHint(e), 'site_read_failed'); }
     const { dto, jp, zh } = read;
+    check?.();
+    if (expected && chapterSnapshot(dto) !== expected) throw bad('起草期间章节或术语表已变化，未创建提案', 'chapter_changed');
     const N = jp.length;
     if (sourceEmpty(jp)) throw bad('站点原文为空，先用 sync_source 同步原文再提案', 'chapter_empty');
     if (zh.length !== N) throw bad(`站点契约异常：原文 ${N} 段 / 旧译 ${zh.length} 段`, 'bad_site_contract');
@@ -109,7 +130,11 @@ export function createReviewService({ store, makeClient, log = console } = {}) {
     if (hasFull && rows.length > MAX_EDITS) {
       throw bad(`full 差异行 ${rows.length} 超过 ${MAX_EDITS}，这种规模请走 run_translate`, 'too_many');
     }
-    const ids = store.addChapterEdits(rows);
+    if (uploading.size) {
+      const lines = new Set(rows.map(r => r.lineNo));
+      checkEditable(store.pendingChapterEdits(book.key, chapterId, volumeId, translator).filter(r => lines.has(r.lineNo)).map(r => r.id));
+    }
+    const ids = store.addChapterEdits(rows, { preservePending: Boolean(expected) });
     const summary = store.reviewSummary(book.key);
     return {
       ids, count: ids.length, skipped,
@@ -169,6 +194,7 @@ export function createReviewService({ store, makeClient, log = console } = {}) {
   // ---- 行内编辑（仅 pending） ----
   function editText(args = {}) {
     const id = Number(args.id) || 0;
+    checkEditable([id]);
     const row = store.getChapterEdit(id);
     if (!row) throw bad('审校项不存在', 'not_found');
     if (row.state !== 'pending') throw bad('只有待审项可以编辑', 'not_pending');
@@ -180,6 +206,7 @@ export function createReviewService({ store, makeClient, log = console } = {}) {
 
   function reject(args = {}) {
     const ids = Array.isArray(args.ids) ? args.ids : [];
+    checkEditable(ids);
     return { changed: store.setChapterEditState(ids, 'rejected', { from: ['pending'] }) };
   }
 
@@ -190,10 +217,14 @@ export function createReviewService({ store, makeClient, log = console } = {}) {
 
   // ---- apply：唯一站点写入口 ----
   // 每组按章拿书锁 → 重读站点校验 sourceHash/oldText → 合并进完整数组 → 一次上传 → 回读。
-  async function apply(args = {}) {
+  async function apply(args = {}, { expected, approved, check } = {}) {
     const ids = (Array.isArray(args.ids) ? args.ids : []).map((x) => Number(x) || 0).filter((x) => x > 0);
     if (ids.length === 0) throw bad('缺少 ids', 'bad_arguments');
-    const force = args.force === true;
+    const force = !expected && args.force === true;
+    if (expected) {
+      if (!approved || approved.length !== ids.length || approved.some(r => !ids.includes(r.id))) throw bad('批准范围与应用范围不一致');
+      checkPendingRows(store, approved);
+    }
     const all = store.getChapterEditsByIds(ids).filter((r) => r.state === 'pending');
     if (all.length === 0) return [];
 
@@ -241,6 +272,8 @@ export function createReviewService({ store, makeClient, log = console } = {}) {
           continue;
         }
         const { client, dto, jp, zh } = read;
+        check?.();
+        if (expected) checkPendingRows(store, approved);
 
         if (zh.length !== jp.length) {
           store.setChapterEditState(result.ids, 'failed', { from: ['pending'], error: `站点契约异常：原文 ${jp.length} 段 / 旧译 ${zh.length} 段` });
@@ -277,6 +310,11 @@ export function createReviewService({ store, makeClient, log = console } = {}) {
             usable.push(r);
           }
         }
+        if (expected && (chapterSnapshot(dto) !== expected || usable.length !== approved.length)) {
+          result.code = 'chapter_changed';
+          result.error = '复核后原文、旧译或术语表已变化，未上传';
+          continue;
+        }
         if (usable.length === 0) continue;
 
         // 术语表标记语义：有旧译但 oldGlossaryId 与当前不一致 → 整章会被标成「当前术语表产出」，需 force
@@ -293,6 +331,7 @@ export function createReviewService({ store, makeClient, log = console } = {}) {
         // 构造完整长度数组：其余行保持站点旧译/空串，不留 undefined 洞
         const paragraphsZh = jp.map((_, i) => String(zh[i] == null ? '' : zh[i]));
         for (const r of usable) paragraphsZh[r.lineNo - 1] = String(r.newText == null ? '' : r.newText);
+        for (const r of usable) uploading.add(r.id);
         try {
           await client.uploadChapter(book, g.chapterId, { glossaryId: dto.glossaryId, paragraphsZh }, g.translator, g.volumeId);
         } catch (e) {
@@ -307,17 +346,24 @@ export function createReviewService({ store, makeClient, log = console } = {}) {
         result.applied = usable.length;
         result.ids = usable.map((r) => r.id);
 
-        // 回读校验（非致命）：站点可能做归一化，不一致只记录，不翻转 applied
+        // 已发出的写入不可撤回。自动批次要求全章回读一致，异常时记录实际上传数并停止后续章。
         try {
           const back = await client.getChapterTask(book, g.chapterId, g.translator, g.volumeId, { sync: false });
+          if (expected && chapterSnapshot(back) !== chapterSnapshot({ ...dto, oldParagraphZh: paragraphsZh, oldGlossaryId: dto.glossaryId })) {
+            result.error = '已上传，整章回读不一致，请核对站点';
+            result.code = 'verify_mismatch';
+          }
           const backZh = Array.isArray(back.oldParagraphZh) ? back.oldParagraphZh : [];
           for (const r of usable) {
             const actual = String(backZh[r.lineNo - 1] == null ? '' : backZh[r.lineNo - 1]);
             const expect = paragraphsZh[r.lineNo - 1];
             if (actual !== expect) result.verifyMismatch.push({ n: r.lineNo, expect: cut(expect, 200), actual: cut(actual, 200) });
           }
-        } catch { /* 回读失败不影响已应用结果 */ }
+        } catch (e) {
+          if (expected) { result.code = 'verify_failed'; result.error = '已上传，回读失败：' + authHint(e); }
+        }
       } finally {
+        if (lock) for (const r of g.rows) uploading.delete(r.id);
         if (lock) { try { lock.release(); } catch { /* janitor 兜底 */ } }
       }
     }

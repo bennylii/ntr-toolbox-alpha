@@ -156,9 +156,19 @@ t('tool_calls 往返：assistant 带 calls + tool 结果', () => {
   const m = P.buildRequest({ worker: W(), messages: hist }).body.messages;
   assert.equal(m[2].content, null);
   assert.equal(m[2].tool_calls[0].id, 'call_1');
+  assert.equal(m[2].tool_calls[0].function.name, 'f');
   assert.equal(m[2].tool_calls[0].function.arguments, '{"a":1}');
   assert.equal(m[3].role, 'tool');
   assert.equal(m[3].tool_call_id, 'call_1');
+});
+t('兼容 OpenAI 线上 tool_calls 形状：回放不丢工具名/参数', () => {
+  const hist = [
+    { role: 'assistant', content: null, tool_calls: [{ id: 'call_2', type: 'function', function: { name: 'lookup', arguments: '{"q":"hero"}' } }] },
+    { role: 'tool', tool_call_id: 'call_2', content: 'ok' },
+  ];
+  const m = P.buildRequest({ worker: W(), messages: hist }).body.messages;
+  assert.equal(m[0].tool_calls[0].function.name, 'lookup');
+  assert.equal(m[0].tool_calls[0].function.arguments, '{"q":"hero"}');
 });
 t('qwen3 关思考追加 /no_think', () => {
   const r = P.buildRequest({ worker: W({ model: 'qwen3-max' }), messages: [{ role: 'user', content: 'x' }], thinking: false });
@@ -428,6 +438,23 @@ t('completions：length 记为截断', () => {
   const r = P.parseResponse({ choices: [{ finish_reason: 'length', message: { content: '半句' } }] }, P.P_COMPLETIONS);
   assert.equal(r.truncated, true);
 });
+t('各协议的结构化拒译标记不误标为截断', () => {
+  const cases = [
+    [P.P_COMPLETIONS, { choices: [{ finish_reason: 'length', message: { refusal: 'Refused' } }] }, 'refusal'],
+    [P.P_RESPONSES, { status: 'completed', output: [{ type: 'message', content: [{ type: 'refusal', refusal: 'Refused' }] }] }, 'refusal'],
+    [P.P_RESPONSES, { status: 'incomplete', incomplete_details: { reason: 'content_filter' } }, 'content_filter'],
+    [P.P_ANTHROPIC, { stop_reason: 'refusal' }, 'refusal'],
+    [P.P_GOOGLE, { promptFeedback: { blockReason: 'SAFETY' } }, 'safety'],
+  ];
+  for (const [protocol, data, reason] of cases) {
+    const r = P.parseResponse(data, protocol);
+    assert.equal(r.finishReason, reason);
+    assert.equal(r.truncated, false);
+  }
+  const r = P.parseResponsesSse('data: {"type":"response.refusal.delta","delta":"Refused"}\n\n');
+  assert.equal(r.finishReason, 'refusal');
+  assert.equal(r.truncated, false);
+});
 t('responses：output_text + reasoning + usage 字段名', () => {
   const r = P.parseResponse({
     status: 'completed',
@@ -580,6 +607,330 @@ t('parseModelsListResponse：兼容 OpenAI data / Google models / 裸数组并�
   ]);
   const arr = P.parseModelsListResponse(['z-model', 'a-model', 'z-model', '']);
   assert.deepEqual(arr.map((x) => x.id), ['a-model', 'z-model']);
+  const filtered = P.parseModelsListResponse({
+    data: [{ id: 'shown', visibility: 'list' }, { id: 'hidden', visibility: 'hidden' }, { id: 'legacy' }],
+  });
+  assert.deepEqual(filtered.map((x) => x.id), ['legacy', 'shown']);
+});
+
+console.log('== Google Gemini 原生 (google-native) ==');
+t('只对官方 GPT-5 约束最终推理档位和采样，旧 mini 预设自动兼容', () => {
+  const base = { endpoint: 'https://api.openai.com/v1', model: 'gpt-5-mini', presetId: 'preset-openai', profile: { id: 'openai', values: { reasoning_effort: 'none' } } };
+  const body = patch => P.buildRequest({ worker: { ...base, ...patch } }).body;
+  const extra = extraBody => ({ request: { extraBodyEnable: true, extraBody } });
+  assert.equal(body({}).reasoning_effort, 'minimal');
+  assert.equal(body({}).temperature, undefined);
+  assert.throws(() => body({ generation: { temperatureEnable: true, temperature: 0.4 } }), /temperature/);
+  assert.throws(() => body(extra({ top_p: 0.4 })), /top_p/);
+  assert.throws(() => body(extra({ reasoning_effort: 'none' })), /reasoning_effort/);
+  assert.equal(body({ model: 'gpt-5.2', ...extra({ top_p: 0.5 }) }).top_p, 0.5);
+  assert.equal(body({ model: 'gpt-5.2', ...extra({ reasoning_effort: 'high' }) }).temperature, undefined);
+  assert.equal(body({ endpoint: 'https://api.openai.com.example/v1' }).temperature, 0.3);
+  assert.equal(body({ endpoint: 'http://localhost/v1' }).reasoning_effort, 'none');
+});
+t('Google 2.5、3 系列、未知型号与最终 extraBody 思考配置矩阵', () => {
+  const config = (model, values, thinkingConfig) => P.buildRequest({ worker: {
+    endpoint: 'http://localhost', profile: { id: 'google-native', values }, model: 'gemini-' + model,
+    request: { extraBodyEnable: !!thinkingConfig, extraBody: { generationConfig: { thinkingConfig } } },
+  } }).body.generationConfig.thinkingConfig;
+  for (const [model, lo, hi] of [['2.5-pro',128,32768], ['2.5-flash',0,24576]]) {
+    for (const n of [-1,lo,hi]) assert.equal(config(model, { thinking_budget: n }).thinkingBudget, n);
+    for (const n of [-2,0.5,hi+1]) assert.throws(() => config(model, { thinking_budget: n }), /thinkingBudget/);
+    assert.equal(config(model, { reasoning_effort: 'high' }), undefined);
+    assert.throws(() => config(model, {}, { thinkingLevel: 'LOW' }), /thinkingLevel/);
+  }
+  assert.throws(() => config('2.5-pro', { reasoning_effort: 'none' }), /thinkingBudget/);
+  assert.throws(() => config('2.5-pro', { thinking_budget: 127 }), /thinkingBudget/);
+  for (const [model, levels] of [['3-pro-preview',['low','high']],['3.1-pro-preview',['low','medium','high']],['3-flash-preview',['minimal','low','medium','high']],['3.1-flash-lite',['minimal','low','medium','high']],['3.5-flash',['minimal','low','medium','high']]]) {
+    for (const reasoning_effort of ['none','minimal','low','medium','high']) {
+      if (levels.includes(reasoning_effort)) assert.equal(config(model, { reasoning_effort }).thinkingLevel, reasoning_effort.toUpperCase());
+      else assert.throws(() => config(model, { reasoning_effort }), /thinkingLevel/);
+    }
+    assert.equal(config(model, {}), undefined);
+    assert.throws(() => config(model, {}, { thinkingLevel: 'HIGH', thinkingBudget: 128 }), /thinking/);
+  }
+  assert.equal(config('unknown', { reasoning_effort: 'low' }), undefined);
+});
+t('Qwen3 后缀不会污染调用方原文和备用模型', () => {
+  const messages = [{ role: 'user', content: '原文' }];
+  const send = model => P.buildRequest({ worker: { endpoint: 'http://localhost', model }, messages }).body.messages[0].content;
+  assert.match(send('qwen3'), /no_think/);
+  assert.equal(send('fallback'), '原文');
+  assert.equal(messages[0].content, '原文');
+});
+t('google-native：defaultEndpoint / normalizeEndpoint / requestUrl / modelsListUrl', () => {
+  assert.equal(P.defaultEndpoint('google-native'), 'https://generativelanguage.googleapis.com/v1beta');
+  assert.equal(P.normalizeEndpoint('https://generativelanguage.googleapis.com', P.P_GOOGLE), 'https://generativelanguage.googleapis.com/v1beta');
+  assert.equal(P.normalizeEndpoint('https://gw.test/gem/v1beta/models/gemini-2.5-flash:generateContent', P.P_GOOGLE), 'https://gw.test/gem/v1beta');
+  assert.equal(
+    P.requestUrl('https://generativelanguage.googleapis.com/v1beta', P.P_GOOGLE, 'models/gemini-2.5-flash'),
+    'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent',
+  );
+  assert.equal(
+    P.modelsListUrl('https://generativelanguage.googleapis.com', P.P_GOOGLE),
+    'https://generativelanguage.googleapis.com/v1beta/models',
+  );
+});
+
+t('google-native：buildRequest 请求头、systemInstruction、tools 清洗、thinkingConfig 与 BLOCK_NONE', () => {
+  const req = P.buildRequest({
+    worker: {
+      id: 'g1',
+      model: 'gemini-2.5-pro',
+      endpoint: 'https://generativelanguage.googleapis.com/v1beta',
+      key: 'gk-1\ngk-2',
+      profile: { id: 'google-native', values: { reasoning_effort: 'high' } },
+      generation: { temperature: 0.4, temperatureEnable: true, topP: 0.8, topPEnable: true },
+    },
+    messages: [
+      { role: 'system', content: '术语专家' },
+      { role: 'user', content: '翻译第1句' },
+      { role: 'assistant', content: '', tool_calls: [{ id: 'c1', name: 'lookup', args: { q: 'hero' } }] },
+      { role: 'tool', tool_call_id: 'c1', content: '勇者' },
+    ],
+    tools: [{
+      type: 'function',
+      function: {
+        name: 'lookup',
+        description: '查术语',
+        parameters: {
+          $schema: 'https://json-schema.org/draft/2020-12/schema',
+          type: 'object',
+          additionalProperties: false,
+          properties: { q: { type: 'string' } },
+        },
+      },
+    }],
+    maxTokens: 2048,
+  });
+  assert.equal(req.headers['x-goog-api-key'], 'gk-1');
+  assert.equal('Authorization' in req.headers, false);
+  assert.deepEqual(req.body.systemInstruction, { parts: [{ text: '术语专家' }] });
+  assert.equal(req.body.contents[0].role, 'user');
+  assert.equal(req.body.contents[1].role, 'model');
+  assert.deepEqual(req.body.contents[2].parts[0].functionResponse, { name: 'lookup', response: { result: '勇者' } });
+  assert.equal(req.body.generationConfig.thinkingConfig, undefined, '旧 2.5 文本强度无可比数值，回落模型默认');
+  assert.equal(req.body.generationConfig.temperature, 0.4);
+  assert.equal(req.body.generationConfig.topP, 0.8);
+  assert.equal(req.body.safetySettings.length, 4);
+  assert.ok(req.body.safetySettings.every((s) => s.threshold === 'BLOCK_NONE'));
+  const decl = req.body.tools[0].functionDeclarations[0];
+  assert.equal('$schema' in decl.parameters, false);
+  assert.equal('additionalProperties' in decl.parameters, false);
+});
+
+t('google-native：effort=none 传 thinkingBudget:0 且 parseResponse 归并 thought/functionCall/usageMetadata', () => {
+  const req = P.buildRequest({
+    worker: { model: 'gemini-2.5-flash', endpoint: 'https://generativelanguage.googleapis.com/v1beta', key: 'gk', profile: { id: 'google-native', values: { reasoning_effort: 'none' } } },
+    messages: [{ role: 'user', content: 'hi' }],
+  });
+  assert.deepEqual(req.body.generationConfig.thinkingConfig, { thinkingBudget: 0 });
+
+  const parsed = P.parseResponse({
+    candidates: [{
+      finishReason: 'STOP',
+      content: {
+        parts: [
+          { thought: true, text: '先思考' },
+          { text: '再输出' },
+          { functionCall: { name: 'edit_line', args: { line: 3 } } },
+        ],
+      },
+    }],
+    usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 20, thoughtsTokenCount: 15 },
+  }, P.P_GOOGLE);
+  assert.equal(parsed.reasoning, '先思考');
+  assert.equal(parsed.content, '再输出');
+  assert.equal(parsed.toolCalls.length, 1);
+  assert.equal(parsed.toolCalls[0].name, 'edit_line');
+  assert.deepEqual(parsed.toolCalls[0].args, { line: 3 });
+  assert.equal(parsed.finishReason, 'tool_calls');
+  assert.deepEqual(parsed.usage, { promptTokens: 100, completionTokens: 35 });
+
+  const trunc = P.parseResponse({ candidates: [{ finishReason: 'MAX_TOKENS', content: { parts: [{ text: '半' }] } }] }, P.P_GOOGLE);
+  assert.equal(trunc.truncated, true);
+  assert.equal(trunc.finishReason, 'length');
+});
+
+console.log('== OpenAI Responses SSE 与 ChatGPT OAuth 约束 ==');
+const events = (...items) => items.map(item => `data: ${typeof item === 'string' ? item : JSON.stringify(item)}\r\n\r\n`).join('');
+const complete = (output = []) => ({ type: 'response.completed', response: { status: 'completed', output } });
+const half = { type: 'response.output_text.delta', delta: '#1:他还没' };
+const fnItem = { type: 'function_call', name: 'lookup', call_id: 'c', arguments: '{}' };
+t('SSE 丢尾、坏帧、矛盾终态和未闭合局部输出全部拒收', () => {
+  for (const frames of [[half], ['[DONE]'], [half, complete()], ['{', complete([fnItem])], [complete([fnItem]), { type: 'response.incomplete' }],
+    [{ type: 'response.output_item.done', item: fnItem }], [half, { type: 'response.output_text.done', output_index: 2, text: '另一段' }, complete()]]) {
+    assert.throws(() => P.parseResponsesSse(events(...frames)), { code: 'stream_incomplete', retryable: true });
+  }
+});
+t('Responses 整批工具校验、完整快照优先且去重', () => {
+  for (const bad of [{ arguments: '{' }, { arguments: '[]' }, { name: '' }, { call_id: '' }, { call_id: 'c' }]) {
+    assert.throws(() => P.parseResponsesSse(events(complete([fnItem, { ...fnItem, call_id: 'b', ...bad }]))), { code: 'stream_incomplete' });
+  }
+  const last = complete([{ type: 'message', content: [{ type: 'output_text', text: '完整' }] }, fnItem]);
+  const result = P.parseResponsesSse(':keepalive\r\n\r\n' + events(half, last, last).replace(',"response"', ',\r\ndata: "response"'));
+  assert.equal(result.content, '完整');
+  assert.deepEqual(result.toolCalls.map(t => t.args), [{}]);
+});
+t('SSE 局部结束后又有增量、参数和事件 ID 矛盾、损坏的终态均拒收', () => {
+  const done = { type: 'response.output_text.done', text: '前半' };
+  for (const frames of [[done, half, complete()],
+    [{ type: 'response.output_item.done', item_id: 'a', item: { ...fnItem, id: 'b' } }, complete()],
+    [done, { type: 'response.completed', response: { output: {} } }],
+    [done, { type: 'response.completed', response: 'broken' }]]) {
+    assert.throws(() => P.parseResponsesSse(events(...frames)), { code: 'stream_incomplete' });
+  }
+  const refusal = P.parseResponsesSse(events(half, { type: 'response.refusal.delta', delta: '拒绝' }));
+  assert.deepEqual([refusal.finishReason, refusal.content, refusal.toolCalls], ['refusal','',[]]);
+});
+t('Responses 非流式失败与未知未完成不得透传正文', () => {
+  for (const status of ['failed', 'cancelled', 'incomplete', 'in_progress']) {
+    assert.throws(() => P.parseResponse({ status, output_text: '残句' }, P.P_RESPONSES));
+  }
+  const r = P.parseResponse({ status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, output: [fnItem], output_text: '半句' }, P.P_RESPONSES);
+  assert.deepEqual([r.truncated, r.content, r.toolCalls], [true, '', []]);
+});
+t('Responses 成功与未完成原因矛盾时拒收，拒译优先，取消和业务错误保留原错误码', () => {
+  const mixed = { status: 'completed', output_text: '#1:残句', incomplete_details: { reason: 'max_output_tokens' } };
+  assert.throws(() => P.parseResponsesSse(events({ type: 'response.completed', response: mixed })), { code: 'stream_incomplete' });
+  assert.throws(() => P.parseResponse(mixed, P.P_RESPONSES), { code: 'stream_incomplete' });
+  const refused = P.parseResponse({ ...mixed, status: 'incomplete', error: { code: 'content_filter' } }, P.P_RESPONSES);
+  assert.deepEqual([refused.finishReason,refused.content,refused.truncated], ['content_filter','',false]);
+  for (const status of ['cancelled','failed']) {
+    const data = { status, error: { code: 'request_stopped', message: '测试停止' }, output_text: '残句' };
+    assert.throws(() => P.parseResponsesSse(events({ type: 'response.' + status, response: data })),
+      { code: 'request_stopped', responseStatus: status, retryable: false });
+  }
+});
+t('非 Responses 协议不允许通过 extraBody 开流', () => {
+  for (const id of ['openai','anthropic','google-native']) assert.throws(() => P.buildRequest({ worker: { endpoint: 'http://localhost', profile: { id }, request: { extraBodyEnable: true, extraBody: { stream: true } } } }), /stream/);
+});
+t('parseResponsesSse 合并增量文本 / 推理 / function_call 与 completed usage', () => {
+  const sse = [
+    'data: {"type":"response.reasoning_summary_text.delta","delta":"想一下"}',
+    '',
+    'data: {"type":"response.output_text.delta","delta":"你好"}',
+    '',
+    'data: {"type":"response.output_text.delta","delta":"世界"}',
+    '',
+    'data: {"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"search","arguments":""}}',
+    '',
+    'data: {"type":"response.function_call_arguments.delta","output_index":1,"item_id":"fc_1","delta":"{\\"q\\":"}',
+    '',
+    'data: {"type":"response.function_call_arguments.delta","output_index":1,"item_id":"fc_1","delta":"\\"勇者\\"}"}',
+    '',
+    'data: {"type":"response.output_text.done","text":"你好世界"}',
+    '',
+    'data: {"type":"response.function_call_arguments.done","item_id":"fc_1","arguments":"{\\"q\\":\\"勇者\\"}"}',
+    '',
+    'data: {"type":"response.completed","response":{"status":"completed","output":[],"usage":{"input_tokens":50,"output_tokens":12}}}',
+    '',
+    'data: [DONE]',
+    '',
+  ].join('\n');
+  const r = P.parseResponsesSse(sse);
+  assert.equal(r.reasoning, '想一下');
+  assert.equal(r.content, '你好世界');
+  assert.equal(r.toolCalls.length, 1);
+  assert.equal(r.toolCalls[0].id, 'call_1');
+  assert.deepEqual(r.toolCalls[0].args, { q: '勇者' });
+  assert.deepEqual(r.usage, { promptTokens: 50, completionTokens: 12 });
+});
+
+t('parseResponsesSse 在 response.failed 或 error 事件时抛错', () => {
+  assert.throws(() => P.parseResponsesSse('data: {"type":"response.failed","response":{"error":{"message":"boom","status":502}}}\n\n'), /boom/);
+  assert.throws(() => P.parseResponsesSse('data: {"type":"error","error":{"message":"bad req","status":400}}\n\n'), /bad req/);
+});
+
+t('ChatGPT OAuth：developer 角色 / store:false / stream:true / ntr_tools 命名空间 / 禁用字段与保留头校验', () => {
+  const req = P.buildRequest({
+    worker: {
+      id: 'chatgpt',
+      model: 'gpt-5.4',
+      endpoint: '',
+      authType: 'oauth',
+      profile: { id: 'openai-responses', values: { reasoning_effort: 'medium' } },
+      request: { speedLevel: 'FAST' },
+    },
+    oauthToken: 'oauth-tok-1',
+    messages: MSGS,
+    tools: [SCHEMA('lookup')],
+    toolChoice: { type: 'function', name: 'lookup' },
+    maxTokens: 500,
+    temperature: 0.7,
+  });
+  assert.equal(req.url, 'https://api.openai.com/v1/responses');
+  assert.equal(req.stream, true);
+  assert.equal(req.headers.Accept, 'text/event-stream');
+  assert.equal(req.headers.Authorization, 'Bearer oauth-tok-1');
+  assert.equal(req.body.store, false);
+  assert.equal(req.body.stream, true);
+  assert.equal(req.body.input[0].role, 'developer');
+  assert.equal('temperature' in req.body, false);
+  assert.equal('top_p' in req.body, false);
+  assert.equal('max_output_tokens' in req.body, false);
+  assert.equal(req.body.service_tier, 'priority');
+  assert.equal(req.body.tools[0].type, 'namespace');
+  assert.equal(req.body.tools[0].name, 'ntr_tools');
+  assert.equal(req.body.tools[0].tools[0].name, 'lookup');
+  assert.deepEqual(req.body.tool_choice, { type: 'function', name: 'lookup', namespace: 'ntr_tools' });
+
+  assert.throws(() => P.buildRequest({
+    worker: { model: 'gpt-5.4', endpoint: 'https://custom.proxy/v1', authType: 'oauth', profile: { id: 'openai-responses' } },
+    messages: MSGS,
+  }), /官方端点/);
+
+  assert.throws(() => P.buildRequest({
+    worker: {
+      model: 'gpt-5.4',
+      endpoint: 'https://api.openai.com/v1',
+      authType: 'oauth',
+      profile: { id: 'openai-responses' },
+      request: { extraHeadersEnable: true, extraHeaders: { 'ChatGPT-Account-Id': 'evil' } },
+    },
+    messages: MSGS,
+  }), /保留请求头/);
+});
+
+console.log('== 速度档位 / 自定义采样 / 额外头体 / 多行 Key ==');
+t('speedLevel 映射 Responses service_tier；generation 覆盖 temperature/topP 且 Anthropic 思考时互斥', () => {
+  const fast = P.buildRequest({
+    worker: W({ profile: { id: 'openai-responses' }, request: { speedLevel: 'FAST' }, generation: { temperature: 0.2, temperatureEnable: true, topP: 0.6, topPEnable: true } }),
+    messages: MSGS,
+    temperature: 0.9,
+  });
+  assert.equal(fast.body.service_tier, 'priority');
+  assert.equal(fast.body.temperature, 0.2);
+  assert.equal(fast.body.top_p, 0.6);
+
+  const anth = P.buildRequest({
+    worker: W({ profile: { id: 'anthropic', values: { reasoning_effort: 'high' } }, generation: { temperature: 0.5, temperatureEnable: true, topP: 0.7, topPEnable: true } }),
+    messages: MSGS,
+  });
+  assert.equal('temperature' in anth.body, false);
+  assert.equal('top_p' in anth.body, false);
+});
+
+t('extraHeaders 大小写覆盖、extraBody 合并与多行 Key 默认取首行', () => {
+  const req = P.buildRequest({
+    worker: W({
+      key: 'sk-first\nsk-second',
+      request: {
+        extraHeadersEnable: true,
+        extraHeaders: { authorization: 'Bearer custom', 'X-Trace': '1' },
+        extraBodyEnable: true,
+        extraBody: { seed: 42 },
+      },
+    }),
+    messages: MSGS,
+  });
+  assert.equal(req.headers.authorization, 'Bearer custom');
+  assert.equal('Authorization' in req.headers, false);
+  assert.equal(req.headers['X-Trace'], '1');
+  assert.equal(req.body.seed, 42);
+
+  const reqFirst = P.buildRequest({ worker: W({ key: '\n sk-alpha \n sk-beta ' }), messages: MSGS });
+  assert.equal(reqFirst.headers.Authorization, 'Bearer sk-alpha');
 });
 
 console.log('');

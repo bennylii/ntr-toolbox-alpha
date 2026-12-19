@@ -35,17 +35,19 @@ export function createJobQueue({ resolveRunner, log = console, cap = 50 } = {}) 
           const result = await runner.runBook(item.bookKey, {
             signal: activeController.signal,
             options: item.options,
+            reviewBatch: item.reviewBatch,
             progress: (p) => { item.progress = p; },
           });
+          item.stats = result?.stats || null;
           if (activeController.signal.aborted && item.state !== 'done') {
             item.state = 'aborted';
             item.error = item.error || '服务已请求中止';
           } else {
             item.state = 'done';
-            item.stats = (result && result.stats) || null;
           }
         } catch (e) {
           item.state = activeController && activeController.signal.aborted ? 'aborted' : 'failed';
+          item.stats = e.stats || null;
           item.error = (e && e.message) || String(e);
           log.log(`[queue] ${item.job} ${item.bookKey} 失败: ${item.error}`);
         } finally {
@@ -56,7 +58,8 @@ export function createJobQueue({ resolveRunner, log = console, cap = 50 } = {}) 
           settleRun();
           activeDone = null;
         }
-        if (items.length > cap) items.splice(0, items.length - cap);
+        // 限制的是历史记录，未开始的任务仍要能被领取和单独取消。
+        while (items.length > cap && items[0].state !== 'queued') items.shift();
       }
     } finally {
       pumping = false;
@@ -65,10 +68,28 @@ export function createJobQueue({ resolveRunner, log = console, cap = 50 } = {}) 
 
   return {
     // 入队并返回 { item, id, done }：done 在该项到达终态时 resolve（失败也 resolve，带 error/state）
-    enqueue({ bookKey, job, options = {} }) {
-      const item = { id: (seq += 1), bookKey, job, options, state: 'queued', enqueuedAt: Date.now() };
-      const done = new Promise((resolve) => { item._settle = resolve; });
+    enqueue({ bookKey, job, options = {}, signal, reviewBatch }) {
+      const item = { id: (seq += 1), bookKey, job, options, reviewBatch, state: 'queued', enqueuedAt: Date.now() };
+      const cancel = () => {
+        if (item === activeItem) activeController.abort();
+        else if (item.state === 'queued') {
+          item.state = 'aborted';
+          item.error = '任务已取消';
+          item.finishedAt = Date.now();
+          item._settle(publicItem(item));
+        }
+      };
+      const done = new Promise((resolve) => {
+        item._settle = (result) => {
+          signal?.removeEventListener('abort', cancel);
+          delete item.reviewBatch;
+          item._settle = null;
+          resolve(result);
+        };
+      });
       items.push(item);
+      if (signal?.aborted) cancel();
+      else signal?.addEventListener('abort', cancel, { once: true });
       pump();
       return { id: item.id, item, done };
     },

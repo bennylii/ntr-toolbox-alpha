@@ -4,10 +4,16 @@
 // 出网形态（URL/头/请求体/响应解析）全部交给 daemon/llm-protocol.mjs —— 三协议在那儿一处实现，
 // 内部消息一律是 OpenAI 中立形状，协议差异只在边界转换。引擎（GlossaryEngine）只服务油猴浏览器侧。
 
-import { buildRequest, parseResponse, normalizeProfile } from './llm-protocol.mjs';
+import { buildRequest, parseResponse, parseResponsesSse, normalizeProfile, findProfile, P_ACP, P_RESPONSES } from './llm-protocol.mjs';
+import { normalizeThreshold, normalizeGeneration, normalizeRequestCfg, normalizeAgentCfg, parseApiKeys } from './worker-pool.mjs';
 
 export const POOL_WORKER_ID = '__pool__';
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const abortedResult = () => ({ ok: false, error: 'aborted', retryable: false });
+const nextTime = (last, rpm) => last != null && rpm > 0 ? last + Math.ceil(60000 / rpm) : 0;
+export function outputLimit(worker, purpose, fallback = 0) {
+  const agent = ['agent', 'summary', 'title'].includes(purpose);
+  return (agent && Number(worker?.agent?.maxOutputTokens)) || Number(worker?.threshold?.outputTokenLimit) || Number(fallback) || 0;
+}
 const abortError = () => Object.assign(new Error('aborted'), { code: 'aborted' });
 
 const RE_CJK = /[\u3000-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef]/;
@@ -31,10 +37,33 @@ export function estimateTokens(messages) {
 
 // 业务错误（凭据/请求不合法）不计入冷却阶梯；其余（429/503/超时/网络）计入
 const isBusinessError = (result) => {
+  if (typeof result?.retryable === 'boolean') return !result.retryable;
   const status = Number(result && result.status) || 0;
   if ([400, 401, 402, 403, 404, 413, 422].includes(status)) return true;
   const text = String((result && result.error) || '');
   return /unauthorized|forbidden|not found|invalid.{0,16}(api.?key|token)|bad request/i.test(text);
+};
+
+// 非 2xx 响应体里的结构化错误签名。status 错误字符串只保留前 180 字，长 message 会把 code 挤掉；
+// 翻译管线判「硬拒译」要看原始 code/finish_reason，不能只依赖截断后的文本。
+const errorSignature = (bodyText) => {
+  const text = String(bodyText || '');
+  let code = '';
+  let finishReason = '';
+  try {
+    const data = JSON.parse(text);
+    code = String((data && data.error && data.error.code) || (data && data.code) || '');
+    finishReason = String((data && data.finish_reason) || (data && data.error && data.error.finish_reason) || '');
+  } catch { /* 非 JSON 错误体 */ }
+  if (!code) {
+    const m = /"code"\s*:\s*"([^"]+)"/.exec(text);
+    if (m) code = m[1];
+  }
+  if (!finishReason) {
+    const m = /"finish_reason"\s*:\s*"([^"]+)"/.exec(text);
+    if (m) finishReason = m[1];
+  }
+  return { code, finishReason };
 };
 
 const readUsage = (data) => {
@@ -47,10 +76,12 @@ const readUsage = (data) => {
 };
 
 export class LlmScheduler {
-  constructor({ engine, store = null, log = console, options = {}, fetchImpl }) {
+  constructor({ engine, store = null, log = console, options = {}, fetchImpl, chatgptOAuth = null, acpService = null }) {
     this.engine = engine;
     this.store = store;
     this.log = log;
+    this.chatgptOAuth = chatgptOAuth;
+    this.acpService = acpService;
     // 出网收口：默认全局 fetch；daemon 装配时注入代理转发（daemon/proxy.mjs），两条请求路径共用
     this._callFetch = typeof fetchImpl === 'function' ? fetchImpl : ((...args) => globalThis.fetch(...args));
     this.options = {
@@ -67,20 +98,23 @@ export class LlmScheduler {
       temperature: undefined,
       maxTokens: 0,
       thinking: false,
+      allowCustomOAuthEndpoint: false,
       ...options,
     };
     this.workers = [];
     this._keyState = new Map();   // id -> { step, until, failures }
+    this._workerKeyCursor = new Map();
+    this._workerSlots = new Map();
+    this._lastSent = new Map();
     this._index = -1;
-    // 自动伸缩态：maxInFlight=0 时 _permits 由 _autoLimit 驱动（options.maxInFlight 保持 0 原样）
     this._auto = Number(this.options.maxInFlight) === 0;
     this._autoLimit = this._auto ? 4 : Math.max(1, Number(this.options.maxInFlight) || 1);
     this._autoStreak = 0;
-    this._permits = this._autoLimit;
+    this._wakeTimer = null;
     this._waiters = [];
     this._inFlight = 0;
     this._peak = 0;
-    this._rpmNext = 0;
+    this._globalSent = null;
     this._usage = { requests: 0, promptTokens: 0, completionTokens: 0 };
     this._usageByWorker = new Map();
     this._usageByKey = new Map();
@@ -90,14 +124,19 @@ export class LlmScheduler {
 
   // ---- 接口池 ----
   setWorkers(workers) {
-    // 字段白名单：protocol 走 worker.profile（由 llm-protocol 归一），concurrency 只存不用
-    const norm = (workers || []).filter((w) => w && w.endpoint).map((w, i) => ({
+    const norm = (workers || []).filter((w) => w && (w.endpoint || (w.profile && w.profile.id === 'antigravity-acp') || w.authType === 'oauth')).map((w, i) => ({
       id: String(w.id || `w${i}`),
       model: w.model || '',
-      endpoint: w.endpoint,
+      endpoint: (w.authType === 'oauth' && !w.endpoint) ? 'https://api.openai.com/v1' : (w.endpoint || ''),
       key: w.key || '',
       concurrency: Math.max(1, Math.floor(Number(w.concurrency)) || 1),
       profile: normalizeProfile(w.profile),
+      authType: w.authType === 'oauth' ? 'oauth' : 'api_key',
+      presetId: String(w.presetId || ''),
+      threshold: normalizeThreshold(w.threshold),
+      generation: normalizeGeneration(w.generation),
+      request: normalizeRequestCfg(w.request),
+      agent: normalizeAgentCfg(w.agent),
     }));
     const keep = new Map();
     for (const w of norm) if (this._keyState.has(w.id)) keep.set(w.id, this._keyState.get(w.id));
@@ -105,16 +144,12 @@ export class LlmScheduler {
     for (const w of norm) if (!this._keyState.has(w.id)) this._keyState.set(w.id, { step: 0, until: 0, failures: 0 });
     this.workers = norm;
     this._index = -1;
+    this._drain();
   }
 
   // 许可池重算（固定档与自动伸缩共用）：改上限并唤醒等待者
   _setAutoLimit(n) {
     this._autoLimit = Math.max(1, Math.floor(Number(n) || 1));
-    this._permits = Math.max(0, this._autoLimit - this._inFlight);
-    while (this._permits > 0 && this._waiters.length > 0) {
-      this._permits -= 1;
-      this._waiters.shift().resolve();
-    }
   }
 
   // 自动伸缩：成功连击爬坡 +1（上限 16）；限流/超载（非业务错误）减半（下限 1）
@@ -144,26 +179,7 @@ export class LlmScheduler {
       if (!this._auto) this.options.maxInFlight = Math.max(1, Number(this.options.maxInFlight) || 1);
       this._setAutoLimit(this._auto ? 4 : this.options.maxInFlight);
     }
-  }
-
-  _pickWorker(allowedSet = null, { peek = false } = {}) {
-    const n = this.workers.length;
-    if (n === 0) return null;
-    const now = Date.now();
-    let best = null;
-    for (let i = 1; i <= n; i += 1) {
-      const idx = (this._index + i) % n;
-      const w = this.workers[idx];
-      if (allowedSet && allowedSet.size > 0 && !allowedSet.has(w.id)) continue;
-      const st = this._keyState.get(w.id) || { until: 0 };
-      if (now >= st.until) {
-        if (!peek) this._index = idx;
-        return { worker: w, waitMs: 0 };
-      }
-      const waitMs = st.until - now;
-      if (!best || waitMs < best.waitMs) best = { worker: w, waitMs };
-    }
-    return best;
+    this._drain();
   }
 
   _markCooling(worker, retryAfterMs) {
@@ -180,86 +196,232 @@ export class LlmScheduler {
 
   _markOk(worker) {
     const st = this._keyState.get(worker.id);
-    if (st) this._keyState.set(worker.id, { step: 0, until: 0, failures: 0 });
+    if (st && st.until <= Date.now()) this._keyState.set(worker.id, { step: 0, until: 0, failures: 0 });
   }
 
-  // ---- 全局并发门（FIFO） ----
-  async _acquire(signal) {
-    if (this._waiters.length === 0 && this._permits > 0) {
-      this._permits -= 1;
-      this._inFlight += 1;
-      this._peak = Math.max(this._peak, this._inFlight);
-      return;
-    }
-    await new Promise((resolve, reject) => {
-      const waiter = { resolve, reject };
-      this._waiters.push(waiter);
-      if (signal) {
-        const onAbort = () => {
-          const i = this._waiters.indexOf(waiter);
-          if (i >= 0) this._waiters.splice(i, 1);
-          reject(abortError());
+  _enqueue(request) {
+    return new Promise(resolve => {
+      const job = { ...request, resolve };
+      job.cancel = () => {
+        const index = this._waiters.indexOf(job);
+        if (index < 0) return;
+        this._waiters.splice(index, 1);
+        resolve(abortedResult());
+        this._drain();
+      };
+      if (job.signal?.aborted) { resolve(abortedResult()); return; }
+      job.signal?.addEventListener('abort', job.cancel, { once: true });
+      this._waiters.push(job);
+      this._drain();
+    });
+  }
+
+  // 一个队列同时检查全局和端点约束。被阻塞的端点不占名额，下一个请求可用其它端点。
+  _drain() {
+    if (this._draining) return;
+    this._draining = true;
+    clearTimeout(this._wakeTimer);
+    let wakeAt = Infinity;
+    const preparing = new Set();
+    try {
+      for (let j = 0; j < this._waiters.length;) {
+        const job = this._waiters[j];
+        const remove = () => {
+          this._waiters.splice(j, 1);
+          job.signal?.removeEventListener('abort', job.cancel);
         };
-        if (signal.aborted) { onAbort(); return; }
-        signal.addEventListener('abort', onAbort, { once: true });
+        if (job.signal?.aborted || job.tokenError) {
+          remove();
+          job.resolve(job.signal?.aborted ? abortedResult() : job.tokenError);
+          continue;
+        }
+        const pool = job.probe ? [job.probe] : this.workers;
+        let found = false, worker;
+        for (let i = 1; i <= pool.length; i++) {
+          const index = (this._index + i) % pool.length;
+          const w = pool[index];
+          if (job.allowed && !job.allowed.has(w.id)) continue;
+          found = true;
+          const limit = w.threshold?.concurrencyLimit || 0;
+          if (this._inFlight >= this._autoLimit || preparing.has(w.id) || (limit && this._workerSlots.get(w.id) >= limit)) continue;
+          const ready = Math.max(nextTime(this._globalSent, this.options.rpm), nextTime(this._lastSent.get(w.id), w.threshold?.rpmLimit),
+            this._keyState.get(w.id)?.until || 0, job.retryId === w.id ? job.retryAt : 0);
+          if (ready > Date.now()) { wakeAt = Math.min(wakeAt, ready); continue; }
+          if (w.authType === 'oauth' && !job.tokenReady) {
+            preparing.add(w.id);
+            if (!job.preparing) this._prepareToken(job);
+            break;
+          }
+          worker = w;
+          if (!job.probe) this._index = index;
+          break;
+        }
+        if (!found) {
+          remove();
+          job.resolve({ ok: false, retryable: false,
+            error: job.fixed ? '翻译器不在池里：' + job.fixed : (job.allowed ? '子池中没有可用端点' : '没有可用的翻译器') });
+          continue;
+        }
+        if (!worker) { j++; continue; }
+        remove();
+        this._inFlight++;
+        this._peak = Math.max(this._peak, this._inFlight);
+        this._workerSlots.set(worker.id, (this._workerSlots.get(worker.id) || 0) + 1);
+        this._send(job, worker).then(job.resolve, e => job.resolve({ ok: false, error: e.message, retryable: false }));
       }
-    });
-    this._inFlight += 1;
-    this._peak = Math.max(this._peak, this._inFlight);
+    } finally {
+      this._draining = false;
+      if (Number.isFinite(wakeAt)) this._wakeTimer = setTimeout(() => this._drain(), Math.max(1, wakeAt - Date.now()));
+    }
   }
 
-  _release() {
-    this._inFlight = Math.max(0, this._inFlight - 1);
-    const next = this._waiters.shift();
-    if (next) next.resolve();
-    else this._permits += 1;
+  async _prepareToken(job) {
+    job.preparing = true;
+    try {
+      if (!this.chatgptOAuth) throw Error('未装配 ChatGPT OAuth 服务');
+      job.oauthToken = await this.chatgptOAuth.getAccessToken({ forceRefresh: !!job.refresh });
+      job.tokenReady = true;
+    } catch (e) {
+      job.tokenError = { ok: false, status: e.status || 401, error: e.message, retryable: false };
+    } finally {
+      job.preparing = false;
+      queueMicrotask(() => this._drain());
+    }
   }
 
-  _sleep(ms, signal) {
-    if (!ms) return Promise.resolve();
-    return new Promise((resolve, reject) => {
-      const cleanup = () => { clearTimeout(timer); if (signal) signal.removeEventListener('abort', onAbort); };
-      const onAbort = () => { cleanup(); reject(abortError()); };
-      const timer = setTimeout(() => { cleanup(); resolve(); }, ms);
-      if (signal) {
-        if (signal.aborted) { cleanup(); reject(abortError()); return; }
-        signal.addEventListener('abort', onAbort, { once: true });
+  async _send(job, worker) {
+    const id = worker.id;
+    try {
+      const cap = worker.threshold?.inputTokenLimit || 0;
+      if (cap && job.tokens > cap) {
+        this._stats.promptTooLong++;
+        const error = 'prompt-too-long：≈' + job.tokens + ' token（模型上限 ' + cap + '）';
+        if (this.options.strictPrompt) return { ok: false, retryable: false, error };
+        this.log.log('[llm] ' + id + ' ' + error);
       }
-    });
+      const sent = () => {
+        this._globalSent = Date.now();
+        this._lastSent.set(id, this._globalSent);
+      };
+      let result;
+      try { result = await this._request(worker, job.messages, { ...job, sent }); }
+      catch (e) { result = { ok: false, workerId: id, error: e.message }; }
+      if (job.signal?.aborted) return abortedResult();
+      if (result.status === 401 && worker.authType === 'oauth' && !job.refresh) return { ...result, refresh: true };
+      if (job.probe || result.configuration) return result;
+      this._stats.requests++;
+      const st = this._stats.byWorker[id] ||= { requests: 0, failures: 0 };
+      st.requests++;
+      st.lastAt = Date.now();
+      if (result.protocol) st.lastProtocol = result.protocol;
+      if (result.ok) this._markOk(worker);
+      else {
+        st.failures++;
+        this._stats.lastError = result.error || '';
+        if (!isBusinessError(result)) this._markCooling(worker, result.retryAfterMs);
+      }
+      this._autoAdjust(result.ok, result);
+      return result;
+    } finally {
+      this._inFlight--;
+      const remaining = this._workerSlots.get(id) - 1;
+      if (remaining) this._workerSlots.set(id, remaining);
+      else this._workerSlots.delete(id);
+      this._drain();
+    }
   }
 
-  async _rpmWait(signal) {
-    const rpm = Number(this.options.rpm) || 0;
-    if (rpm <= 0) return;
-    const interval = 60000 / rpm;
-    const now = Date.now();
-    const slot = Math.max(now, this._rpmNext);
-    this._rpmNext = slot + interval;   // 单线程内原子占位
-    if (slot > now) await this._sleep(slot - now, signal);
+  async _dispatch(job) {
+    const result = await this._enqueue(job);
+    if (!result.refresh) return result;
+    return this._enqueue({ ...job, allowed: new Set([result.workerId]), fixed: result.workerId, refresh: true });
+  }
+
+  _nextApiKey(worker) {
+    const keys = parseApiKeys(worker && worker.key);
+    if (keys.length === 0) return '';
+    if (keys.length === 1) return keys[0];
+    const cur = this._workerKeyCursor.get(worker.id) || 0;
+    const idx = cur % keys.length;
+    this._workerKeyCursor.set(worker.id, (idx + 1) % keys.length);
+    return keys[idx];
   }
 
   // ---- 请求执行（协议形态全在 llm-protocol 里，这里只管超时/错误/用量） ----
-  async _request(worker, messages, { tools = null, toolChoice = null } = {}) {
+  async _request(worker, messages, { tools, toolChoice, signal, purpose, oauthToken, sent }) {
     const timeoutMs = this.options.timeoutMs || 300000;
     const temperature = this.options.temperature === undefined ? 0.3 : this.options.temperature;
-    const { url, headers, body, protocol } = buildRequest({
+    const profile = normalizeProfile(worker.profile);
+    const protocol = findProfile(profile.id).protocol;
+    const effectiveMaxTokens = outputLimit(worker, purpose, this.options.maxTokens);
+    const startedAt = Date.now();
+
+    if (protocol === P_ACP) {
+      if (!this.acpService) {
+        return { ok: false, status: 500, error: '未装配 Antigravity ACP 服务', retryAfterMs: 0, workerId: worker.id, protocol, latencyMs: 0 };
+      }
+      try {
+        const thinkingLevel = (profile.values && profile.values.reasoning_effort) || 'DEFAULT';
+        sent();
+        const parsed = await this.acpService.complete({
+          model: worker.model,
+          thinkingLevel,
+          messages: messages.map(({ replay, ...neutral }) => neutral),
+          tools,
+          signal,
+        });
+        return {
+          ok: true,
+          content: parsed.content,
+          reasoning: parsed.reasoning,
+          toolCalls: parsed.toolCalls,
+          finishReason: parsed.finishReason,
+          truncated: parsed.truncated,
+          usage: parsed.usage,
+          workerId: worker.id,
+          protocol,
+          latencyMs: Date.now() - startedAt,
+        };
+      } catch (e) {
+        if (signal && signal.aborted) throw abortError();
+        const status = Number(e && e.status) || undefined;
+        const retryAfterMs = Number(e && e.retryAfterMs) || (status === 429 ? 30000 : 0);
+        return { ok: false, status, error: (e && e.message) || String(e), retryAfterMs, workerId: worker.id, protocol, latencyMs: Date.now() - startedAt };
+      }
+    }
+
+    const isOAuth = worker.authType === 'oauth';
+    const apiKeyOverride = isOAuth ? '' : this._nextApiKey(worker);
+    const allowCustomOAuthEndpoint = Boolean(this.options.allowCustomOAuthEndpoint || (this.chatgptOAuth && this.chatgptOAuth.isCustomEndpoint));
+    const buildOnce = (tok) => buildRequest({
       worker,
       messages,
       tools,
       toolChoice,
       temperature,
-      maxTokens: Number(this.options.maxTokens) || 0,
+      maxTokens: effectiveMaxTokens,
       thinking: this.options.thinking,
+      oauthToken: tok,
+      allowCustomOAuthEndpoint,
+      apiKeyOverride,
     });
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    const startedAt = Date.now();
+
+    let built;
     try {
-      const res = await this._callFetch(url, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(body),
-        signal: controller.signal,
+      built = buildOnce(oauthToken);
+    } catch (e) {
+      return { ok: false, configuration: true, retryable: false, errorCode: e.code, status: Number(e && e.status) || 400, error: (e && e.message) || String(e), retryAfterMs: 0, workerId: worker.id, protocol, latencyMs: Date.now() - startedAt };
+    }
+
+    const timeoutCtrl = new AbortController();
+    const timer = setTimeout(() => timeoutCtrl.abort(), timeoutMs);
+    const fetchSig = signal ? AbortSignal.any([signal, timeoutCtrl.signal]) : timeoutCtrl.signal;
+    try {
+      const body = JSON.stringify(built.body);
+      sent();
+      const res = await this._callFetch(built.url, {
+        method: 'POST', headers: built.headers, body,
+        ...(isOAuth ? { redirect: 'error' } : {}), signal: fetchSig,
       });
       if (!res.ok) {
         let bodyText = '';
@@ -274,9 +436,21 @@ export class LlmScheduler {
         if (/busy|cooldown|rate.?limit|overloaded/i.test(bodyText)) retryAfterMs = Math.max(retryAfterMs, 30000);
         else if (retryAfterMs === 0 && (res.status === 429 || res.status === 503)) retryAfterMs = 30000;
         const detail = bodyText.replace(/\s+/g, ' ').trim().slice(0, 180);
-        return { ok: false, status: res.status, error: `HTTP ${res.status}${detail ? '：' + detail : ''}`, retryAfterMs, workerId: worker.id, protocol, latencyMs: Date.now() - startedAt };
+        const sig = errorSignature(bodyText);
+        return { ok: false, status: res.status, error: `HTTP ${res.status}${detail ? '：' + detail : ''}`, errorCode: sig.code, errorFinishReason: sig.finishReason, retryAfterMs, workerId: worker.id, protocol: built.protocol, latencyMs: Date.now() - startedAt };
       }
-      const parsed = parseResponse(await res.json(), protocol);
+      const contentType = String((res.headers && res.headers.get && res.headers.get('content-type')) || '');
+      const eventStream = /text\/event-stream/i.test(contentType);
+      if (eventStream && built.protocol !== P_RESPONSES) {
+        await res.body?.cancel?.();
+        return { ok: false, errorCode: 'protocol_mismatch', error: `${built.protocol} 收到不支持的 SSE`, retryable: false, workerId: worker.id, protocol };
+      }
+      const parsed = (built.stream || eventStream)
+        ? parseResponsesSse(await res.text())
+        : parseResponse(await res.json(), built.protocol, worker);
+      if (protocol === P_RESPONSES && (parsed.truncated || ['refusal','content_filter'].includes(parsed.finishReason))) {
+        return { ...parsed, ok: false, error: `Responses ${parsed.finishReason}`, errorCode: parsed.truncated ? 'max_output_tokens' : parsed.finishReason, retryable: false, workerId: worker.id, protocol };
+      }
       return {
         ok: true,
         content: parsed.content,
@@ -286,26 +460,19 @@ export class LlmScheduler {
         truncated: parsed.truncated,
         usage: parsed.usage,
         workerId: worker.id,
-        protocol,
+        protocol: built.protocol,
+        ...(purpose === 'agent' && parsed.replay ? { replay: parsed.replay } : {}),
         latencyMs: Date.now() - startedAt,
       };
     } catch (e) {
+      if (signal && signal.aborted) throw abortError();
+      if (e?.retryable != null) return { ok: false, status: e.status, responseStatus: e.responseStatus, errorCode: e.code, error: e.message, retryable: e.retryable, workerId: worker.id, protocol };
       const aborted = e && (e.name === 'AbortError' || /abort/i.test(String(e.message || e)));
       const retryAfterMs = aborted ? Math.min(300000, Math.max(15000, timeoutMs / 4)) : 10000;
-      return { ok: false, error: aborted ? '请求超时' : String((e && e.message) || e), retryAfterMs, workerId: worker.id, protocol, latencyMs: Date.now() - startedAt };
+      return { ok: false, error: aborted ? '请求超时' : String((e && e.message) || e), retryAfterMs, workerId: worker.id, protocol: built.protocol, latencyMs: Date.now() - startedAt };
     } finally {
       clearTimeout(timer);
     }
-  }
-
-  async _callOnce(worker, messages, signal, { tools, toolChoice } = {}) {
-    const promise = this._request(worker, messages, { tools, toolChoice });
-    if (!signal) return promise;
-    if (signal.aborted) throw abortError();
-    return Promise.race([
-      promise,
-      new Promise((_, reject) => signal.addEventListener('abort', () => reject(abortError()), { once: true })),
-    ]);
   }
 
   _account(messages, result, usage, usageKey = '') {
@@ -325,7 +492,7 @@ export class LlmScheduler {
       if (result && result.ok) {
         completionTokens += estimateTokens([{ content: result.content || '' }]).tokens;
         if (Array.isArray(result.toolCalls) && result.toolCalls.length > 0) {
-          completionTokens += estimateTokens(result.toolCalls.map((tc) => ({ content: `${tc.name}${tc.arguments}` }))).tokens;
+          completionTokens += estimateTokens(result.toolCalls.map((tc) => ({ content: `${tc.name}${tc.argsRaw}` }))).tokens;
         }
       }
     }
@@ -340,7 +507,7 @@ export class LlmScheduler {
 
   // call(messages, { signal, tools, toolChoice, workerId, workerIds, usageKey }) → { ok, content, ... }
   // workerId：点名某个 worker（工作区「测试」用）；传 '__pool__' 或 workerIds 数组则走池内轮转与 429 秒切。
-  async call(messages, { signal, tools, toolChoice, workerId = '', workerIds = null, usageKey = '' } = {}) {
+  async call(messages, { signal, tools, toolChoice, workerId = '', workerIds = null, usageKey = '', purpose = 'translate' } = {}) {
     const size = estimateTokens(messages);
     if (size.chars > this.options.maxPromptChars) {
       this._stats.promptTooLong += 1;
@@ -349,74 +516,21 @@ export class LlmScheduler {
     }
     if (this.workers.length === 0) return { ok: false, error: '没有可用的翻译器' };
 
-    const allowedSet = Array.isArray(workerIds) && workerIds.length > 0
-      ? new Set(workerIds.map((x) => String(x || '').trim()).filter(Boolean))
-      : null;
-    const poolMode = workerId === POOL_WORKER_ID || Boolean(allowedSet && allowedSet.size > 0);
-
-    let attempts = 0;
-    for (;;) {
-      if (signal && signal.aborted) return { ok: false, error: 'aborted' };
-      let picked;
-      if (poolMode) {
-        picked = this._pickWorker(allowedSet);
-        if (!picked) return { ok: false, error: allowedSet ? '子池中没有可用端点' : '没有可用的翻译器' };
-      } else if (workerId) {
-        const forced = this.workers.find((w) => w.id === workerId);
-        if (!forced) return { ok: false, error: `翻译器不在池里：${workerId}` };
-        const st = this._keyState.get(forced.id) || { until: 0 };
-        picked = { worker: forced, waitMs: Math.max(0, st.until - Date.now()) };
-      } else {
-        picked = this._pickWorker();
-      }
-      if (!picked) return { ok: false, error: '没有可用的翻译器' };
-      try {
-        if (picked.waitMs > 0) await this._sleep(Math.min(this.options.maxCooldownMs, picked.waitMs), signal);
-        await this._rpmWait(signal);
-      } catch (e) { return { ok: false, error: 'aborted' }; }
-
-      await this._acquire(signal);
-      let result;
-      try {
-        result = await this._callOnce(picked.worker, messages, signal, { tools, toolChoice });
-      } catch (e) {
-        result = { ok: false, error: (e && e.message) || String(e), retryAfterMs: 0, workerId: picked.worker.id };
-      } finally {
-        this._release();
-      }
-      const usage = result && result.usage;
-      this._stats.requests += 1;
-      const st = this._stats.byWorker[picked.worker.id] || (this._stats.byWorker[picked.worker.id] = { requests: 0, failures: 0 });
-      st.requests += 1;
-      st.lastAt = Date.now();
-      if (result && result.protocol) st.lastProtocol = result.protocol;
-
-      if (result.ok) {
-        this._markOk(picked.worker);
-        this._autoAdjust(true, result);
-        this._account(messages, result, usage, usageKey);
+    const subpool = Array.isArray(workerIds) && workerIds.length ? new Set(workerIds.map(String)) : null;
+    const fixed = !subpool && workerId !== POOL_WORKER_ID ? workerId : '';
+    const job = { messages, tools, toolChoice, purpose, signal, tokens: size.tokens, fixed, allowed: fixed ? new Set([fixed]) : subpool };
+    for (let attempt = 0; ; attempt++) {
+      const result = await this._dispatch(job);
+      if (result.configuration || result.error === 'aborted' || !result.workerId) return result;
+      if (result.ok || isBusinessError(result) || attempt >= this.options.transportRetries) {
+        if (!result.ok && !isBusinessError(result)) result.retryExhausted = true;
+        this._account(messages, result, result.usage, usageKey);
         return result;
       }
-      st.failures += 1;
-      this._stats.lastError = result.error || '';
-      this._autoAdjust(false, result);
-      const business = isBusinessError(result);
-      if (!business) this._markCooling(picked.worker, result.retryAfterMs);
-      attempts += 1;
-      if (business || attempts > this.options.transportRetries || (signal && signal.aborted)) {
-        this._account(messages, result, usage, usageKey);
-        return result;
-      }
-      const alt = poolMode ? this._pickWorker(allowedSet, { peek: true }) : null;
-      if (alt && alt.worker.id !== picked.worker.id && alt.waitMs === 0) {
-        this._stats.transportRetries += 1;
-        this.log.log(`[llm] 端点 ${picked.worker.id} 遇错冷却（${result.error || '?'}），秒切备用端点 ${alt.worker.id}（${attempts}/${this.options.transportRetries}）`);
-        continue;
-      }
-      const waitMs = Math.min(this.options.maxCooldownMs, Math.max(this.options.minRetryWaitMs, Number(result.retryAfterMs) || 0));
-      this._stats.transportRetries += 1;
-      this.log.log(`[llm] 传输失败（${result.error || '?'}），${Math.round(waitMs / 1000)}s 后重试 ${attempts}/${this.options.transportRetries}`);
-      try { await this._sleep(waitMs, signal); } catch (e) { return { ok: false, error: 'aborted' }; }
+      this._stats.transportRetries++;
+      job.retryId = result.workerId;
+      job.retryAt = Date.now() + Math.min(this.options.maxCooldownMs, Math.max(this.options.minRetryWaitMs, result.retryAfterMs || 0));
+      this.log.log('[llm] ' + result.workerId + ' 传输失败，重试 ' + (attempt + 1) + '/' + this.options.transportRetries);
     }
   }
 
@@ -442,16 +556,10 @@ export class LlmScheduler {
   // 工作区「测试」：点名某个 worker 直发一次。允许传池外的 worker（停用的翻译器也能测），
   // 不走轮转/重试，但照样占用并发门。
   async testWorker(worker, messages, { signal } = {}) {
-    if (!worker || !worker.endpoint) return { ok: false, error: '翻译器没有 API 端点' };
+    const isAcp = Boolean(worker && worker.profile && worker.profile.id === 'antigravity-acp');
+    if (!worker || (!worker.endpoint && !isAcp)) return { ok: false, error: '翻译器没有 API 端点' };
     const msgs = Array.isArray(messages) && messages.length > 0 ? messages : [{ role: 'user', content: 'ping' }];
-    await this._acquire(signal);
-    try {
-      return await this._callOnce(worker, msgs, signal);
-    } catch (e) {
-      return { ok: false, error: (e && e.message) || String(e), workerId: worker.id };
-    } finally {
-      this._release();
-    }
+    return this._dispatch({ probe: worker, purpose: 'probe', messages: msgs, signal });
   }
 
   stats() {
@@ -469,7 +577,7 @@ export class LlmScheduler {
       requests: this._stats.requests,
       transportRetries: this._stats.transportRetries,
       promptTooLong: this._stats.promptTooLong,
-      inFlightNow: this._inFlight,
+      inFlightNow: this._inFlight, waiting: this._waiters.length,
       maxObservedInFlight: this._peak,
       byWorker,
       lastError: this._stats.lastError,

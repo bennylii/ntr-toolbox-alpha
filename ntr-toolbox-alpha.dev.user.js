@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NTR Toolbox Alpha (dev)
 // @namespace    https://github.com/bennylii
-// @version      0.8.0-alpha.25-dev
+// @version      0.8.0-alpha.26-dev
 // @author       bennylii
 // @description  ToolBox for novel translation sites, with an AI glossary pipeline (alpha)
 // @match        https://books.fishhawk.top/*
@@ -21,7 +21,7 @@
     window._NTRToolBoxInstance = true;
 
     const CONFIG_VERSION = 23;
-    const VERSION = 'v0.8.0-alpha.25-dev';
+    const VERSION = 'v0.8.0-alpha.26-dev';
     const CONFIG_STORAGE_KEY = 'NTR_ToolBox_Config';
     const IS_MOBILE = /Mobi|Android/i.test(navigator.userAgent);
     const domainAllowed = (location.hostname === 'books.fishhawk.top' || location.hostname === 'books1.fishhawk.top' || location.hostname === 'n.novelia.cc');
@@ -2240,345 +2240,14 @@
         } catch (e) { }
         try { return readSiteToken().token || ''; } catch (e) { return ''; }
     };
-    // 自动同步指纹只看站点登录态（token + origin）。翻译器清单只在手动「Daemon 连接」或
-    // 控制台「从站点同步」时推送：否则站内 token 定期刷新会顺带推一份站点侧旧清单，
-    // 把 daemon 设置页里改过的端点/模型整表覆盖回去（2026-11 用户反馈）。
+    // 自动同步指纹只看站点登录态（token + origin）。端点池与任务队列都不再由油猴上行：
+    // daemon 端点远多于站点工作区，整表覆盖只会丢配置；任务只走「加入 Daemon 队列」。
     const daemonFingerprint = (token) => JSON.stringify({ token, origin: window.location.origin });
 
-    // ---- 移植的串行 GPT 工作区：把站点 workspace-gpt 的任务/进度单向推给 daemon ----
-    // 只读原始 JSON（StorageUtils._getData 会做加载期迁移并写回，不能用于旁路读取）。
-    // daemon 侧永不同步回写；这边只发 task/description/进度，不发 workers 的 key/endpoint。
-    const DAEMON_WS_FP_KEY = 'ntr-daemon-workspace-fp';
-    const WORKSPACE_GPT_JOBS_KEY = 'workspace-gpt';
-    // 站点域才推；本机 mock（e2e/离线开发）也放行，其它 fishhawk 镜像域不推（键语义不同）
-    const workspaceSyncHostAllowed = () => ['n.novelia.cc', '127.0.0.1', 'localhost'].includes(location.hostname);
-    const readWorkspaceGptSnapshot = () => {
-        const empty = { readable: false, jobs: [], records: [], workersCount: 0, uncompletedCount: 0, reason: '' };
-        if (!workspaceSyncHostAllowed()) return { ...empty, reason: 'not_site' };
-        let raw = null;
-        try { raw = localStorage.getItem(WORKSPACE_GPT_JOBS_KEY); } catch (e) { return { ...empty, reason: 'storage_error' }; }
-        if (raw === null) return { ...empty, reason: 'missing' };
-        let data;
-        try { data = JSON.parse(raw) || {}; } catch (e) { return { ...empty, reason: 'bad_json' }; }
-        const normalize = (list) => {
-            const out = [];
-            const seen = new Set();
-            for (const job of Array.isArray(list) ? list : []) {
-                if (out.length >= 500) break;
-                if (!job || typeof job !== 'object') continue;
-                const task = String(job.task == null ? '' : job.task).trim();
-                if (!task || seen.has(task)) continue;
-                seen.add(task);
-                const p = job.progress && typeof job.progress === 'object' ? job.progress : {};
-                out.push({
-                    task: task.slice(0, 2000),
-                    description: String(job.description == null ? '' : job.description).slice(0, 300),
-                    createAt: Number(job.createAt) || 0,
-                    finishAt: Number(job.finishAt) || 0,
-                    progress: { finished: Number(p.finished) || 0, error: Number(p.error) || 0, total: Number(p.total) || 0 },
-                });
-            }
-            return out;
-        };
-        const sourceJobs = Array.isArray(data.jobs) ? data.jobs : [];
-        const sourceRecords = Array.isArray(data.uncompletedJobs) ? data.uncompletedJobs : [];
-        const jobs = normalize(sourceJobs);
-        const records = normalize(sourceRecords);
-        return {
-            readable: true,
-            jobs,
-            records,
-            // 翻译器数要读 pipeline 仓（WORKSPACE_GPT_KEY），旧 workspace-gpt 早就只剩任务队列，
-            // 从那里取 workers 永远是 0（2026-10 修正）
-            workersCount: readWorkspaceGptWorkers().length,
-            uncompletedCount: sourceRecords.length,
-            truncated: sourceJobs.length > jobs.length || sourceRecords.length > records.length,
-            reason: '',
-        };
-    };
-    const workspaceFingerprint = (snap) => JSON.stringify({
-        readable: !!snap.readable,
-        jobs: snap.jobs || [],
-        records: snap.records || [],
-        workersCount: snap.workersCount || 0,
-        uncompletedCount: snap.uncompletedCount || 0,
-    });
-    const daemonPushWorkspace = async (base, { silent = true, auto = false, force = false } = {}) => {
-        if (!workspaceSyncHostAllowed()) return { ok: false, error: 'not_site' };
-        const snap = readWorkspaceGptSnapshot();
-        const fp = workspaceFingerprint(snap);
-        let prev = null;
-        try { prev = localStorage.getItem(DAEMON_WS_FP_KEY); } catch (e) { }
-        if (!force && prev === fp) return { ok: true, skipped: true, jobs: snap.jobs.length, readable: snap.readable };
-        try {
-            const res = await fetch(`${base}/workspace/snapshot`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    origin: window.location.origin,
-                    page: window.location.pathname,
-                    auto: !!auto,
-                    readable: snap.readable,
-                    jobs: snap.jobs,
-                    records: snap.records,
-                    workersCount: snap.workersCount,
-                    uncompletedCount: snap.uncompletedCount,
-                    truncated: snap.truncated === true,
-                }),
-            });
-            if (!res.ok) throw new Error(`HTTP ${res.status}`);
-            const data = await res.json().catch(() => ({}));
-            try { localStorage.setItem(DAEMON_WS_FP_KEY, fp); } catch (e) { }
-            return {
-                ok: true, jobs: snap.jobs.length, readable: snap.readable,
-                imported: Number(data.imported) || 0, revived: Number(data.revived) || 0,
-            };
-        } catch (e) {
-            if (!silent) NotificationUtils.showError(`工作区同步失败：${(e && e.message) || e}`);
-            return { ok: false, error: String((e && e.message) || e) };
-        }
-    };
-
-    // ---- daemon → 站点：把队列操作应用到 workspace-gpt（语义与站点 workspaceJob store 一致） ----
-    // 全部操作幂等；ack 丢失时 daemon 会重新 claim，重复应用不会产生重复任务。
-    const workspaceRecordFinished = (record) => {
-        const p = record && record.progress;
-        return Boolean(p) && Number(p.finished) >= Number(p.total);
-    };
-    const workspaceLocalTask = (task) => /^(local|personal|personal2)\//.test(String(task || ''));
-    const workspaceAddJob = (jobs, job) => {
-        const index = jobs.findIndex((x) => x && x.task === job.task);
-        if (index < 0) { jobs.push(job); return true; }
-        // 与站点 addWorkspaceJob 一致：只有已完成的旧条目允许被新任务替换
-        if (jobs[index] && jobs[index].finishAt !== undefined) { jobs[index] = job; return true; }
-        return false;
-    };
-    const readWorkspaceGptDataForOps = () => {
-        let raw = null;
-        try { raw = localStorage.getItem(WORKSPACE_GPT_JOBS_KEY); } catch (e) { return null; }
-        if (raw === null) return { workers: [], jobs: [], uncompletedJobs: [] };
-        let data = null;
-        try { data = JSON.parse(raw); } catch (e) { return null; }
-        if (!data || typeof data !== 'object') return null;
-        data.workers = Array.isArray(data.workers) ? data.workers : [];
-        data.jobs = Array.isArray(data.jobs) ? data.jobs : [];
-        data.uncompletedJobs = Array.isArray(data.uncompletedJobs) ? data.uncompletedJobs : [];
-        return data;
-    };
-    const applyWorkspaceOp = (data, op) => {
-        const kind = String((op && op.kind) || '');
-        const task = String((op && op.task) || '');
-        const payload = op && op.payload && typeof op.payload === 'object' ? op.payload : {};
-        const progress = payload.progress && typeof payload.progress === 'object' ? {
-            finished: Number(payload.progress.finished) || 0,
-            error: Number(payload.progress.error) || 0,
-            total: Number(payload.progress.total) || 0,
-        } : null;
-        let changed = false;
-        if (kind === 'retry') {
-            const rec = data.uncompletedJobs.find((x) => x && x.task === task);
-            const description = String(payload.description || (rec && rec.description) || '').slice(0, 300);
-            const job = { task, description, createAt: Date.now() };
-            if (workspaceAddJob(data.jobs, job) && payload.top) {
-                data.jobs = [job].concat(data.jobs.filter((x) => !x || x.task !== task));
-            }
-            const before = data.uncompletedJobs.length;
-            data.uncompletedJobs = data.uncompletedJobs.filter((x) => !x || x.task !== task);
-            changed = before !== data.uncompletedJobs.length || data.jobs.some((x) => x && x.task === task);
-            return changed;
-        }
-        if (kind === 'retry-all') {
-            const keep = [];
-            const wanted = Array.isArray(payload.tasks)
-                ? new Set(payload.tasks.map((x) => String(x == null ? '' : x)).filter(Boolean))
-                : null;
-            const added = [];
-            for (const rec of data.uncompletedJobs) {
-                if (!rec || typeof rec !== 'object' || !rec.task) { keep.push(rec); continue; }
-                if (workspaceRecordFinished(rec) || workspaceLocalTask(rec.task)) { keep.push(rec); continue; }
-                if (wanted && !wanted.has(String(rec.task))) { keep.push(rec); continue; }
-                workspaceAddJob(data.jobs, { task: rec.task, description: rec.description || '', createAt: Date.now() });
-                added.push(String(rec.task));
-                changed = true;
-            }
-            data.uncompletedJobs = keep;
-            // 置顶重试：把本次重试的任务整体挪到队首（保持相互顺序）
-            if (payload.top && added.length > 0) {
-                const set = new Set(added);
-                const head = data.jobs.filter((x) => x && set.has(String(x.task)));
-                if (head.length > 0) {
-                    const rest = data.jobs.filter((x) => !x || !set.has(String(x.task)));
-                    data.jobs = head.concat(rest);
-                }
-            }
-            return changed;
-        }
-        if (kind === 'reorder') {
-            const tasks = Array.isArray(payload.tasks)
-                ? payload.tasks.map((x) => String(x == null ? '' : x)).filter(Boolean)
-                : [];
-            if (tasks.length === 0) return false;
-            const byTask = new Map();
-            for (const job of data.jobs) if (job && job.task) byTask.set(String(job.task), job);
-            const next = [];
-            const seen = new Set();
-            for (const t of tasks) {
-                const job = byTask.get(t);
-                if (!job || seen.has(t)) continue;
-                seen.add(t);
-                next.push(job);
-            }
-            // 不在提交列表里的任务保持原相对顺序，排在后面
-            for (const job of data.jobs) {
-                const t = job && job.task ? String(job.task) : '';
-                if (!t || seen.has(t)) continue;
-                seen.add(t);
-                next.push(job);
-            }
-            if (next.length === 0) return false;
-            const before = data.jobs.map((x) => (x && x.task) || '').join('|');
-            const after = next.map((x) => (x && x.task) || '').join('|');
-            if (before === after) return false;
-            data.jobs = next;
-            return true;
-        }
-        if (kind === 'clear-queue' || kind === 'clear-records') {
-            const tasks = new Set((Array.isArray(payload.tasks) ? payload.tasks : [])
-                .map((x) => String(x == null ? '' : x)).filter(Boolean));
-            if (tasks.size === 0) return false;
-            const jobBefore = data.jobs.length;
-            data.jobs = data.jobs.filter((x) => !x || !tasks.has(String(x.task)));
-            const recBefore = data.uncompletedJobs.length;
-            data.uncompletedJobs = data.uncompletedJobs.filter((x) => !x || !tasks.has(String(x.task)));
-            return jobBefore !== data.jobs.length || recBefore !== data.uncompletedJobs.length;
-        }
-        if (kind === 'move') {
-            const index = data.jobs.findIndex((x) => x && x.task === task);
-            if (index < 0) return false;
-            const direction = String(payload.direction || '');
-            if (direction === 'top' && index > 0) {
-                const [job] = data.jobs.splice(index, 1);
-                data.jobs.unshift(job);
-                return true;
-            }
-            if (direction === 'bottom' && index < data.jobs.length - 1) {
-                const [job] = data.jobs.splice(index, 1);
-                data.jobs.push(job);
-                return true;
-            }
-            if (direction === 'up' && index > 0) {
-                [data.jobs[index - 1], data.jobs[index]] = [data.jobs[index], data.jobs[index - 1]];
-                return true;
-            }
-            if (direction === 'down' && index < data.jobs.length - 1) {
-                [data.jobs[index + 1], data.jobs[index]] = [data.jobs[index], data.jobs[index + 1]];
-                return true;
-            }
-            return false;
-        }
-        if (kind === 'delete') {
-            const before = data.jobs.length;
-            data.jobs = data.jobs.filter((x) => !x || x.task !== task);
-            changed = before !== data.jobs.length;
-            if (payload.scope === 'all') {
-                const recBefore = data.uncompletedJobs.length;
-                data.uncompletedJobs = data.uncompletedJobs.filter((x) => !x || x.task !== task);
-                changed = changed || recBefore !== data.uncompletedJobs.length;
-            }
-            return changed;
-        }
-        if (kind === 'clear-done') {
-            const jobBefore = data.jobs.length;
-            data.jobs = data.jobs.filter((x) => !x || !(Number(x.finishAt) > 0 || workspaceRecordFinished(x)));
-            const recBefore = data.uncompletedJobs.length;
-            data.uncompletedJobs = data.uncompletedJobs.filter((x) => !x || !workspaceRecordFinished(x));
-            return jobBefore !== data.jobs.length || recBefore !== data.uncompletedJobs.length;
-        }
-        if (kind === 'complete') {
-            const jobBefore = data.jobs.length;
-            data.jobs = data.jobs.filter((x) => !x || x.task !== task);
-            changed = jobBefore !== data.jobs.length;
-            const existing = data.uncompletedJobs.find((x) => x && x.task === task);
-            const rec = {
-                task,
-                description: String(payload.description != null ? payload.description : (existing && existing.description) || '').slice(0, 300),
-                createAt: Number(existing && existing.createAt) || Date.now(),
-                progress: progress || { finished: 0, error: 0, total: 0 },
-            };
-            // 只有成功完成才写 finishAt；失败记录保持“未完成”，站点「重试未完成」才会再次拾取
-            if (payload.state === 'done') rec.finishAt = Number(payload.finishAt) || Date.now();
-            data.uncompletedJobs = data.uncompletedJobs.filter((x) => !x || x.task !== task);
-            data.uncompletedJobs.push(rec);
-            return true;
-        }
-        if (kind === 'progress') {
-            const job = data.jobs.find((x) => x && x.task === task);
-            if (job) {
-                if (progress) job.progress = progress;
-                if (payload.description) job.description = String(payload.description).slice(0, 300);
-                return true;
-            }
-            const rec = data.uncompletedJobs.find((x) => x && x.task === task);
-            if (rec && progress) { rec.progress = progress; return true; }
-            return false;
-        }
-        return false;
-    };
-    const daemonApplyWorkspaceOps = async (base, limit = 50) => {
-        if (!workspaceSyncHostAllowed()) return { ok: false, error: 'not_site', skipped: true };
-        let claim = null;
-        try {
-            const res = await fetch(`${base}/workspace/ops/claim`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ claimId: `tm-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`, limit }),
-            });
-            if (!res.ok) return { ok: false, error: `claim HTTP ${res.status}` };
-            claim = await res.json().catch(() => null);
-        } catch (e) {
-            return { ok: false, error: String((e && e.message) || e) };
-        }
-        const claimId = String((claim && claim.claimId) || '');
-        const ops = claim && Array.isArray(claim.ops) ? claim.ops : [];
-        if (!claimId || ops.length === 0) return { ok: true, applied: 0, failed: 0, ops: 0 };
-        const data = readWorkspaceGptDataForOps();
-        const results = [];
-        let changed = false;
-        if (!data) {
-            ops.forEach((op) => results.push({ id: op.id, ok: false, error: 'workspace-gpt 不可读' }));
-        } else {
-            for (const op of ops) {
-                try {
-                    if (applyWorkspaceOp(data, op)) changed = true;
-                    results.push({ id: op.id, ok: true });
-                } catch (e) {
-                    results.push({ id: op.id, ok: false, error: String((e && e.message) || e).slice(0, 300) });
-                }
-            }
-            if (changed) {
-                try {
-                    await StorageUtils._setData(WORKSPACE_GPT_JOBS_KEY, data);
-                } catch (e) {
-                    const err = '写入 workspace-gpt 失败：' + String((e && e.message) || e).slice(0, 200);
-                    results.forEach((r) => { r.ok = false; r.error = err; });
-                }
-            }
-        }
-        try {
-            await fetch(`${base}/workspace/ops/ack`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ claimId, results }),
-            });
-        } catch (e) {
-            // ack 丢失：60s 租约到期后 daemon 会重新 claim，操作幂等，安全重放
-            return { ok: false, error: 'ack 失败：' + String((e && e.message) || e), applied: results.filter((r) => r.ok).length, failed: results.filter((r) => !r.ok).length };
-        }
-        // 写回成功后强制推一次快照，让 daemon 立即拿到规范状态（不依赖指纹）
-        if (changed) await daemonPushWorkspace(base, { silent: true, auto: true, force: true });
-        return { ok: true, applied: results.filter((r) => r.ok).length, failed: results.filter((r) => !r.ok).length, ops: ops.length };
-    };
-
+    // 端点池与站点工作区任务都不再由油猴上行：daemon 端点远多于站点侧，
+    // 整表覆盖只会丢配置；任务统一走「加入 Daemon 队列」直投，不再镜像站点队列。
+    // 站点域才启用 Addon 抓取桥（本机 mock 也放行，方便 e2e）。
+    const daemonSiteHostAllowed = () => ['n.novelia.cc', '127.0.0.1', 'localhost'].includes(location.hostname);
     // ---- daemon → 浏览器：addon 抓取通道（只搬运请求与响应，不解析任何站点页面） ----
     const pageGlobal = () => { try { return typeof unsafeWindow !== 'undefined' ? unsafeWindow : window; } catch (e) { return window; } };
     const bytesToBase64 = (input) => {
@@ -2694,28 +2363,25 @@
         };
     };
 
-    // 共用推送：四个入口各有明确意图，别再让调用点自己拼 silent/auto/skipWorkspace/withWorkers。
-    //   manual               面板「Daemon 连接」：凭据 + 翻译器清单 + 工作区快照，带成功/失败通知
-    //   auto                 指纹变化触发的自动同步：只刷 token，跳过工作区（由 tick 单独判脏）
-    //   console-credentials  控制台「从站点同步」/ 401 自愈：只刷 token（与 auto 同样的载荷，语义不同）
-    //   console-workers      控制台端点池「从站点导入翻译器」：连带清单，整表覆盖 daemon 端点池
-    // withWorkers=false 时 body **省略 workers**（别传空数组——daemon 会当整表清空）。
-    // 通知一律由调用方按意图决定（这里 silent 的入口不弹 toast）。
-    const DAEMON_PUSH_INTENTS = {
-        manual: { silent: false, auto: false, skipWorkspace: false, withWorkers: true },
-        auto: { silent: true, auto: true, skipWorkspace: true, withWorkers: false },
-        'console-credentials': { silent: true, auto: true, skipWorkspace: true, withWorkers: false },
-        'console-workers': { silent: true, auto: true, skipWorkspace: true, withWorkers: true },
+    // 只推凭据（token + origin）：端点池只在控制台维护，任务只走「加入 Daemon 队列」。
+    // 手动点「Daemon 连接」、自动指纹、控制台「从站点同步」都走这里，一律不带 workers，
+    // 也不推工作区快照——避免旧清单整表覆盖端点池、任务队列双向打架。
+    let daemonSyncInFlight = null;
+    const daemonPushCredentials = async (cfg, { intent }) => {
+        if (daemonSyncInFlight) return daemonSyncInFlight;
+        if (intent === 'auto' && getModuleSetting(cfg, '自动同步') === false) return;
+        daemonSyncInFlight = sendDaemonCredentials(cfg, intent);
+        try { return await daemonSyncInFlight; }
+        finally { daemonSyncInFlight = null; }
     };
-    const daemonPushCredentials = async (cfg, { intent } = {}) => {
-        // 未知/缺失 intent 绝不回落到 manual：那是「整表覆盖端点池」的最重语义，且默认静默。
-        // 宁可失败让人看见，也别让一处笔误（或按旧文档传 withWorkers 布尔）把用户的端点池覆盖回站点旧清单。
-        const mode = DAEMON_PUSH_INTENTS[intent];
-        if (!mode) {
-            console.warn('[daemon] daemonPushCredentials 收到未知 intent（只接受 manual / auto / console-credentials / console-workers）：', intent);
-            return { ok: false, error: 'bad_intent' };
-        }
-        const { silent, auto, skipWorkspace, withWorkers } = mode;
+
+    const sendDaemonCredentials = async (cfg, intent) => {
+        const silent = intent === 'auto';
+        const token = daemonReadToken();
+        const fp = daemonFingerprint(token);
+        let prev = null;
+        try { prev = localStorage.getItem(DAEMON_FP_KEY); } catch (e) { }
+        if (silent && (!token || prev === fp)) return;
         const base = (getModuleSetting(cfg, 'Daemon 地址') || '').trim().replace(/\/$/, '');
         if (!base) {
             daemonSetStatus(cfg, '未配置');
@@ -2729,31 +2395,26 @@
             if (!silent) NotificationUtils.showError(`daemon 不可达（${base}）：是否在跑？node daemon/index.mjs serve${daemonLnaHint(new TypeError())}`);
             return { ok: false, error: 'offline' };
         }
-        const token = daemonReadToken();
         if (!token) {
-            // 工作区快照不依赖登录态：能读就推，读不到再报凭据问题
-            const workspace = await daemonPushWorkspace(base, { silent: true, auto, force: !auto });
             daemonSetStatus(cfg, `在线 ${ping.version || ''} · 未同步（读不到站内凭据，请先登录）`);
             if (!silent) NotificationUtils.showError('读不到站点凭据（web-kit:session:v1 / auth-v2 / auth）：请先在站点登录');
-            return { ok: false, error: 'no_token', workspace };
+            return { ok: false, error: 'no_token' };
         }
-        const workers = withWorkers ? readWorkspaceGptWorkers() : [];
         try {
             const res = await fetch(`${base}/auth`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ token, ...(withWorkers ? { workers } : {}), origin: window.location.origin, auto: !!auto }),
+                body: JSON.stringify({ token, origin: window.location.origin, auto: intent !== 'manual' }),
             });
             if (!res.ok) throw new Error(`HTTP ${res.status}`);
-            const fp = daemonFingerprint(token);
+            const result = await res.json();
+            if (result?.ok !== true) throw new Error(result?.error || 'Daemon 未确认同步');
             try { localStorage.setItem(DAEMON_FP_KEY, fp); } catch (e) { }
-            // 手动推送 = 凭据 + 工作区快照一起推；自动链路由 daemonAutoSync 按各自指纹决定
-            const ws = skipWorkspace ? null : await daemonPushWorkspace(base, { silent: true, auto, force: !auto });
-            const wsTail = ws && ws.ok ? (ws.readable ? ` · 工作区 ${ws.jobs} 个任务` : ' · 工作区不可读') : '';
-            const credTail = withWorkers ? `凭据 + ${workers.length} 个翻译器` : '凭据（翻译器清单未推送，需手动同步）';
-            daemonSetStatus(cfg, `在线 ${ping.version || ''} · 已同步 ${new Date().toLocaleString()}${wsTail}`);
-            if (!silent) NotificationUtils.showSuccess(`已同步到 Daemon（${ping.version || 'daemon'}）：${credTail}${wsTail}`);
-            return { ok: true, version: ping.version || '', workers: workers.length, withWorkers, fingerprint: fp, workspace: ws };
+            daemonSetStatus(cfg, `在线 ${ping.version || ''} · 已同步 ${new Date().toLocaleString()}（仅凭据）`);
+            if (intent === 'manual') NotificationUtils.showSuccess(`已同步凭据到 Daemon（${ping.version || 'daemon'}）`);
+            else if (intent === 'console-credentials') NotificationUtils.showSuccess(`已按控制台请求同步凭据（${ping.version || 'daemon'}）`);
+            else if (prev !== null) NotificationUtils.showSuccess('凭据已自动更新到 Daemon');
+            return { ok: true, version: ping.version || '', fingerprint: fp };
         } catch (e) {
             if (!silent) NotificationUtils.showError(`同步失败：${(e && e.message) || e}（daemon 是否在跑？node daemon/index.mjs serve${daemonLnaHint(e)}）`);
             return { ok: false, error: String((e && e.message) || e) };
@@ -10039,8 +9700,8 @@
             }, 10);
         }
 
-        // 「Daemon 连接」行尾角标：探测 {base}/ping，5s 节流（本机回环、免凭据，代价可忽略）
-        // 同一 tick 顺带做「凭据自动同步」：自动同步开 + 在线 +（指纹变化 或 控制台请求了同步）才推送
+        // 「Daemon 连接」行尾角标：探测 {base}/ping，5s 节流（本机回环、免凭据，代价可忽略）。
+        // 只做凭据同步：端点池与任务队列都不再随站点状态上行。
         refreshDaemonGlance(force) {
             const el = this.daemonGlanceEl;
             if (!el) return;
@@ -10060,10 +9721,9 @@
                 if (this.daemonGlanceEl !== el) return;
                 if (ping && ping.ok) {
                     el.textContent = '|在线|';
-                    const ops = Number(ping.pendingWorkspaceOps) || 0;
                     const bridge = ping.browserBridgeActive ? '活跃' : '空闲';
                     const wsRun = ping.workspaceRunning === true;
-                    el.title = `Daemon 在线${ping.version ? ' ' + ping.version : ''} · 待写回 ${ops} · 抓取桥 ${bridge}${wsRun ? ' · 工作区运行中' : ''}`;
+                    el.title = `Daemon 在线${ping.version ? ' ' + ping.version : ''} · 抓取桥 ${bridge}${wsRun ? ' · 工作区运行中' : ''}${ping.pendingAuth ? ' · 等待站点推送凭据' : ''}`;
                     // 站内工作区页看不到 daemon 工作区是否在跑：同一批任务双开会双写，进工作区页时提醒一次
                     if (wsRun && /^\/workspace\//.test(window.location.pathname) && !this._wsRunWarned) {
                         this._wsRunWarned = true;
@@ -10073,12 +9733,7 @@
                     el.classList.remove('has');
                     this.daemonReportBridgeHello(base);
                     if (ping.browserBridgeActive) this.daemonBridgeEnsure(base);
-                    this.daemonAutoSync(mod, {
-                        force: ping.pendingAuth === true,
-                        forceWorkers: ping.pendingAuthWorkers === true,
-                        forceWorkspace: ping.pendingWorkspace === true,
-                        pendingOps: ops,
-                    });
+                    this.daemonAutoSync(mod, { intent: ping.pendingAuth ? 'console-credentials' : 'auto' });
                 } else {
                     el.textContent = '|离线|';
                     el.title = `Daemon 离线（${base}）`;
@@ -10092,74 +9747,16 @@
             }).catch(() => { });
         }
 
-        // 同步：凭据与工作区快照各用各的指纹（token 刷新 / 站点队列或进度变化都只推对应那一份）；
-        // force（pendingAuth）与 forceWorkspace（pendingWorkspace）是控制台按钮，绕过去重并给可见提示。
-        // forceWorkers（pendingAuthWorkers）才连带翻译器清单：凭据自愈（401、「重新同步凭据」）只刷 token，
-        // 否则 daemon 端点池会被站点侧旧清单整表覆盖（设置页改过的端点/模型看着像「保存不上」）。
+        // 凭据同步：自动同步开 + 在线 +（token/origin 指纹变化 或 控制台请求了同步）才推送。
+        // 只推 token：端点池、任务条目都不再由页面同步（端点池在控制台维护，任务走「加入 Daemon 队列」）。
         // 「自动同步」关闭时只响应控制台的显式请求。
-        async daemonAutoSync(mod, { force = false, forceWorkers = false, forceWorkspace = false, pendingOps = 0 } = {}) {
-            if (!mod || this._daemonSyncBusy) return;
-            const autoEnabled = getModuleSetting(mod, '自动同步') !== false;
-            if (!autoEnabled && !force && !forceWorkspace && !pendingOps) return;
-            const base = (getModuleSetting(mod, 'Daemon 地址') || '').trim().replace(/\/$/, '');
-            if (!base) return;
-            this._daemonSyncBusy = true;
-            try {
-                const wsHostOk = workspaceSyncHostAllowed();
-                // 先把 daemon 队列操作写回站点（重试/排序/完成状态），再按写回后的规范状态推快照
-                let opsResult = null;
-                if (wsHostOk && pendingOps > 0 && (autoEnabled || forceWorkspace || force)) {
-                    opsResult = await daemonApplyWorkspaceOps(base);
-                    if (opsResult && opsResult.failed > 0) {
-                        console.warn('[daemon] 工作区写回部分失败：', opsResult.failed);
-                    }
-                }
-                const token = daemonReadToken();
-                const fp = daemonFingerprint(token);
-                let prev = null;
-                try { prev = localStorage.getItem(DAEMON_FP_KEY); } catch (e) { }
-                const authDirty = Boolean(token) && (force || prev !== fp);
-                const wsSnap = wsHostOk ? readWorkspaceGptSnapshot() : null;
-                const wsFp = wsSnap ? workspaceFingerprint(wsSnap) : '';
-                let wsPrev = null;
-                try { wsPrev = localStorage.getItem(DAEMON_WS_FP_KEY); } catch (e) { }
-                const wsDirty = wsHostOk && (forceWorkspace || (autoEnabled && wsPrev !== wsFp));
-                if (!authDirty && !wsDirty) return;
-                let r = null;
-                if (authDirty) {
-                    // 意图由 daemon 的请求标志决定：pendingAuthWorkers 才是「导入翻译器」，其余一律只刷 token
-                    // （避免 token 刷新 / 401 自愈把 daemon 设置页里改过的端点池覆盖回站点版本）。
-                    const intent = force
-                        ? (forceWorkers ? 'console-workers' : 'console-credentials')
-                        : 'auto';
-                    r = await daemonPushCredentials(mod, { intent });
-                }
-                let wr = null;
-                if (wsDirty && (!authDirty || (r && r.ok))) {
-                    wr = await daemonPushWorkspace(base, { silent: true, auto: true, force: wsDirty });
-                }
-                if (force && r && r.ok) {
-                    const tail = r.withWorkers ? ` · ${r.workers} 个翻译器` : '（仅凭据）';
-                    NotificationUtils.showSuccess(`已按控制台请求同步凭据（${r.version || 'daemon'}${tail}）`);
-                } else if (force && authDirty && (!r || !r.ok)) {
-                    NotificationUtils.showError(`同步失败：${(r && r.error) || '未知错误'}`);
-                }
-                if (forceWorkspace && wr && wr.ok) {
-                    NotificationUtils.showSuccess(`已按控制台请求同步 GPT 工作区（${wr.jobs} 个任务${wr.readable ? '' : '，站点队列不可读'}）`);
-                } else if (forceWorkspace && (!wr || !wr.ok)) {
-                    NotificationUtils.showError(`工作区同步失败：${(wr && wr.error) || '未知错误'}`);
-                }
-                if (!force && !forceWorkspace && prev !== null && authDirty && r && r.ok) {
-                    NotificationUtils.showSuccess('凭据已自动更新到 Daemon');
-                }
-            } finally {
-                this._daemonSyncBusy = false;
-            }
+        async daemonAutoSync(mod, { intent = 'auto' } = {}) {
+            if (mod) return daemonPushCredentials(mod, { intent });
         }
 
         // 向 daemon 汇报当前浏览器的 Addon 可用性（45s 节流；扩展稍后加载时由 auto-novel-addon-ready 立即重报）
         async daemonReportBridgeHello(base) {
-            if (!workspaceSyncHostAllowed()) return;
+            if (!daemonSiteHostAllowed()) return;
             const now = Date.now();
             if (!this._daemonHelloHooked) {
                 this._daemonHelloHooked = true;

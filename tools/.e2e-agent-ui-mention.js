@@ -79,6 +79,17 @@ try {
   const beforeCount = AGENT.messages.length;
   await sleep(600);
   check('/help 不产生模型消息', AGENT.messages.length === beforeCount);
+
+  // 6) /compact：本地命令；历史太短时给出原因且不发模型
+  input.focus();
+  document.execCommand('insertText', false, '/compact');
+  document.getElementById('agent-send').click();
+  const compactLine = await waitFor(() => [...document.querySelectorAll('#agent-log .msg.system')]
+    .find((x) => x.textContent.includes('未压缩：') && x.textContent.includes('历史太短')) ? true : null, 5000);
+  check('/compact 本地回显未压缩原因', !!compactLine);
+  const beforeCompact = AGENT.messages.length;
+  await sleep(600);
+  check('/compact 不产生模型消息', AGENT.messages.length === beforeCompact);
 } catch (e) {
   out.errors.push(String((e && e.message) || e));
 }

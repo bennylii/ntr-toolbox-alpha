@@ -45,11 +45,15 @@ daemon/work/
 daemon/skills-user/   # 用户技能根（面板可编辑 / agent 沙箱可写；内置技能在 repo 根 skills/，入库）
 daemon/.tmp-ws-root/
 daemon/.serve-port
+daemon/daemon.db*
 daemon/*.serve.lock
 daemon/*.serve.lock.stale-*
+daemon/.acp-runtime/
 daemon/uploads/
 daemon/.tmp-*/
 daemon/exports/
+# 工作区任务日志（磁盘 NDJSON，按任务 sha1 命名；保留 7 天后自动清理）
+daemon/logs/
 
 # 会话本地状态（ZCode）
 .zcode/

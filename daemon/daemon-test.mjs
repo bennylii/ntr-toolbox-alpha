@@ -10,8 +10,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const MOCK = process.env.MOCK_ORIGIN || 'http://127.0.0.1:8790';
 const here = path.dirname(fileURLToPath(import.meta.url));
-const TEST_DB = path.join(here, '.test.db');
-for (const suffix of ['', '-wal', '-shm']) { try { fs.unlinkSync(TEST_DB + suffix); } catch { } }
+// 并行会话曾共用 .test.db，互相清空进度、留下书锁。每轮只操作自己的目录。
+const TEST_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'ntr-daemon-test-'));
+const TEST_DB = path.join(TEST_ROOT, 'test.db');
 
 const imp = (name) => import(pathToFileURL(path.join(here, name)).href);
 const { Store } = await imp('store.mjs');
@@ -28,7 +29,7 @@ const { createWriteTools } = await imp('agent-tools-write.mjs');
 const { createSkillCatalog } = await imp('agent-skills.mjs');
 const { createAgentEvents } = await imp('agent-events.mjs');
 const { createJobQueue } = await imp('job-queue.mjs');
-const { WorkspaceRunner } = await imp('workspace-runner.mjs');
+const { WorkspaceRunner, TOMBSTONE_MARKER } = await imp('workspace-runner.mjs');
 const { parseLgGlossary, planImport, applyImport, toLgGlossary } = await imp('glossary-io.mjs');
 const { collectChapters, buildSourceExport, manifestOf, splitResultLines, verifyImport, createLgImportRunner, createLgReadbackRunner } = await imp('lg-align.mjs');
 const { parseEpub, prepareEpubImport } = await imp('epub-import.mjs');
@@ -225,6 +226,21 @@ await t('config.translate 生效（控制台保存路径）：不给运行选项
 });
 
 console.log('== 调度器（P1：全局并发门 / key 池 / 限流 / 用量） ==');
+await t('非 Responses 强开流零派发，服务端意外返回 SSE 只派发一次', async () => {
+  let n = 0;
+  const sch = new LlmScheduler({ options: { transportRetries: 2, maxCooldownMs: 1, cooldownSteps: [1] }, fetchImpl: async () => {
+    n++;
+    return new Response('data: {"choices":[{"delta":{"content":"半"}}]}\n\n', { headers: { 'content-type': 'text/event-stream' } });
+  } });
+  for (const id of ['openai', 'anthropic', 'google-native']) {
+    sch.setWorkers([{ id, endpoint: 'http://localhost', profile: { id }, request: { extraBodyEnable: true, extraBody: { stream: true } } }]);
+    assert.equal((await sch.call([])).ok, false);
+    assert.equal(n, 0);
+  }
+  sch.setWorkers([{ id: 'a', endpoint: 'http://localhost' }]);
+  assert.equal((await sch.call([])).errorCode, 'protocol_mismatch');
+  assert.equal(n, 1);
+});
 const quiet = { log: () => { }, error: () => { } };
 const mkW = (id, key, extra = '') => ({ id, model: 'mock-glossary-1', endpoint: `${MOCK}/v1${extra}`, key });
 const mockStats = () => fetch(`${MOCK}/__stats`).then((r) => r.json());
@@ -234,7 +250,179 @@ const resetMock = () => fetch(`${MOCK}/v1/chat/completions?reset=1`, {
   body: JSON.stringify({ model: 'x', messages: [{ role: 'user', content: 'reset' }] }),
 });
 const HELLO = [{ role: 'user', content: 'hello' }];
+const fakeAnswer = () => Response.json({ choices: [{ message: { content: 'ok' } }], usage: { prompt_tokens: 10, completion_tokens: 1 } });
+const flushCalls = () => new Promise(resolve => setImmediate(resolve));
+for (const limit of [1, 2, 0]) await t(`单端点上限 ${limit}，逐次释放只补一个`, async () => {
+  const active = [], counts = [];
+  const sch = new LlmScheduler({ options: { maxInFlight: 5, workers: [{ ...mkW('a'), threshold: { concurrencyLimit: limit } }] },
+    fetchImpl: () => new Promise(resolve => active.push(() => resolve(fakeAnswer()))) });
+  const calls = Array.from({ length: 5 }, () => sch.call(HELLO));
+  for (let i = 0; i < 5; i++) {
+    await flushCalls();
+    counts.push(active.length);
+    active.shift()();
+  }
+  await Promise.all(calls);
+  assert.deepEqual(counts, [5,4,3,2,1].map(n => Math.min(limit || 5, n)));
+  assert.equal(sch.stats().inFlightNow, 0);
+  assert.equal(sch._waiters.length, 0);
+});
+await t('自动档在途 4 降 2 后等空位再补，回升及热更新不超发', async () => {
+  const active = [], sent = [];
+  const worker = limit => ({ ...mkW('a'), threshold: { concurrencyLimit: limit } });
+  const sch = new LlmScheduler({ options: { maxInFlight: 0, autoRampEvery: 3, transportRetries: 0,
+    cooldownSteps: [0], maxCooldownMs: 0, workers: [worker(0)] },
+    fetchImpl: (_, init) => new Promise(resolve => {
+      sent.push(JSON.parse(init.body).messages[0].content);
+      active.push(resolve);
+    }) });
+  const calls = Array.from({ length: 10 }, (_, i) => sch.call([{ role: 'user', content: String(i) }], { workerId: 'a' }));
+  const release = async (response = fakeAnswer()) => { active.shift()(response); await flushCalls(); };
+  const counts = () => [sch.stats().maxInFlight, active.length, sch.stats().waiting];
+  assert.deepEqual(counts(), [4,4,6]);
+  await release(new Response('', { status: 429 }));
+  assert.deepEqual(counts(), [2,3,6]);
+  await release();
+  assert.deepEqual(counts(), [2,2,6]);
+  await release();
+  assert.deepEqual(counts(), [2,2,5]);
+  await release();
+  assert.deepEqual(counts(), [3,3,3]);
+  sch.setWorkers([worker(1)]);
+  await release();
+  await release();
+  assert.deepEqual(counts(), [3,1,3]);
+  sch.setOptions({ maxInFlight: 2 });
+  sch.setWorkers([worker(5)]);
+  assert.deepEqual(counts(), [2,2,2]);
+  sch.setOptions({ maxInFlight: 1 });
+  await release();
+  assert.deepEqual(counts(), [1,1,2]);
+  while (active.length) await release();
+  assert.equal((await Promise.all(calls)).filter(r => r.ok).length, 9);
+  assert.equal(sent.join(''), '0123456789');
+  assert.deepEqual(counts(), [1,0,0]);
+  assert.equal(sch.stats().inFlightNow, 0);
+});
+await t('许可等待期间不积攒 RPM 配额，按真实发送间隔限速', async () => {
+  const times = [];
+  const sch = new LlmScheduler({ options: { maxInFlight: 1, workers: [mkW('a'), { ...mkW('b'), threshold: { rpmLimit: 300 } }] },
+    fetchImpl: async () => { times.push(Date.now()); if (times.length === 1) await new Promise(r => setTimeout(r, 520)); return fakeAnswer(); } });
+  await Promise.all(['a','b','b','b'].map(workerId => sch.call(HELLO, { workerId })));
+  assert.ok(times[2] - times[1] >= 200 && times[3] - times[2] >= 200, JSON.stringify(times.map(t => t - times[0])));
+});
+await t('模拟时钟，慢 OAuth 准备、401 重发及探测都按全局实际派发限速', async () => {
+  const now = Date.now;
+  let clock = 0, refresh = 0;
+  const times = [];
+  const oauth = { id: 'oauth', profile: { id: 'openai-responses' }, authType: 'oauth', endpoint: 'https://api.openai.com/v1' };
+  const sch = new LlmScheduler({ options: { workers: [oauth], rpm: 300 }, chatgptOAuth: {
+    async getAccessToken({ forceRefresh }) { if (forceRefresh) refresh++; else clock = 520; return 'fake'; },
+  }, fetchImpl: async () => {
+    times.push(clock);
+    if (times.length === 1) return new Response('', { status: 401 });
+    if (times.length === 2) return new Response('data: {"type":"response.completed","response":{"output_text":"ok"}}\n\n');
+    return fakeAnswer();
+  } });
+  try {
+    Date.now = () => clock;
+    const p = sch.call(HELLO);
+    await flushCalls();
+    for (const n of [719,720]) { clock = n; sch._drain(); await flushCalls(); }
+    assert.equal((await p).ok, true);
+    const test = sch.testWorker(mkW('probe'), HELLO);
+    for (const n of [919,920]) { clock = n; sch._drain(); await flushCalls(); }
+    assert.equal((await test).ok, true);
+    assert.deepEqual([refresh, ...times], [1,520,720,920]);
+  } finally { Date.now = now; }
+});
+await t('OAuth 准备失败只取一次，取消和移除后的迟到结果不派发', async () => {
+  for (const condition of ['reject', 'abort', 'remove']) {
+    let prepared = 0, posted = 0, release;
+    const token = new Promise(resolve => { release = resolve; });
+    const ctrl = new AbortController();
+    const worker = { id: 'w', profile: { id: 'openai-responses' }, authType: 'oauth' };
+    const sch = new LlmScheduler({ options: { workers: [worker] }, chatgptOAuth: {
+      async getAccessToken() { prepared++; if (condition === 'reject') throw Error('模拟无法准备'); return token; },
+    }, fetchImpl: async () => { posted++; return fakeAnswer(); } });
+    const result = sch.call(HELLO, { signal: ctrl.signal, workerId: worker.id });
+    if (condition === 'abort') ctrl.abort();
+    if (condition === 'remove') sch.setWorkers([]);
+    release('fake');
+    assert.equal((await result).ok, false);
+    await flushCalls();
+    assert.deepEqual([prepared, posted, sch.stats().inFlightNow, sch.stats().waiting], [1,0,0,0]);
+  }
+});
+await t('模拟时钟，端点限速在延迟唤醒后重算，取消不预占下一次派发', async () => {
+  const now = Date.now, times = [];
+  let clock = 0;
+  const worker = { ...mkW('B'), threshold: { rpmLimit: 300 } };
+  const sch = new LlmScheduler({ options: { workers: [worker], maxInFlight: 4 },
+    fetchImpl: async () => { times.push(clock); return fakeAnswer(); } });
+  const ctrl = new AbortController();
+  try {
+    Date.now = () => clock;
+    const pending = [sch.call(HELLO), sch.call(HELLO, { signal: ctrl.signal }), sch.call(HELLO), sch.call(HELLO)];
+    ctrl.abort();
+    for (const t of [670, 869, 870]) { clock = t; sch._drain(); await flushCalls(); }
+    assert.deepEqual(times, [0,670,870]);
+    assert.deepEqual((await Promise.all(pending)).map(r => r.ok), [true,false,true,true]);
+  } finally { Date.now = now; }
+});
+await t('在途取消等传输真正结束，排队取消和热移除不派发', async () => {
+  const hold = [], ctrl = new AbortController(), queued = new AbortController();
+  const sch = new LlmScheduler({ options: { workers: [mkW('a'), mkW('b')] }, fetchImpl: () => new Promise(r => hold.push(r)) });
+  const p = sch.call(HELLO, { workerId: 'a', signal: ctrl.signal });
+  await flushCalls();
+  const pending = sch.call(HELLO, { workerId: 'b' });
+  const cancel = sch.call(HELLO, { workerId: 'a', signal: queued.signal });
+  await flushCalls();
+  ctrl.abort(); queued.abort();
+  await flushCalls();
+  sch.setWorkers([mkW('a')]);
+  for (const r of hold) r(fakeAnswer());
+  const results = await Promise.all([p, pending, cancel]);
+  assert.equal(hold.length, 1);
+  assert.ok(results.every(r => !r.ok));
+  assert.equal(sch.stats().inFlightNow, 0);
+});
+await t('Agent 与术语共用端点时按用途选择预算并独立取回用量', async () => {
+  const budgets = [];
+  const sch = new LlmScheduler({ options: { isAgent: true, maxInFlight: 5, workers: [{ ...mkW('w'), threshold: { outputTokenLimit: 4096 }, agent: { maxOutputTokens: 128 } }] },
+    fetchImpl: async (_, init) => { budgets.push(JSON.parse(init.body).max_tokens); return fakeAnswer(); } });
+  const llm = (await imp('agent-llm.mjs')).createAgentLlm({ scheduler: sch });
+  const replies = await Promise.all(['extract','verify','agent','summary','title'].map((purpose, i) => i < 2
+    ? sch.call(HELLO, { purpose, usageKey: 'run:x' }) : llm.chat({ messages: HELLO, purpose })));
+  assert.deepEqual(budgets, [4096,4096,128,128,128]);
+  assert.deepEqual(replies.slice(2).map(r => r.usage.requests), [1,1,1]);
+  assert.equal(sch.takeUsage('run:x').requests, 2);
+  assert.equal(sch.takeUsage().requests, 0);
+  sch.setWorkers([{ ...mkW('w'), threshold: { outputTokenLimit: 2048 }, agent: { maxOutputTokens: 0 } }]);
+  await llm.chat({ messages: HELLO });
+  sch.setOptions({ maxTokens: 512 });
+  sch.setWorkers([mkW('w')]);
+  await llm.chat({ messages: HELLO, purpose: 'title' });
+  assert.deepEqual(budgets.slice(-2), [2048,512]);
+});
 
+await t('调度器：模拟服务重置统计后，上一轮慢请求结束不影响本轮计数', async () => {
+  const model = `slow-${RUN}`;
+  const previous = fetch(`${MOCK}/v1/chat/completions?slow=350&fail=thinkbudget`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model, messages: HELLO, max_tokens: 10 }),
+  });
+  try {
+    const deadline = Date.now() + 3000;
+    while ((await mockStats()).lastBody?.model !== model) {
+      if (Date.now() >= deadline) throw Error('模拟服务未收到慢请求');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    await resetMock();
+  } finally { await (await previous).text(); }
+  const stats = await mockStats();
+  assert.deepEqual([stats.requests, stats.inflightNow, stats.jobsNow, stats.emptyBudget || 0], [1, 0, 0, 0]);
+});
 await t('调度器：全局并发峰值 = 1（5 个并发请求）', async () => {
   await resetMock();
   const sch = new LlmScheduler({ engine, store, log: quiet, options: { workers: [mkW('s1', 'sk1', '?slow=250')], maxInFlight: 1, transportRetries: 0 } });
@@ -358,15 +546,18 @@ await t('调度器：auto 档连续成功回升（autoRampEvery=2 → 3 次成�
   assert.equal(sch.stats().auto, false);
   assert.equal(sch.stats().maxInFlight, 2);
 });
-await t('控制面：/auth 热更新 workers、/run 单队列串行', async () => {
+await t('控制面：/auth 只刷新凭据、不改 workers；/run 单队列串行', async () => {
   const sch = new LlmScheduler({ engine, store, log: quiet, options: { workers: [mkW('z', 'zk')], maxInFlight: 1 } });
   const server = await startServer({ store, pipeline: mkPipeline({}), glossaryPipeline: null, scheduler: sch, port: 7346, log: quiet });
+  const beforeWorkers = store.getConfig('workers');
   const auth = await fetch('http://127.0.0.1:7346/auth', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ token: 'test-token', workers: [mkW('h1', 'hk1'), mkW('h2', 'hk2')] }),
   }).then((r) => r.json());
-  assert.equal(auth.workers, 2);
-  assert.equal(sch.stats().workers, 2, '热更新立即生效');
+  assert.equal(auth.ok, true, JSON.stringify(auth));
+  assert.equal(auth.workers, undefined, '应答不再回传端点数量：' + JSON.stringify(auth));
+  assert.equal(sch.stats().workers, 1, '/auth 不再热更新端点池');
+  assert.deepEqual(store.getConfig('workers'), beforeWorkers, '端点池不被旧版清单覆盖');
   const bookKey = `web:mock/${TRANS_BOOK}`;
   const post = (b) => fetch('http://127.0.0.1:7346/run', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(b),
@@ -596,7 +787,7 @@ await t('import：分辨率/门槛/regex 分流；dry-run 不写站点', async (
   const book = { key: IMPORT_KEY, kind: 'web', providerId: 'mock', novelId: `mock-import-${RUN}`, origin: MOCK, title: '' };
   store.upsertBook(book);
   const client = makeClient(book);
-  const file = path.join(here, '.tmp-lg-import.json');
+  const file = path.join(TEST_ROOT, 'lg-import.json');
   fs.writeFileSync(file, JSON.stringify([
     { src: 'アルテ', dst: '阿尔蒂', info: '女性' },
     { src: 'ローズ', dst: '罗丝琳', info: '女性', case_sensitive: true },
@@ -619,7 +810,7 @@ await t('import：分辨率/门槛/regex 分流；dry-run 不写站点', async (
 await t('import：apply 快照 + PUT + 回读校验（值带 #备注）', async () => {
   const book = store.getBook(IMPORT_KEY);
   const client = makeClient(book);
-  const file = path.join(here, '.tmp-lg-import2.json');
+  const file = path.join(TEST_ROOT, 'lg-import2.json');
   fs.writeFileSync(file, JSON.stringify([
     { src: 'アルテ', dst: '阿尔蒂', info: '女性' },
     { src: 'ローズ', dst: '罗丝琳', info: '女性', case_sensitive: true },
@@ -657,7 +848,10 @@ await t('/ui 返回页面；设置读写热更新调度器', async () => {
   try {
     const ui = await fetch('http://127.0.0.1:7348/ui');
     assert.equal(ui.status, 200);
-    assert.ok((await ui.text()).includes('NTR Daemon'), '页面内容');
+    const uiHtml = await ui.text();
+    assert.ok(uiHtml.includes('NTR Daemon'), '页面内容');
+    // 助手界面书籍名可点击打开站点页面（agentBookSiteUrl 生成链接 + .agent-book-link 样式）
+    assert.ok(uiHtml.includes('function agentBookSiteUrl') && uiHtml.includes('agent-book-link'), '助手书籍名链接');
     const settings = await fetch('http://127.0.0.1:7348/settings').then((r) => r.json());
     assert.equal(settings.ok, true);
     assert.ok(Array.isArray(settings.settings.workers) && settings.settings.workers[0].key.includes('…'), JSON.stringify(settings.settings.workers));
@@ -703,6 +897,42 @@ await t('规则 / 提示词 / 书籍 的 HTTP CRUD', async () => {
     assert.equal(store.getBook('web:syosetu/n0000gui'), null, '忘记生效');
   } finally { server.close(); }
 });
+await t('/books refresh-titles：按 keys+offset 分页从站点补空标题', async () => {
+  const RUNB = 'titlerefresh' + Date.now();
+  const k1 = 'web:mock/' + RUNB + '-a';
+  const k2 = 'web:mock/' + RUNB + '-b';
+  const k3 = 'wenku:wk-' + RUNB;
+  store.upsertBook({ key: k1, kind: 'web', providerId: 'mock', novelId: RUNB + '-a', origin: MOCK, title: '' });
+  store.upsertBook({ key: k2, kind: 'web', providerId: 'mock', novelId: RUNB + '-b', origin: MOCK, title: '' });
+  store.upsertBook({ key: k3, kind: 'wenku', providerId: '', novelId: 'wk-' + RUNB, origin: MOCK, title: '' });
+  const srv = await startServer({ store, pipeline: mkPipeline({}), glossaryPipeline: null, checkPipeline: null, scheduler: null, makeClient, engine, port: 7383, log: quiet });
+  const bs = 'http://127.0.0.1:7383';
+  const postB = (body) => fetch(bs + '/books', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then((r) => r.json());
+  try {
+    const keys = [k1, k2, k3];
+    let offset = 0, calls = 0, updated = 0;
+    while (calls++ < 10) {
+      const r = await postB({ action: 'refresh-titles', keys, offset, limit: 2 });
+      assert.equal(r.ok, true);
+      updated += r.updated;
+      offset = r.nextOffset;
+      if (r.done) break;
+    }
+    assert.equal(updated, 3, '三本都应从站点补上标题');
+    assert.equal(store.getBook(k1).title, 'mock 测试书', 'web 书名已补');
+    assert.equal(store.getBook(k3).title, 'mock 测试书', '文库书名已补');
+    // 已补过的再刷 → unchanged（不会反复重选空标题书）
+    const again = await postB({ action: 'refresh-titles', keys: [k1] });
+    assert.equal(again.updated, 0);
+    assert.equal(again.unchanged, 1);
+    // 缺 keys → 400
+    const badB = await postB({ action: 'refresh-titles', keys: [] });
+    assert.equal(badB.ok, false);
+  } finally {
+    srv.close();
+    store.forgetBook(k1); store.forgetBook(k2); store.forgetBook(k3);
+  }
+});
 await t('CORS 白名单：站点/本机放行，其它 Origin 的写请求 403', async () => {
   const server = await startServer({ store, pipeline: mkPipeline({}), glossaryPipeline: null, checkPipeline: null, scheduler: null, port: 7350, log: quiet });
   const base = 'http://127.0.0.1:7350';
@@ -723,6 +953,23 @@ await t('CORS 白名单：站点/本机放行，其它 Origin 的写请求 403',
 });
 
 console.log('== Agent（A1：循环 / 工具派发 / 审批 / 中止，真实 HTTP） ==');
+await t('新进程从数据库恢复助手全局窗口，超限先于模型调用失败', async () => {
+  const db = path.join(TEST_ROOT, 'agent-budget.db');
+  const saved = new Store(db);
+  saved.setConfig('agent', { maxContextTokens: 2048 });
+  const session = saved.createAgentSession({ title: '预算' });
+  saved.close();
+  const input = '文'.repeat(2100);
+  const child = spawn(process.execPath, ['daemon/index.mjs', 'agent', '--db', db, '--session', session, '--message', input],
+    { cwd: repoRoot, stdio: 'ignore', timeout: 15000 });
+  assert.equal(await new Promise((resolve, reject) => child.on('error', reject).on('exit', resolve)), 0);
+  const reopened = new Store(db);
+  try {
+    const rows = reopened.listAgentMessages(session);
+    assert.equal(rows[0].content, input);
+    assert.match(rows.at(-1).content, /可用上限 2048/);
+  } finally { reopened.close(); }
+});
 await t('agent：模型返回 tool_calls → 执行工具 → 最终答复（用量落库、mock 记录 tools 请求体）', async () => {
   const scheduler = new LlmScheduler({
     engine, store, log: quiet,
@@ -964,7 +1211,7 @@ const agentQueue = createJobQueue({
   log: quiet,
 });
 const agentSkills = createSkillCatalog({
-  roots: [{ dir: path.join(repoRoot, 'daemon', '.tmp-skills-user'), source: 'user' }, { dir: path.join(repoRoot, 'skills'), source: 'builtin' }],
+  roots: [{ dir: path.join(TEST_ROOT, 'skills-user'), source: 'user' }, { dir: path.join(repoRoot, 'skills'), source: 'builtin' }],
   log: quiet,
 });
 const runWriteToolOnce = async (toolName, args, { approve = true, tools = writeTools } = {}) => {
@@ -1110,10 +1357,10 @@ const pollUntil = async (fn, ms = 12000) => {
     await new Promise((r) => setTimeout(r, 120));
   }
 };
-const mkAgentServer = async (port, toolcallQuery, tools) => {
+const mkAgentServer = async (port, toolcallQuery, tools, fetchImpl, extra = {}) => {
   const scheduler = new LlmScheduler({
-    engine, store, log: quiet,
-    options: { workers: [mkW(`au${port}`, 'aukey', toolcallQuery)], maxInFlight: 1 },
+    engine, store, log: quiet, fetchImpl,
+    options: { workers: [mkW(`au${port}`, 'aukey', toolcallQuery)], maxInFlight: 1, ...(extra.schedulerOptions || {}) },
   });
   const llm = createAgentLlm({ scheduler, log: quiet });
   const events = createAgentEvents();
@@ -1150,9 +1397,105 @@ await t('HTTP：建会话 → 发消息 → 轮询到终态（工具调用与用
     assert.deepEqual(snap.messages.map((m) => m.role), ['user', 'assistant', 'tool', 'assistant']);
     assert.ok(String(snap.messages[3].content).includes('完成（mock）'), snap.messages[3].content);
     assert.ok(snap.usage.requests >= 1, JSON.stringify(snap.usage));
+    store.appendAgentMessage({ sessionId, role: 'assistant', content: '公开内容', replay: { parts: [{ thoughtSignature: 'TEST_PRIVATE_SIG' }] } });
+    const publicSnap = await agentFetch(7360, `/agent/snapshot?session=${encodeURIComponent(sessionId)}`);
+    assert.equal(publicSnap.messages.at(-1).content, '公开内容');
+    assert.doesNotMatch(JSON.stringify(publicSnap), /replayJson|TEST_PRIVATE_SIG|thoughtSignature/);
     const sessions = await agentFetch(7360, '/agent/sessions');
     assert.ok(sessions.sessions.some((x) => x.id === sessionId));
   } finally { server.close(); }
+});
+await t('助手待发送：审批中连发、跨会话隔离、取消、按序逐轮派发并保留各自的审批模式和技能', async () => {
+  const requests = [], writes = [];
+  const probe = { name: 'write_probe', description: '写探针', requiresApproval: true, execute({ text }) { writes.push(text); } };
+  const { server, events } = await mkAgentServer(0, '', [probe], async (_, init) => {
+    const { messages } = JSON.parse(init.body);
+    if (messages.at(-1).role === 'tool') return fakeAnswer();
+    const users = messages.filter(m => m.role === 'user').map(m => m.content);
+    requests.push(users);
+    const text = users.at(-1);
+    if (text === '另一会话') return fakeAnswer();
+    const call = { type: 'function', id: 'probe' + requests.length, function: { name: probe.name, arguments: JSON.stringify({ text }) } };
+    return Response.json({ choices: [{ message: { tool_calls: [call] }, finish_reason: 'tool_calls' }] });
+  });
+  const api = (url, body) => agentFetch(server.address().port, '/agent/' + url, body);
+  const { sessionId: session } = await api('session', { title: '待发送' });
+  const snapshot = () => api('snapshot?session=' + session);
+  try {
+    assert.equal((await api('message', { session, message: '第一条', approvalMode: 'manual' })).accepted, true);
+    const first = await pollUntil(async () => (await snapshot()).pendingDecision);
+    assert.ok(first);
+    const second = await api('message', { session, message: '@glossary-workflow 第二条', approvalMode: 'auto' });
+    assert.equal(second.queued, true, JSON.stringify(second));
+    assert.equal((await api('message', { session, message: '@nope-skill 拒收' })).ok, false);
+    const cancel = await api('message', { session, message: '删除这条' });
+    const third = await api('message', { session, message: '第三条', approvalMode: 'manual' });
+    const { sessionId: other } = await api('session', { title: '无关' });
+    assert.equal((await api('queue/cancel', { session: other, id: cancel.queueId })).ok, false);
+    assert.equal((await api('queue/cancel', { session, id: cancel.queueId })).ok, true);
+    assert.equal((await api('queue/resume', { session, id: second.queueId })).ok, false);
+    await api('message', { session: other, message: '另一会话' });
+    assert.ok(await pollUntil(async () => !(await api('snapshot?session=' + other)).running));
+    const waiting = await snapshot();
+    assert.deepEqual(waiting.queuedMessages.map(m => [m.id, m.message, m.approvalMode]), [
+      [second.queueId, '@glossary-workflow 第二条', 'auto'], [third.queueId, '第三条', 'manual'],
+    ]);
+    assert.deepEqual(waiting.messages.map(m => m.role), ['user', 'assistant']);
+    assert.equal(waiting.pendingDecision.id, first.id);
+    assert.equal(events.since(session, 0).some(e => e.type === 'skill_pinned'), false);
+    assert.ok(events.since(session, 0).some(e => e.type === 'queue_changed'));
+    assert.equal((await api('decision', { id: first.id, status: 'allowed' })).ok, true);
+    const last = await pollUntil(async () => (await snapshot()).pendingDecision);
+    assert.equal(last?.payload.args.text, '第三条');
+    assert.deepEqual(writes, ['第一条', '@glossary-workflow 第二条']);
+    assert.equal((await api('queue/cancel', { session, id: third.queueId })).ok, false);
+    assert.equal((await api('decision', { id: last.id, status: 'rejected' })).ok, true);
+    assert.ok(await pollUntil(async () => !(await snapshot()).running));
+    assert.deepEqual(requests, [['第一条'], ['另一会话'], ['第一条', '@glossary-workflow 第二条'], ['第一条', '@glossary-workflow 第二条', '第三条']]);
+    assert.equal((await snapshot()).queuedMessages.length, 0);
+    const history = events.since(session, 0);
+    assert.ok(history.some(e => e.type === 'skill_pinned' && e.name === 'glossary-workflow'));
+    assert.deepEqual(history.filter(e => ['user_message', 'turn_end'].includes(e.type)).map(e => e.text || e.type),
+      ['第一条', 'turn_end', '@glossary-workflow 第二条', 'turn_end', '第三条', 'turn_end']);
+  } finally { await api('stop', { session }); server.close(); }
+});
+await t('助手待发送：停止、失败后保留余项，旧页面不能恢复错误的队首，删除一并清理', async () => {
+  let release;
+  const first = new Promise(resolve => { release = resolve; });
+  const called = [];
+  const chat = async ({ messages }) => {
+    called.push(messages.at(-1).content);
+    if (called.length === 1) return first;
+    return { ok: false, error: '测试失败' };
+  };
+  const loop = createAgentLoop({ store, chat, tools: [], log: quiet });
+  const server = await startServer({ store, agentLoop: loop, agentEvents: createAgentEvents(), port: 0, log: quiet });
+  const api = (url, body) => agentFetch(server.address().port, '/agent/' + url, body);
+  const { sessionId: session } = await api('session', { title: '暂停' });
+  const snapshot = () => api('snapshot?session=' + session);
+  try {
+    await api('message', { session, message: '停止我' });
+    const queued = await api('message', { session, message: '模型失败' });
+    assert.equal(queued.queued, true, JSON.stringify(queued));
+    assert.equal((await api('stop', { session })).stopped, true);
+    release({ ok: true, content: '停止后迟到的响应' });
+    assert.ok(await pollUntil(async () => !(await snapshot()).running));
+    const tail = await api('message', { session, message: '继续等待' });
+    assert.equal(tail.queued, true);
+    assert.deepEqual(called, ['停止我']);
+    assert.equal((await api('message/edit', { session, seq: 1, message: '改写' })).ok, false);
+    assert.equal((await api('message/regenerate', { session })).ok, false);
+    assert.equal((await api('queue/resume', { session, id: tail.queueId })).ok, false);
+    assert.equal((await api('queue/resume', { session, id: queued.queueId })).ok, true);
+    assert.ok(await pollUntil(async () => !(await snapshot()).running));
+    assert.equal((await api('queue/resume', { session, id: queued.queueId })).ok, false);
+    assert.deepEqual(called, ['停止我', '模型失败']);
+    const paused = await snapshot();
+    assert.deepEqual(paused.messages.map(m => m.role), ['user', 'user', 'assistant']);
+    assert.deepEqual(paused.queuedMessages.map(m => m.message), ['继续等待']);
+    assert.equal((await api('session/delete', { session })).ok, true);
+    assert.deepEqual(store.listQueuedAgentMessages(session), []);
+  } finally { release({ ok: false }); server.close(); }
 });
 await t('SSE：/agent/events 重放历史事件（含 user/assistant/tool 事件）', async () => {
   const { server } = await mkAgentServer(7361, '?toolcall=doing', [...writeTools, doingTool]);
@@ -1174,6 +1517,117 @@ await t('SSE：/agent/events 重放历史事件（含 user/assistant/tool 事件
     assert.ok(chunk.includes('"type":"user_message"'), chunk.slice(0, 300));
     assert.ok(chunk.includes('"type":"assistant_message"'), chunk.slice(0, 300));
     assert.ok(chunk.includes('"type":"tool_result"'), chunk.slice(0, 300));
+  } finally { server.close(); }
+});
+await t('HTTP：/agent/compact 强制压缩并广播 compacted；运行中 409', async () => {
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const { server, events } = await mkAgentServer(0, '', [], async () => {
+    await gate;
+    return Response.json({ choices: [{ message: { content: '摘要要点' }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 3 } });
+  });
+  const port = server.address().port;
+  const api = (path, body) => agentFetch(port, path, body);
+  try {
+    const { sessionId } = await api('/agent/session', { title: 'compact' });
+    for (let i = 0; i < 30; i += 1) store.appendAgentMessage({ sessionId, role: i % 2 ? 'assistant' : 'user', content: `m${i}` });
+    // 运行中拒绝：先发一条消息让模型请求挂在 gate 上
+    const runningTurn = api('/agent/message', { session: sessionId, message: '正在跑', approvalMode: 'auto' });
+    assert.ok(await pollUntil(async () => (await api(`/agent/snapshot?session=${encodeURIComponent(sessionId)}`)).running));
+    const busy = await fetch(`http://127.0.0.1:${port}/agent/compact`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ session: sessionId }),
+    });
+    assert.equal(busy.status, 409);
+    release();
+    await runningTurn;
+    await pollUntil(async () => { const s = await api(`/agent/snapshot?session=${encodeURIComponent(sessionId)}`); return !s.running ? s : null; });
+    const compacted = await api('/agent/compact', { session: sessionId });
+    assert.equal(compacted.ok, true, JSON.stringify(compacted));
+    assert.equal(compacted.compacted, true, JSON.stringify(compacted));
+    assert.ok(compacted.summarized > 0 && compacted.upToSeq > 0, JSON.stringify(compacted));
+    const snap = await api(`/agent/snapshot?session=${encodeURIComponent(sessionId)}`);
+    assert.ok(snap.session.summaryUpTo > 0, JSON.stringify(snap.session));
+    assert.ok(events.since(sessionId, 0).some((e) => e.type === 'compacted'), JSON.stringify(events.since(sessionId, 0).map((e) => e.type)));
+  } finally { server.close(); }
+});
+await t('HTTP：网络失败自动重发事件、快照等待态与设置持久化', async () => {
+  let calls = 0;
+  const fetchImpl = async () => {
+    calls += 1;
+    if (calls <= 3) return new Response('upstream boom', { status: 500 });
+    return Response.json({ choices: [{ message: { content: '重试成功' }, finish_reason: 'stop' }], usage: { prompt_tokens: 5, completion_tokens: 2 } });
+  };
+  const { server, events, loop } = await mkAgentServer(0, '', [], fetchImpl, { schedulerOptions: { transportRetries: 0, cooldownSteps: [100] } });
+  const port = server.address().port;
+  const api = (path, body) => agentFetch(port, path, body);
+  try {
+    const setting = await api('/settings', { agent: {
+      autoResume: { enabled: true, initialDelayMs: 400, maxDelayMs: 400, maxAttempts: 3 },
+    } });
+    assert.equal(setting.ok, true, JSON.stringify(setting));
+    const cfg = await api('/settings');
+    assert.deepEqual(cfg.settings.agent.autoResume, { enabled: true, initialDelayMs: 400, maxDelayMs: 400, maxAttempts: 3 }, JSON.stringify(cfg.settings.agent.autoResume));
+    assert.deepEqual(loop.options.autoResume, { enabled: true, initialDelayMs: 400, maxDelayMs: 400, maxAttempts: 3 }, JSON.stringify(loop.options.autoResume));
+    const { sessionId } = await api('/agent/session', { title: 'retry' });
+    await api('/agent/message', { session: sessionId, message: '你好', approvalMode: 'auto' });
+    const waiting = await pollUntil(async () => {
+      const s = await api(`/agent/snapshot?session=${encodeURIComponent(sessionId)}`);
+      return s.retry || null;
+    });
+    assert.ok(waiting && waiting.attempt >= 1 && waiting.maxAttempts === 3, JSON.stringify(waiting));
+    const snap = await pollUntil(async () => {
+      const s = await api(`/agent/snapshot?session=${encodeURIComponent(sessionId)}`);
+      return (!s.running && s.messages.length >= 2) ? s : null;
+    });
+    assert.ok(snap, '应到达终态');
+    assert.equal(calls, 4, '初次请求 + 三次自动重发');
+    assert.equal(snap.retry, null);
+    assert.equal(snap.messages.at(-1).content, '重试成功');
+    assert.ok(!snap.messages.some((m) => String(m.content).includes('模型请求失败')));
+    assert.equal(events.since(sessionId, 0).filter((e) => e.type === 'retry').length, 3, JSON.stringify(events.since(sessionId, 0).map((e) => e.type)));
+  } finally { server.close(); }
+});
+await t('HTTP：autoTitle 会话首轮结束后自动生成标题；用户重命名后不再覆盖', async () => {
+  // 假 chat：标题请求（system 含「标题生成器」）返回短标题，普通轮次直接收尾
+  const chat = async ({ messages }) => {
+    const sys = String((messages[0] && messages[0].content) || '');
+    if (sys.includes('标题生成器')) return { ok: true, content: '《测试书》术语整理' };
+    return { ok: true, content: '好的。' };
+  };
+  const events = createAgentEvents();
+  const loop = createAgentLoop({ store, chat, log: quiet, tools: [] });
+  const server = await startServer({
+    store, pipeline: null, glossaryPipeline: null, checkPipeline: null, scheduler: null,
+    queue: agentQueue, makeClient, engine, agentLoop: loop, agentEvents: events, port: 7364, log: quiet,
+  });
+  try {
+    const created = await agentFetch(7364, '/agent/session', { autoTitle: true });
+    const sid = created.sessionId;
+    assert.ok(sid);
+    assert.equal(Number(store.getAgentSession(sid).titleAuto), 1);
+    const accepted = await agentFetch(7364, '/agent/message', { session: sid, message: '帮我整理术语表', approvalMode: 'auto' });
+    assert.equal(accepted.accepted, true, JSON.stringify(accepted));
+    const titled = await pollUntil(() => {
+      const s = store.getAgentSession(sid);
+      return Number(s.titleAuto) === 0 && s.title ? s : null;
+    });
+    assert.ok(titled, '应自动生成标题并清 titleAuto');
+    assert.equal(titled.title, '测试书术语整理', titled.title); // cleanAgentTitle 去掉书名号
+    const replayed = events.since(sid, 0);
+    assert.ok(replayed.some((e) => e.type === 'title' && e.title === '测试书术语整理'), JSON.stringify(replayed.map((e) => e.type)));
+
+    // 用户手动重命名 → titleAuto=0，后续轮次完成时不得被模型标题覆盖
+    const created2 = await agentFetch(7364, '/agent/session', { autoTitle: true });
+    const sid2 = created2.sessionId;
+    const renamed = await agentFetch(7364, '/agent/session/rename', { session: sid2, title: '我的会话名' });
+    assert.equal(renamed.ok, true, JSON.stringify(renamed));
+    assert.equal(Number(store.getAgentSession(sid2).titleAuto), 0);
+    await agentFetch(7364, '/agent/message', { session: sid2, message: '随便聊聊', approvalMode: 'auto' });
+    await pollUntil(async () => {
+      const s = await agentFetch(7364, `/agent/snapshot?session=${encodeURIComponent(sid2)}`);
+      return !s.running && s.messages.length >= 2;
+    });
+    assert.equal(store.getAgentSession(sid2).title, '我的会话名');
   } finally { server.close(); }
 });
 await t('审批：manual 模式挂起 → GUI 决定 allowed 后执行，rejected 不执行', async () => {
@@ -1240,6 +1694,34 @@ await t('停止：/agent/stop 取消挂起追问与当前轮', async () => {
   } finally { server.close(); }
 });
 
+await t('审批中停止并列工具后续聊，实际请求与事件都保留成对回执', async () => {
+  const requests = [];
+  let writes = 0;
+  const tool = { name: 'write_probe', description: '写探针', requiresApproval: true, execute() { writes++; } };
+  const { server, events } = await mkAgentServer(0, '', [tool], async (_, init) => {
+    requests.push(JSON.parse(init.body));
+    if (requests.length > 1) return fakeAnswer();
+    const calls = ['one', 'two'].map(id => ({ type: 'function', id, function: { name: tool.name, arguments: JSON.stringify({ id }) } }));
+    return Response.json({ choices: [{ message: { tool_calls: calls }, finish_reason: 'tool_calls' }] });
+  });
+  try {
+    const api = (url, body) => agentFetch(server.address().port, '/agent/' + url, body);
+    const { sessionId: session } = await api('session', { title: '并列停止' });
+    const snapshot = () => api('snapshot?session=' + session);
+    await api('message', { session, message: '模拟写操作', approvalMode: 'manual' });
+    assert.ok(await pollUntil(async () => (await snapshot()).pendingDecision));
+    assert.equal((await api('stop', { session })).stopped, true);
+    assert.ok(await pollUntil(async () => !(await snapshot()).running));
+    await api('message', { session, message: '只查看结果', approvalMode: 'manual' });
+    assert.ok(await pollUntil(async () => requests.length === 2 && !(await snapshot()).running));
+    assert.equal(writes, 0);
+    assert.deepEqual(requests[1].messages.filter(m => m.role === 'tool').map(m => [m.tool_call_id, JSON.parse(m.content).error]),
+      [['one','approval_denied'],['two','skipped']]);
+    assert.equal(requests[1].messages.at(-1).content, '只查看结果');
+    assert.deepEqual(events.since(session, 0).filter(e => e.type === 'tool_result').map(e => e.error), ['approval_denied','skipped']);
+  } finally { server.close(); }
+});
+
 console.log('== Agent 输入框指令（@技能 / 系统指令） ==');
 await t('/agent/skills 列出目录；未知 @ → 400 带清单', async () => {
   const { server } = await mkAgentServer(7364, '', [...writeTools, doingTool]);
@@ -1277,7 +1759,7 @@ await t('/agent/skill/file：读技能原文（404 文件不存在 / 400 路径�
 });
 await t('/agent/skill create|save|delete：用户技能免重启生效，内置只读', async () => {
   const { server } = await mkAgentServer(7368, '', [doingTool]);
-  const userRoot = path.join(repoRoot, 'daemon', '.tmp-skills-user');
+  const userRoot = path.join(TEST_ROOT, 'skills-user');
   const rmTmp = () => { try { fs.rmSync(userRoot, { recursive: true, force: true }); } catch { /* ignore */ } };
   rmTmp();
   try {
@@ -1504,7 +1986,7 @@ await t('控制面：/proposals 可见提案、/run 支持 job=glossary', async 
 });
 
 console.log('== LG 译文对齐导入（export-src → LG 结果 → import-lg --apply） ==');
-const LG_TXT = path.join(here, 'exports', `lg-src-${RUN}.txt`);
+const LG_TXT = path.join(TEST_ROOT, 'exports', `lg-src-${RUN}.txt`);
 const uploadSnapshot = async () => (await fetch(`${MOCK}/__stats`).then((r) => r.json())).lastChapterUpload || null;
 await t('导出：collectChapters 3 章 12 段，txt + 清单落盘（CLI 同路径）', async () => {
   const key = `web:mock/mock-trans-lg-${RUN}`;
@@ -1595,8 +2077,8 @@ const sPost = async (p, body) => fetch(`http://127.0.0.1:7367${p}`, { method: 'P
 // 从零开始：先清空整池，避免受前面用例的遗留配置影响
 await sPost('/settings', { workers: [], workerOff: {} });
 const TLW = (id, key, extra = {}) => ({ id, model: 'mock-glossary-1', endpoint: `${MOCK}/v1`, key, concurrency: 1, profile: { id: '', values: {} }, ...extra });
-await t('key 合并：/auth 推送 → GUI 编辑（同 id 留空保 key、新行写新 key）→ 掩码回显、明文不漏', async () => {
-  await sPost('/auth', { workers: [TLW('tl0', 'key-AAAA1111', { profile: { id: 'deepseek', values: { reasoning_effort: 'low' } }, concurrency: 4 })] });
+await t('key 合并：端点池保存（同 id 留空保 key、新行写新 key）→ 掩码回显、明文不漏', async () => {
+  await sPost('/settings', { workers: [TLW('tl0', 'key-AAAA1111', { profile: { id: 'deepseek', values: { reasoning_effort: 'low' } }, concurrency: 4 })] });
   await sPost('/settings', { workers: [TLW('tl0', '', { profile: { id: 'deepseek', values: { reasoning_effort: 'low' } }, concurrency: 4 }), TLW('tl1', 'key-CCCC3333')] });
   const s = await sGet('/settings');
   assert.equal(s.settings.workers.length, 2, JSON.stringify(s.settings.workers));
@@ -1613,8 +2095,33 @@ await t('key 合并：/auth 推送 → GUI 编辑（同 id 留空保 key、新�
   const raw = JSON.stringify(s);
   assert.ok(!raw.includes('key-AAAA1111') && !raw.includes('key-CCCC3333'), '明文 key 不得出现在 GET /settings');
 });
+await t('/settings/worker-key：仅回环控制台可读明文 key，站点白名单 Origin 被拒', async () => {
+  await sPost('/settings', { workers: [TLW('tl0', 'key-AAAA1111'), TLW('nokey', ''), TLW('acp1', '', { profile: { id: 'antigravity-acp', values: {} } })] });
+  const call = (body, origin) => fetch('http://127.0.0.1:7367/settings/worker-key', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...(origin ? { Origin: origin } : {}) },
+    body: JSON.stringify(body),
+  }).then(async (r) => ({ status: r.status, body: await r.json() }));
+  const ok = await call({ id: 'tl0' }, 'http://127.0.0.1:7367');
+  assert.equal(ok.status, 200, JSON.stringify(ok.body));
+  assert.equal(ok.body.key, 'key-AAAA1111', '回环控制台应拿到明文 key');
+  const local = await call({ id: 'tl0' }, 'http://localhost:7367');
+  assert.equal(local.status, 200, JSON.stringify(local.body));
+  assert.equal(local.body.key, 'key-AAAA1111', 'localhost 也算回环');
+  const site = await call({ id: 'tl0' }, 'https://n.novelia.cc');
+  assert.equal(site.status, 403, '站点白名单 Origin 不得读明文 key：' + JSON.stringify(site.body));
+  assert.ok(!site.body.key, JSON.stringify(site.body));
+  const miss = await call({ id: 'nope' });
+  assert.equal(miss.status, 404, JSON.stringify(miss.body));
+  const noKey = await call({ id: 'nokey' });
+  assert.equal(noKey.status, 404, JSON.stringify(noKey.body));
+  const acp = await call({ id: 'acp1' });
+  assert.equal(acp.status, 400, JSON.stringify(acp.body));
+  const raw = JSON.stringify(await sGet('/settings'));
+  assert.ok(!raw.includes('key-AAAA1111'), '明文 key 不得回显到 GET /settings');
+});
 await t('翻译 / Agent 端点选择：各选一个，Agent 请求带它自己的 key', async () => {
-  await sPost('/auth', { workers: [TLW('tl0', 'key-AAAA1111'), TLW('ag0', 'key-BBBB2222')] });
+  await sPost('/settings', { workers: [TLW('tl0', 'key-AAAA1111'), TLW('ag0', 'key-BBBB2222')] });
   await sPost('/settings', { llm: { workerId: 'tl0' }, agent: { llm: { workerId: 'ag0' } } });
   const s = await sGet('/settings');
   assert.equal(s.settings.selection.translate, 'tl0', JSON.stringify(s.settings.selection));
@@ -1632,28 +2139,24 @@ await t('翻译 / Agent 端点选择：各选一个，Agent 请求带它自己�
   const stats = await fetch(`${MOCK}/__stats`).then((r) => r.json());
   assert.ok((stats.keys['key-BBBB2222'] || 0) >= 1, 'Agent 请求应带 ag0 的 key：' + JSON.stringify(stats.keys));
 });
-await t('/auth 覆盖端点清单，但按 id 沿用停用与选择；选中的 id 消失后落到第一个启用端点', async () => {
+await t('/auth 带 workers 也被忽略：端点/停用/选择一律不动（旧版页面推送不得再覆盖端点池）', async () => {
   // 先把翻译/Agent 都指到 ag0，再停用 tl0（选择仍有效）
   await sPost('/settings', { llm: { workerId: 'ag0' }, agent: { llm: { workerId: 'ag0' } }, workerOff: { tl0: true } });
   let s = await sGet('/settings');
   assert.equal(s.settings.selection.translate, 'ag0');
   assert.equal(s.settings.selection.agent, 'ag0');
-  // 站点清单里仍有 ag0 → 选择保留；tl0 的停用按 id 沿用；新 id zz 默认启用
-  await sPost('/auth', { workers: [TLW('tl0', 'key-AAAA1111'), TLW('ag0', 'key-BBBB2222'), TLW('zz', 'key-9999aaaa')] });
+  const before = s.settings.workers.map((w) => ({ id: w.id, model: w.model, key: w.key, off: w.off }));
+  // 旧版油猴仍可能带 workers 推送：服务端必须整段忽略
+  await sPost('/auth', { token: 'tok-ignored-workers', workers: [TLW('tl0', 'key-AAAA1111'), TLW('ag0', 'key-BBBB2222'), TLW('zz', 'key-9999aaaa')] });
   s = await sGet('/settings');
-  const byId = Object.fromEntries(s.settings.workers.map((w) => [w.id, w]));
-  assert.equal(byId.tl0.off, true, '停用按 id 沿用：' + JSON.stringify(s.settings.workers));
-  assert.equal(byId.zz.off, false, '新 id 默认启用');
-  assert.equal(s.settings.selection.translate, 'ag0', '站点同步后选择仍保留');
+  assert.deepEqual(s.settings.workers.map((w) => ({ id: w.id, model: w.model, key: w.key, off: w.off })), before,
+    '/auth 不得增删/改动端点：' + JSON.stringify(s.settings.workers));
+  assert.equal(s.settings.selection.translate, 'ag0', '选择不受影响');
   assert.equal(s.settings.selection.agent, 'ag0');
-  // 站点删掉 ag0 → 选择失效，落到第一个启用端点（tl0 仍停用 → zz）
-  await sPost('/auth', { workers: [TLW('tl0', 'key-AAAA1111'), TLW('zz', 'key-9999aaaa')] });
-  s = await sGet('/settings');
-  assert.equal(s.settings.selection.translate, 'zz', JSON.stringify(s.settings.selection));
-  assert.equal(s.settings.selection.agent, 'zz');
+  assert.equal(store.getConfig('token'), 'tok-ignored-workers', '凭据仍然更新');
   await sPost('/settings', { workerOff: { tl0: false } });
 });
-await t('/auth 不带 workers 只刷新凭据，端点池原样保留（自动同步不覆盖设置页）', async () => {
+await t('/auth 只刷新凭据：lastSync 不再带 workersCount/lastWorkersAt', async () => {
   const before = await sGet('/settings');
   const ids = before.settings.workers.map((w) => w.id);
   assert.ok(ids.length >= 2, JSON.stringify(ids));
@@ -1668,14 +2171,12 @@ await t('/auth 不带 workers 只刷新凭据，端点池原样保留（自动�
     })),
   });
   // 油猴自动同步只推 token / origin（不带 workers）
-  const prevSync = (await sGet('/settings')).settings.lastSync || {};
   await sPost('/auth', { token: 'tok-auto-only', origin: 'https://n.novelia.cc', auto: true });
   const s = await sGet('/settings');
   assert.equal(s.settings.workers.length, ids.length, '端点数量不变：' + JSON.stringify(s.settings.workers));
   assert.ok(s.settings.workers.every((w) => w.model === 'mock-glossary-2'), '不带 workers 的 /auth 不得改动端点池：' + JSON.stringify(s.settings.workers));
-  assert.equal(s.settings.lastSync.workersCount, null, 'lastSync.workersCount=null 表示仅凭据');
-  assert.equal(s.settings.lastSync.lastWorkersAt == null ? null : s.settings.lastSync.lastWorkersAt,
-    prevSync.lastWorkersAt == null ? null : prevSync.lastWorkersAt, '仅凭据推送不推进 lastWorkersAt（控制台导入判据）');
+  assert.equal(s.settings.lastSync.workersCount, undefined, 'lastSync 不再记录 workersCount（清单同步已停用）');
+  assert.equal(s.settings.lastSync.lastWorkersAt, undefined, 'lastSync 不再记录 lastWorkersAt');
   assert.equal(s.settings.lastSync.mode, 'auto');
   assert.equal(store.getConfig('token'), 'tok-auto-only', '凭据仍要更新');
   // 还原端点池（不依赖下一条用例的 /auth 全量覆盖）：后续用例单独跑也要看到干净池
@@ -1684,7 +2185,7 @@ await t('/auth 不带 workers 只刷新凭据，端点池原样保留（自动�
   assert.deepEqual(back.settings.workers.map((w) => w.model), orig.map((w) => w.model), '端点池已还原');
 });
 await t('停用的端点不进调度池；单 id 开关与整池保存都能重新启用', async () => {
-  await sPost('/auth', { workers: [TLW('tl0', 'key-AAAA1111'), TLW('ag0', 'key-BBBB2222'), TLW('zz', 'key-9999aaaa')] });
+  await sPost('/settings', { workers: [TLW('tl0', 'key-AAAA1111'), TLW('ag0', 'key-BBBB2222'), TLW('zz', 'key-9999aaaa')] });
   await sPost('/settings', { workerOff: { zz: true } });
   const off = await sGet('/status');
   assert.equal(off.llm.workers, 2, '停用的 zz 退出调度池：' + JSON.stringify(off.llm));
@@ -1754,13 +2255,13 @@ await t('三协议：Agent 工具往返（responses 的 function_call_output / a
     assert.deepEqual(st.lastTools, ['doing'], pid + ' mock 侧看到的工具名');
   }
 });
-await t('/auth 不覆盖本地默认档思考设置（同 id 按 key 合并）', async () => {
+await t('/auth 不覆盖本地端点池（旧版清单里的空 values 也不能抹掉思考设置）', async () => {
   const local = TLW('th0', 'key-TH000000', { profile: { id: '', values: { thinking_format: 'zai', reasoning_effort: 'high' } } });
   await sPost('/settings', { workers: [local] });
   await sPost('/auth', { workers: [TLW('th0', 'key-TH000000', { profile: { id: '', values: {} } })] });
   const s = await sGet('/settings');
   const w = s.settings.workers.find((x) => x.id === 'th0');
-  assert.deepEqual(w.profile.values, { thinking_format: 'zai', reasoning_effort: 'high' }, '站点空 values 不应抹掉本地思考设置');
+  assert.deepEqual(w.profile.values, { thinking_format: 'zai', reasoning_effort: 'high' }, '端点池只由设置页维护，/auth 一律不改');
   await sPost('/settings', { workers: [], workerOff: {} });
 });
 await t('思考兼容：默认档按显式格式发出各家参数（真实 mock 请求体）', async () => {
@@ -1897,7 +2398,7 @@ await t('绑书会话系统提示含【当前项目】；无书会话不含', as
 await t('清理：项目化测试服务器', () => { projServer.close(); });
 
 console.log('== Agent 工作区（workspace_run / workspace_apply） ==');
-const WS_ROOT = path.join(here, '.tmp-ws-root');
+const WS_ROOT = path.join(TEST_ROOT, 'ws-root');
 const WS_BOOK_KEY = `web:mock/mock-import-ws-${RUN}`;
 store.upsertBook({ key: WS_BOOK_KEY, kind: 'web', providerId: 'mock', novelId: `mock-import-ws-${RUN}`, origin: MOCK, title: '工作区测试书' });
 const wsDoing = [];
@@ -1997,6 +2498,7 @@ await t('清理：工作区测试目录 + 工具元数据', () => {
 
 console.log('== 连接配置：/ping、lastSync、白名单、端口持久化 ==');
 const wsRunner = new WorkspaceRunner({ store, pipeline: mkPipeline({}), log: quiet });
+const legacyFixture = new WorkspaceRunner({ store, pipeline: {}, log: quiet, legacyReplay: true });
 // 新增控制面用假实现：只验证路由/状态透传；登录/刷新算法在 auth-test，爬虫加载/回写在 crawler-test。
 const authState = { tokenExp: Date.now() + 7200 * 1000, cleared: false, pushed: [], autoRefresh: true };
 const authSession = {
@@ -2040,7 +2542,7 @@ await t('/ping：无需凭据、带版本', async () => {
   assert.equal(ping.port, 7369);
   assert.ok(String(ping.version).startsWith('v0.8.'));
 });
-await t('/auth 记录 lastSync（origin/UA 摘要/workers 数/auto 标记）→ /status 暴露', async () => {
+await t('/auth 记录 lastSync（origin/UA 摘要/auto 标记；不再记 workers 数）→ /status 暴露', async () => {
   await fetch(`${C}/auth`, {
     method: 'POST', headers: { 'Content-Type': 'application/json', 'User-Agent': 'Mozilla/5.0 (Windows NT) Chrome/140.0.0.0' },
     body: JSON.stringify({ token: 'tok-conn', workers: [TLW('w0', 'k0')], origin: 'https://n.novelia.cc' }),
@@ -2050,7 +2552,7 @@ await t('/auth 记录 lastSync（origin/UA 摘要/workers 数/auto 标记）→ 
   assert.ok(ls && ls.at > 0, JSON.stringify(ls));
   assert.equal(ls.origin, 'https://n.novelia.cc');
   assert.equal(ls.ua, 'Chrome/140', JSON.stringify(ls));
-  assert.equal(ls.workersCount, 1);
+  assert.equal(ls.workersCount, undefined, '端点清单同步已停用');
   assert.equal(ls.tokenSet, true);
   assert.equal(ls.mode, 'manual', '不带 auto 的推送记 manual');
   await fetch(`${C}/auth`, {
@@ -2063,55 +2565,86 @@ await t('/auth 记录 lastSync（origin/UA 摘要/workers 数/auto 标记）→ 
   const settings = await fetch(`${C}/settings`).then((r) => r.json());
   assert.ok(settings.settings.lastSync && settings.settings.lastSync.at > 0, 'GET /settings 也带 lastSync');
 });
-await t('同步请求标志：/auth/request 置位 → /ping.pendingAuth → /auth 清位 → 过期失效', async () => {
+await t('/auth 隔离测试站与正式站，拒绝时不碰凭据、同步记录或待同步请求', async () => {
+  const db = new Store(':memory:');
+  const server = await startServer({ store: db, port: 0, log: quiet, authSession });
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const post = (path, body, origin) => fetch(base + path, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', ...(origin && { Origin: origin }) }, body: JSON.stringify(body),
+  });
+  const site = 'https://n.novelia.cc', mirror = 'https://mirror.example.com';
+  const snapshot = () => ['origin', 'token', 'tokenMeta', 'lastSync', 'authRequest'].map(k => db.getConfig(k));
+  try {
+    assert.equal((await post('/auth', { token: 'site-token', origin: site, auto: true }, site)).status, 200);
+    assert.equal(db.bookOrigin({}), site);
+    assert.equal(db.getConfig('token'), 'site-token');
+    await post('/auth/request', {});
+    const before = snapshot(), pushed = authState.pushed.length;
+    for (const [header, origin, auto] of [
+      [MOCK, MOCK, true], ['http://localhost:19234', 'http://localhost:19234', false],
+      [MOCK, undefined, true], [MOCK, site, true], [site, MOCK, true],
+      [undefined, MOCK, true], [undefined, 'http://192.168.1.2', true], [undefined, 'not a URL', true],
+    ]) {
+      const res = await post('/auth', { token: 'test-page', origin, auto }, header);
+      assert.equal(res.status, 403, `${header} / ${origin}`);
+      assert.equal((await res.json()).ok, false);
+      assert.deepEqual(snapshot(), before);
+      assert.equal(authState.pushed.length, pushed, '应在凭据仲裁前拒绝');
+    }
+    assert.equal((await fetch(base + '/ping').then(r => r.json())).pendingAuth, true);
+    assert.equal((await post('/auth', { token: 'console-token' }, base)).status, 200);
+    assert.equal(db.getConfig('token'), 'console-token');
+    assert.equal(db.getConfig('authRequest'), null);
+    await post('/settings', { origin: site, serve: { origins: [mirror] } });
+    assert.equal((await post('/auth', { token: 'mirror-token', origin: mirror, auto: true }, mirror)).status, 200);
+    assert.equal(db.getConfig('lastSync').origin, mirror);
+    assert.equal(db.bookOrigin({}), site, '镜像同步不切换默认站点');
+    await post('/settings', { origin: MOCK + '/' });
+    assert.equal((await post('/auth', { token: 'mock-token', origin: MOCK, auto: true }, MOCK)).status, 200);
+    assert.equal(db.getConfig('token'), 'mock-token');
+    const mockState = snapshot();
+    assert.equal((await post('/auth', { token: 'site-token', origin: site }, site)).status, 403);
+    assert.equal((await post('/auth', { token: 'other-test' }, 'http://127.0.0.1:19234')).status, 403);
+    assert.deepEqual(snapshot(), mockState, '显式测试库只接收同源测试页面的推送');
+  } finally { server.close(); db.close(); }
+});
+await t('同步请求标志：/auth/request 置位 → /ping.pendingAuth → /auth 清位 → 过期失效（永远不含清单）', async () => {
   const req = await fetch(`${C}/auth/request`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).then((r) => r.json());
   assert.equal(req.ok, true, JSON.stringify(req));
   assert.ok(req.at > 0, JSON.stringify(req));
-  assert.equal(req.withWorkers, false, '缺省只刷凭据（不带翻译器清单）');
+  assert.equal(req.withWorkers, false, '只刷凭据');
   let st = await fetch(`${C}/settings`).then((r) => r.json());
   assert.ok(st.settings.authRequest && st.settings.authRequest.at > 0, 'settings 暴露 authRequest：' + JSON.stringify(st.settings.authRequest));
-  assert.equal(st.settings.authRequest.withWorkers, false, 'authRequest 记录 withWorkers=false');
+  assert.equal(st.settings.authRequest.withWorkers, undefined, 'authRequest 不再带清单语义');
   let ping = await fetch(`${C}/ping`).then((r) => r.json());
   assert.equal(ping.pendingAuth, true, 'ping 报 pendingAuth');
-  assert.equal(ping.pendingAuthWorkers, false, '缺省不带清单：pendingAuthWorkers=false（401 自愈不会覆盖端点池）');
+  assert.equal(ping.pendingAuthWorkers, false, '永久 false：没有清单同步');
   await fetch(`${C}/auth`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: 'tok-sync-req' }) });
   ping = await fetch(`${C}/ping`).then((r) => r.json());
   assert.equal(ping.pendingAuth, false, '收到推送后清位');
   st = await fetch(`${C}/settings`).then((r) => r.json());
   assert.equal(st.settings.authRequest, null);
-  // 显式「导入翻译器」：withWorkers=true 时两个字段都为 true
-  await fetch(`${C}/auth/request`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ withWorkers: true }) });
+  // 旧版控制台/旧版脚本仍传 withWorkers=true：服务端明确忽略
+  const legacy = await fetch(`${C}/auth/request`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ withWorkers: true }) }).then((r) => r.json());
+  assert.equal(legacy.withWorkers, false, 'withWorkers 请求被忽略');
   ping = await fetch(`${C}/ping`).then((r) => r.json());
   assert.equal(ping.pendingAuth, true);
-  assert.equal(ping.pendingAuthWorkers, true, '显式请求才连带翻译器清单');
-  // 同窗口内的仅凭据写入（401 自愈 / lg-import / lg-readback）不得降级已挂起的导入请求
-  await fetch(`${C}/auth/request`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-  ping = await fetch(`${C}/ping`).then((r) => r.json());
-  assert.equal(ping.pendingAuthWorkers, true, '仅凭据请求不降级挂起的翻译器导入：' + JSON.stringify(ping));
-  // 只带 token 的推送不满足「要清单」的请求 → 保留标志，等下一次带 workers 的推送
-  await fetch(`${C}/auth`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: 'tok-sync-req-2' }) });
-  ping = await fetch(`${C}/ping`).then((r) => r.json());
-  assert.equal(ping.pendingAuth, true, '仅凭据推送不满足导入请求，标志保留');
-  assert.equal(ping.pendingAuthWorkers, true);
-  // 带 workers 的推送才清位
-  await fetch(`${C}/auth`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: 'tok-sync-req-3', workers: [TLW('w0', 'k0')] }) });
-  ping = await fetch(`${C}/ping`).then((r) => r.json());
-  assert.equal(ping.pendingAuth, false, '清单送达后清位');
-  // 紧随其后的仅凭据推送不得抹掉「清单已到达」的证据（控制台导入按钮按它判成功）
+  assert.equal(ping.pendingAuthWorkers, false, '即使请求带 withWorkers，/ping 也不报清单同步');
   st = await fetch(`${C}/settings`).then((r) => r.json());
-  assert.ok(st.settings.lastSync.lastWorkersAt > 0, '带清单推送应记 lastWorkersAt：' + JSON.stringify(st.settings.lastSync));
-  const workersAt = st.settings.lastSync.lastWorkersAt;
-  await fetch(`${C}/auth`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: 'tok-sync-req-4' }) });
+  assert.equal(st.settings.authRequest.withWorkers, undefined);
+  // 无论带不带 workers，/auth 都清位且不动端点池
+  const beforePool = (await fetch(`${C}/settings`).then((r) => r.json())).settings.workers.map((w) => w.id);
+  await fetch(`${C}/auth`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: 'tok-sync-req-2', workers: [TLW('w0', 'k0')] }) });
+  ping = await fetch(`${C}/ping`).then((r) => r.json());
+  assert.equal(ping.pendingAuth, false, '带 workers 的旧版推送同样清位');
   st = await fetch(`${C}/settings`).then((r) => r.json());
-  assert.equal(st.settings.lastSync.workersCount, null, '这次是仅凭据推送');
-  assert.equal(st.settings.lastSync.lastWorkersAt, workersAt, 'lastWorkersAt 不被仅凭据推送覆盖');
-  assert.equal(st.settings.lastSync.lastWorkersCount, 1, 'lastWorkersCount 保留上次清单数量');
+  assert.deepEqual(st.settings.workers.map((w) => w.id), beforePool, '端点池不被旧版推送改动');
   // 过期语义：5 分钟前的请求不再算数（防陈旧请求把 token 又推一遍）
-  await fetch(`${C}/auth/request`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ withWorkers: true }) });
-  store.setConfig('authRequest', { at: Date.now() - 6 * 60 * 1000, withWorkers: true });
+  await fetch(`${C}/auth/request`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+  store.setConfig('authRequest', { at: Date.now() - 6 * 60 * 1000 });
   ping = await fetch(`${C}/ping`).then((r) => r.json());
-  assert.equal(ping.pendingAuth, false, '过期请求不算数（带清单与不带清单都失效才能走到这里）');
-  assert.equal(ping.pendingAuthWorkers, false, '过期请求也不带清单信号');
+  assert.equal(ping.pendingAuth, false, '过期请求不算数');
+  assert.equal(ping.pendingAuthWorkers, false);
   store.setConfig('authRequest', null);
 });
 await t('/auth/request 空 body / 坏 JSON 按仅凭据处理，不 500', async () => {
@@ -2152,49 +2685,38 @@ await t('/workspace 初始：空队列、默认分段/上下文、/ping.pendingW
   assert.equal(ping.pendingWorkspace, false);
   assert.equal(ping.pendingWorkspaceOps, 0);
 });
-await t('快照：未完成 web 入队；local 仅镜像；已完成不导入；记录独立镜像', async () => {
+await t('站点快照同步已停用：/workspace/snapshot 返回 disabled，不入队、不写镜像、不墓碑', async () => {
+  store.db.exec('DELETE FROM workspace_jobs; DELETE FROM workspace_ops; DELETE FROM locks;');
   const r = await wsPost('/workspace/snapshot', {
     origin: 'https://n.novelia.cc', page: '/workspace/gpt-pipeline', auto: true, readable: true,
     workersCount: 2, uncompletedCount: 2,
     jobs: [
       { task: WS_TASK, description: 'web sync', createAt: 1, progress: { finished: 1, total: 4, error: 0 } },
       { task: 'local/v1', description: '本地书架', createAt: 2, progress: {} },
-      { task: 'web/mock/ws-done', description: 'done', createAt: 3, finishAt: 4, progress: { finished: 1, total: 1 } },
     ],
-    records: [
-      { task: 'web/mock/ws-done', description: 'done', createAt: 3, finishAt: 4, progress: { finished: 1, total: 1 } },
-      { task: 'web/mock/ws-rec', description: 'record', createAt: 6, progress: { finished: 1, total: 3 } },
-    ],
+    records: [{ task: 'web/mock/ws-done', description: 'done', createAt: 3, finishAt: 4, progress: { finished: 1, total: 1 } }],
   });
   assert.equal(r.status, 200, JSON.stringify(r.data));
-  assert.equal(r.data.imported, 1, JSON.stringify(r.data));
-  assert.equal(r.data.records, 2, JSON.stringify(r.data));
-  assert.equal(r.data.unsupported, 1, JSON.stringify(r.data));
+  assert.equal(r.data.disabled, true, '快照导入已停用：' + JSON.stringify(r.data));
+  assert.equal(r.data.imported, 0);
   const st = await wsGet();
-  assert.equal(st.queue.length, 3, JSON.stringify(st.queue));
-  assert.equal(st.queue.filter((x) => x.state === 'pending').length, 1);
-  assert.equal(st.queue[0].state, 'pending');
-  assert.equal(st.queue[0].kind, 'web');
-  assert.equal(st.queue[0].bookKey, 'web:mock/ws-sync-1');
-  assert.equal(st.queue[0].url, 'https://n.novelia.cc/novel/mock/ws-sync-1');
-  assert.equal(st.siteJobs.length, 3);
-  assert.equal(st.siteRecords.length, 2);
-  assert.equal(st.siteRecords.find((j) => j.task === 'web/mock/ws-rec').finished, false);
-  assert.equal(st.siteRecords.find((j) => j.task === 'web/mock/ws-rec').url, 'https://n.novelia.cc/novel/mock/ws-rec');
-  assert.equal(st.siteJobs.find((j) => j.task === 'local/v1').supported, false);
-  assert.ok(st.siteJobs.find((j) => j.task === 'local/v1').reason.includes('本地'));
-  assert.equal(st.snapshot.workersCount, 2);
-  assert.equal(st.snapshot.origin, 'https://n.novelia.cc');
-  assert.equal(st.snapshot.records, 2);
+  assert.equal(st.queue.length, 0, '不得从快照入队');
+  assert.equal((st.siteJobs || []).length, 0, '不再保留站点快照镜像');
+  assert.equal((st.siteRecords || []).length, 0);
+  assert.equal(st.snapshot, null, '不再记录快照');
+  const persistedSnap = store.getConfig('workspaceSnapshot');
+  assert.ok(persistedSnap === null || persistedSnap === undefined, '快照不落库：' + JSON.stringify(persistedSnap));
 });
-await t('手动同步：/workspace/request → /ping.pendingWorkspace=true → 快照到达清位', async () => {
+await t('手动同步已停用：/workspace/request 返回 disabled，且不会置 pendingWorkspace', async () => {
   const req = await wsPost('/workspace/request', {});
   assert.equal(req.status, 200, JSON.stringify(req.data));
-  let ping = await fetch(`${C}/ping`).then((r) => r.json());
-  assert.equal(ping.pendingWorkspace, true);
-  await wsPost('/workspace/snapshot', { readable: false, jobs: [] });
-  ping = await fetch(`${C}/ping`).then((r) => r.json());
-  assert.equal(ping.pendingWorkspace, false, '收到快照后清位');
+  assert.equal(req.data.disabled, true);
+  const req2 = await wsPost('/workspace/request', { mode: 'additive' });
+  assert.equal(req2.status, 200, '旧 mode 也照常应答，不再校验：' + JSON.stringify(req2.data));
+  assert.equal(req2.data.disabled, true);
+  const ping = await fetch(`${C}/ping`).then((r) => r.json());
+  assert.equal(ping.pendingWorkspace, false, '/ping 不再请求站点推快照');
+  assert.equal(store.getConfig('workspaceSyncRequest'), undefined, '不落同步请求标记');
 });
 await t('配置：segLength 最小 100、segMaxLines 1..200、prevSegLength 可为 0、段数 0..20、autoImport 开关', async () => {
   const r = await wsPost('/workspace/config', { segLength: 5, segMaxLines: 0, prevSegLength: -1, prevSegCount: -1, nextSegCount: 99, autoImport: false });
@@ -2212,6 +2734,7 @@ await t('配置：segLength 最小 100、segMaxLines 1..200、prevSegLength 可�
   await wsPost('/workspace/config', { segLength: 1500, segMaxLines: 20, prevSegLength: 3000, prevSegCount: 2, nextSegCount: 1, autoImport: true });
 });
 await t('控制面：重试/置顶/置底/删除；运行中删除 400', async () => {
+  wsRunner.addTasks([WS_TASK]);
   store.updateWorkspaceJob(WS_TASK, { state: 'failed', error: 'mock fail' });
   let r = await wsPost('/workspace/control', { action: 'retry', task: WS_TASK });
   assert.equal(r.status, 200, JSON.stringify(r.data));
@@ -2220,7 +2743,7 @@ await t('控制面：重试/置顶/置底/删除；运行中删除 400', async (
   assert.equal(r.status, 200, JSON.stringify(r.data));
   r = await wsPost('/workspace/control', { action: 'move-bottom', task: WS_TASK });
   assert.equal(r.status, 200, JSON.stringify(r.data));
-  await wsPost('/workspace/snapshot', {
+  legacyFixture.importSnapshot({
     readable: true,
     jobs: [
       { task: WS_TASK, description: 'web sync', createAt: 1, progress: { finished: 1, total: 4, error: 0 } },
@@ -2252,7 +2775,7 @@ await t('控制面：reorder / clear-queue / clear-records（对齐旧 GPT 工�
   store.clearWorkspaceJobs('failed');
   store.clearWorkspaceJobs('done');
   store.clearWorkspaceJobs('ignored');
-  await wsPost('/workspace/snapshot', {
+  legacyFixture.importSnapshot({
     readable: true,
     jobs: [
       { task: 'web/mock/ws-o1', description: 'o1', createAt: 11, progress: { finished: 0, total: 2 } },
@@ -2280,13 +2803,8 @@ await t('控制面：reorder / clear-queue / clear-records（对齐旧 GPT 工�
   r = await wsPost('/workspace/control', { action: 'clear-records' });
   assert.equal(r.status, 200, JSON.stringify(r.data));
   assert.equal(store.getWorkspaceJob('web/mock/ws-o1'), null);
-  // 写回 op 里带上了任务列表
-  const claim = await wsPost('/workspace/ops/claim', { claimId: 'tm-clear-1', limit: 20 });
-  const kinds = claim.data.ops.map((x) => x.kind);
-  assert.ok(kinds.includes('reorder'), JSON.stringify(kinds));
-  assert.ok(kinds.includes('clear-queue'), JSON.stringify(kinds));
-  assert.ok(kinds.includes('clear-records'), JSON.stringify(kinds));
-  await wsPost('/workspace/ops/ack', { claimId: 'tm-clear-1', results: claim.data.ops.map((x) => ({ id: x.id, ok: true })) });
+  assert.deepEqual(store.db.prepare('SELECT kind FROM workspace_ops').all(), []);
+  for (const action of ['ops-retry', 'reimport']) assert.equal((await wsPost('/workspace/control', { action })).data.disabled, true);
 });
 await t('控制面：retry-all 覆盖 ignored；top 参数置顶', async () => {
   store.db.exec('DELETE FROM workspace_ops');
@@ -2294,7 +2812,7 @@ await t('控制面：retry-all 覆盖 ignored；top 参数置顶', async () => {
   store.clearWorkspaceJobs('failed');
   store.clearWorkspaceJobs('done');
   store.clearWorkspaceJobs('ignored');
-  await wsPost('/workspace/snapshot', {
+  legacyFixture.importSnapshot({
     readable: true,
     jobs: [{ task: 'web/mock/ws-r1', description: 'r1', createAt: 21, progress: { finished: 0, total: 2 } }],
   });
@@ -2302,17 +2820,14 @@ await t('控制面：retry-all 覆盖 ignored；top 参数置顶', async () => {
   let r = await wsPost('/workspace/control', { action: 'retry-all' });
   assert.equal(r.status, 200, JSON.stringify(r.data));
   assert.equal(store.getWorkspaceJob('web/mock/ws-r1').state, 'pending', 'ignored 也被重置');
-  const claim = await wsPost('/workspace/ops/claim', { claimId: 'tm-ra-1', limit: 10 });
-  const op = claim.data.ops.find((x) => x.kind === 'retry-all');
-  assert.ok(op, 'retry-all op 已入队');
-  assert.equal(op.payload.top, false);
-  await wsPost('/workspace/ops/ack', { claimId: 'tm-ra-1', results: claim.data.ops.map((x) => ({ id: x.id, ok: true })) });
+  let ops = store.db.prepare("SELECT payloadJson FROM workspace_ops WHERE kind='retry-all'").all();
+  assert.equal(ops.length, 0);
+  store.db.exec('DELETE FROM workspace_ops');
   store.updateWorkspaceJob('web/mock/ws-r1', { state: 'failed' });
   r = await wsPost('/workspace/control', { action: 'retry-all', top: true });
   assert.equal(r.status, 200, JSON.stringify(r.data));
-  const claim2 = await wsPost('/workspace/ops/claim', { claimId: 'tm-ra-2', limit: 10 });
-  assert.equal(claim2.data.ops.find((x) => x.kind === 'retry-all').payload.top, true);
-  await wsPost('/workspace/ops/ack', { claimId: 'tm-ra-2', results: claim2.data.ops.map((x) => ({ id: x.id, ok: true })) });
+  ops = store.db.prepare("SELECT payloadJson FROM workspace_ops WHERE kind='retry-all'").all();
+  assert.equal(ops.length, 0);
 });
 await t('控制面 add：批量/对象/去重/不可执行/重复；origin=daemon', async () => {
   store.db.exec('DELETE FROM workspace_jobs; DELETE FROM workspace_ops; DELETE FROM locks;');
@@ -2331,7 +2846,10 @@ await t('控制面 add：批量/对象/去重/不可执行/重复；origin=daemo
   assert.equal(rowA.origin, 'daemon');
   assert.equal(rowA.state, 'pending');
   assert.equal(rowA.description, '原生 A');
-  assert.ok(rowA.logs.some((x) => String(x.msg).includes('n.novelia.cc')), JSON.stringify(rowA.logs));
+  assert.equal(rowA.logCount, 1, JSON.stringify(rowA));
+  assert.deepEqual(rowA.logs, [], '轮询默认不给非活动行带日志');
+  const stTail = await fetch(`${C}/workspace?logs=tail`).then((r) => r.json());
+  assert.ok(stTail.queue.find((x) => x.task === a).logs.some((x) => String(x.msg).includes('n.novelia.cc')), 'logs=tail 可取回日志');
   r = await wsPost('/workspace/control', { action: 'add', tasks: [a] });
   assert.equal(r.data.result.added, 0);
   assert.equal(r.data.result.existing, 1);
@@ -2368,7 +2886,7 @@ await t('控制面 add：top 精确顺序 / 单数 task / 空任务 400 / 混合
   assert.equal(r.data.result.unsupported.length, 1);
   store.db.exec('DELETE FROM workspace_jobs; DELETE FROM workspace_ops;');
 });
-await t('控制面 clear-done：site/native 都删，只写 site 的 clear-done op', async () => {
+await t('控制面 clear-done：site/native 都删，零写回', async () => {
   store.db.exec('DELETE FROM workspace_jobs; DELETE FROM workspace_ops; DELETE FROM locks;');
   const site = `web/mock/done-site-${RUN}?level=all`;
   const native = `web/mock/done-native-${RUN}?level=all`;
@@ -2381,38 +2899,32 @@ await t('控制面 clear-done：site/native 都删，只写 site 的 clear-done 
   const st = await wsGet();
   assert.equal(st.queue.some((x) => x.task === site || x.task === native), false);
   const ops = store.db.prepare('SELECT kind, task, payloadJson FROM workspace_ops').all();
-  assert.equal(ops.length, 1, JSON.stringify(ops));
-  assert.equal(ops[0].kind, 'clear-done');
+  assert.equal(ops.length, 0, JSON.stringify(ops));
   store.db.exec('DELETE FROM workspace_ops');
 });
-await t('原生任务：快照不覆盖/不墓碑/不产生站点写回', async () => {
+await t('原生任务：快照停用后不入队、不覆盖、不墓碑；控制面操作不对外宣称写回', async () => {
+  store.db.exec('DELETE FROM workspace_jobs; DELETE FROM workspace_ops;');
   const native = `web/mock/native-keep-${RUN}?level=all`;
-  const site = `web/mock/native-site-${RUN}?level=all`;
   await wsPost('/workspace/control', { action: 'add', tasks: [native] });
-  await wsPost('/workspace/snapshot', {
+  const r0 = await wsPost('/workspace/snapshot', {
     readable: true,
-    jobs: [{ task: site, description: 'site', createAt: 40, progress: { finished: 0, total: 2 } }],
+    jobs: [{ task: `web/mock/native-site-${RUN}?level=all`, description: 'site', createAt: 40, progress: { finished: 0, total: 2 } }],
     records: [{ task: native, description: 'site record', createAt: 41, finishAt: 42, progress: { finished: 1, total: 1 } }],
   });
-  assert.equal(store.getWorkspaceJob(native).state, 'pending', '站点完成记录不能覆盖原生任务');
+  assert.equal(r0.data.disabled, true);
+  assert.equal(store.getWorkspaceJob(native).state, 'pending', '快照已停用：原生任务不被站点完成记录覆盖');
   assert.notEqual(store.getWorkspaceJob(native).description, 'site record', '描述也不被快照改');
-  await wsPost('/workspace/snapshot', { readable: true, jobs: [], records: [] });
-  assert.equal(store.getWorkspaceJob(native).state, 'pending', '空快照不墓碑原生任务');
-  assert.equal(store.getWorkspaceJob(site).state, 'ignored');
-  // 站点任务删除写 op；原生任务的所有操作都不写
-  let r = await wsPost('/workspace/control', { action: 'delete', task: site });
-  assert.equal(r.status, 200, JSON.stringify(r.data));
-  assert.ok((await fetch(`${C}/ping`).then((x) => x.json())).pendingWorkspaceOps >= 1, '站点删除照常写回');
-  store.db.exec('DELETE FROM workspace_ops');
-  r = await wsPost('/workspace/control', { action: 'retry', task: native });
+  assert.equal(store.getWorkspaceJob(`web/mock/native-site-${RUN}?level=all`), null, '站点任务不会从快照入队');
+  // 原生任务的操作只动本地队列；/ping 永远不报站点写回
+  let r = await wsPost('/workspace/control', { action: 'retry', task: native });
   assert.equal(r.status, 200, JSON.stringify(r.data));
   r = await wsPost('/workspace/control', { action: 'reorder', tasks: [native] });
   assert.equal(r.status, 200, JSON.stringify(r.data));
-  let ping = await fetch(`${C}/ping`).then((x) => x.json());
-  assert.equal(ping.pendingWorkspaceOps, 0, '重试/重排不写站点');
+  const ping = await fetch(`${C}/ping`).then((x) => x.json());
+  assert.equal(ping.pendingWorkspaceOps, 0, '不再向站点写回');
   r = await wsPost('/workspace/control', { action: 'delete', task: native });
   assert.equal(r.status, 200, JSON.stringify(r.data));
-  assert.equal((await fetch(`${C}/ping`).then((x) => x.json())).pendingWorkspaceOps, 0, '删除不写站点');
+  assert.equal(store.getWorkspaceJob(native), null);
   store.db.exec('DELETE FROM workspace_ops');
 });
 await t('书锁 API：/workspace.locks 摘要；clear-lock 需 force；clear-dead-locks 只清死/过期', async () => {
@@ -2534,12 +3046,21 @@ await t('/workspace 暴露 auth 摘要；/auth/config 立即保存自动续期�
   assert.equal(r2.data.auth.autoRefresh, true);
 });
 await t('/settings 的 workers 带协议与调度统计（设置页端点卡片用）', async () => {
+  // /auth 已不再写端点池：这里自己种一个端点（随后清掉，避免影响后续用例）
+  await fetch(`${C}/settings`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ workers: [mkW('stat-w', 'stat-k')], workerOff: {} }),
+  });
   const settings = await fetch(`${C}/settings`).then((r) => r.json());
   assert.equal(settings.ok, true);
   const w = (settings.settings.workers || [])[0];
   assert.ok(w, '有端点');
   assert.ok(typeof w.protocol === 'string' && w.protocol.length > 0, JSON.stringify(w));
   assert.ok('translate' in w && 'agent' in w, '带两个调度器的观测：' + JSON.stringify(Object.keys(w)));
+  await fetch(`${C}/settings`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ workers: [], workerOff: {} }),
+  });
 });
 await t('/ui 不缓存；页面含账号块与队列工具条、不含已删的端点折叠', async () => {
   const res = await fetch(`${C}/ui`);
@@ -2552,143 +3073,48 @@ await t('/ui 不缓存；页面含账号块与队列工具条、不含已删的�
   assert.ok(html.includes('id="ws-queue-filter"') && html.includes('id="ws-clear-queue"') && html.includes('id="ws-clear-records"'), '队列筛选/清空按钮在');
   assert.ok(!html.includes('ws-pool-fold'), '工作区页不再有只读端点折叠');
   assert.ok(html.includes('id="ws-pool-manage"'), '改为跳设置页端点池');
-  assert.ok(html.includes('id="ws-revive-tombstones"'), '恢复墓碑任务按钮在');
+  assert.ok(!html.includes('id="ws-revive-tombstones"'), '墓碑恢复按钮随快照同步一起移除');
+  assert.ok(!html.includes('id="ws-sync-fold"') && !html.includes('id="ws-fetch-new"'), '同步与恢复折叠已移除');
 });
 
-await t('墓碑 origin 守卫：mock/他站 origin 快照不墓碑；清理 API 恢复墓碑行', async () => {
+await t('墓碑恢复 API 仍可用（历史数据）：只恢复墓碑文案的站点行，原生行不动', async () => {
   store.db.exec('DELETE FROM workspace_jobs; DELETE FROM workspace_ops; DELETE FROM locks;');
   const siteTask = `web/mock/tomb-site-${RUN}?level=all`;
-  // 站点 origin 快照种进一条 site 行
-  let r = await wsPost('/workspace/snapshot', {
-    origin: 'https://n.novelia.cc', readable: true,
-    jobs: [{ task: siteTask, description: 'site', createAt: 5, progress: { finished: 0, total: 2 } }],
-  });
-  assert.equal(r.status, 200, JSON.stringify(r.data));
-  assert.equal(r.data.imported, 1, JSON.stringify(r.data));
-  let st = await wsGet();
-  const rowIn = (s) => s.queue.find((x) => x.task === siteTask);
-  assert.equal((rowIn(st) || {}).state, 'pending', JSON.stringify(st.queue));
-  assert.equal(st.tombstones, 0);
-  // mock origin 的空可读快照：只镜像，不打墓碑（2026-10-23 生产事故的形态）
-  r = await wsPost('/workspace/snapshot', { origin: 'http://127.0.0.1:8788', readable: true, jobs: [], records: [] });
-  assert.equal(r.status, 200, JSON.stringify(r.data));
-  assert.equal(r.data.tombstoneSkipped, true, JSON.stringify(r.data));
-  st = await wsGet();
-  assert.equal((rowIn(st) || {}).state, 'pending', 'mock origin 不墓碑');
-  assert.equal(st.tombstones, 0);
-  // 他站 origin 同样拒绝
-  r = await wsPost('/workspace/snapshot', { origin: 'https://mirror.example.com', readable: true, jobs: [], records: [] });
-  assert.equal(r.data.tombstoneSkipped, true, JSON.stringify(r.data));
-  // 空 origin（旧调用路径）保持旧行为：可以墓碑
-  await wsPost('/workspace/snapshot', { readable: true, jobs: [], records: [] });
-  st = await wsGet();
-  assert.equal((rowIn(st) || {}).state, 'ignored', JSON.stringify(st.queue));
-  assert.equal(st.tombstones, 1, '墓碑计数');
-  // 清理 API：恢复为待处理、保留进度、计数归零
+  const nativeTask = `web/mock/tomb-native-${RUN}?level=all`;
+  store.addWorkspaceJob({ task: siteTask, bookKey: 'web:mock/tomb-site', kind: 'web', origin: 'site', state: 'ignored', sortOrder: 1 });
+  store.updateWorkspaceJob(siteTask, { state: 'ignored', error: TOMBSTONE_MARKER });
+  wsRunner.addTasks([nativeTask]);
+  store.updateWorkspaceJob(nativeTask, { state: 'ignored', error: TOMBSTONE_MARKER });
   const rv = await wsPost('/workspace/control', { action: 'revive-tombstones' });
   assert.equal(rv.status, 200, JSON.stringify(rv.data));
   assert.equal(rv.data.result.revived, 1, JSON.stringify(rv.data.result));
-  assert.equal(rv.data.result.tombstones, 0, JSON.stringify(rv.data.result));
-  const row = store.getWorkspaceJob(siteTask);
-  assert.equal(row.state, 'pending', '墓碑行已恢复');
-  assert.equal(row.error, '');
-  assert.equal(row.siteProgress.total, 2, '站点进度保留');
-  // 无墓碑时幂等
+  assert.equal(store.getWorkspaceJob(siteTask).state, 'pending', '站点墓碑行已恢复');
+  assert.equal(store.getWorkspaceJob(nativeTask).state, 'ignored', '原生行不参与恢复');
   const rv2 = await wsPost('/workspace/control', { action: 'revive-tombstones' });
   assert.equal(rv2.data.result.revived, 0, JSON.stringify(rv2.data.result));
-  store.db.exec('DELETE FROM workspace_jobs');
+  store.db.exec('DELETE FROM workspace_jobs; DELETE FROM workspace_ops;');
 });
-await t('模式化导入（HTTP）：request mode 置一次性标记；补抓一次后回落正常语义；非法 mode 400', async () => {
-  store.db.exec('DELETE FROM workspace_jobs; DELETE FROM workspace_ops; DELETE FROM locks;');
-  const t1 = `web/mock/mode-a-${RUN}?level=all`;
-  const t2 = `web/mock/mode-b-${RUN}?level=all`;
-  // 非法 mode → 400
-  let r = await wsPost('/workspace/request', { mode: 'nope' });
-  assert.equal(r.status, 400, JSON.stringify(r.data));
-  // 先种一条已有站点行（种数据的快照必须在 request 置位「之前」，否则会把一次性标记消费掉）
-  await wsPost('/workspace/snapshot', {
-    origin: 'https://n.novelia.cc', readable: true, auto: false,
-    jobs: [{ task: t1, description: '已有', createAt: 1, progress: { finished: 1, total: 3 } }],
-  });
-  // 置位补抓：request 成功 + pendingWorkspace 置位（/ping 探得到）
-  r = await wsPost('/workspace/request', { mode: 'additive' });
-  assert.equal(r.status, 200, JSON.stringify(r.data));
-  assert.equal(r.data.mode, 'additive', JSON.stringify(r.data));
-  const ping = await fetch(`${C}/ping`).then((x) => x.json());
-  assert.equal(ping.pendingWorkspace, true, JSON.stringify(ping));
-  r = await wsPost('/workspace/snapshot', {
-    origin: 'https://n.novelia.cc', readable: true, auto: false,
-    jobs: [
-      { task: t1, description: '已有（站点侧进度变了）', createAt: 1, progress: { finished: 2, total: 3 } },
-      { task: t2, description: '新任务', createAt: 8, progress: { finished: 0, total: 2 } },
-    ],
-  });
-  assert.equal(r.data.additive, true, JSON.stringify(r.data));
-  assert.equal(r.data.imported, 1, JSON.stringify(r.data));
-  assert.equal(r.data.skippedExisting, 1, JSON.stringify(r.data));
-  const row1 = store.getWorkspaceJob(t1);
-  assert.equal(row1.state, 'pending', JSON.stringify(row1));
-  assert.equal(row1.siteProgress.finished, 1, '已有行站点进度不动');
-  assert.notEqual(row1.description, '已有（站点侧进度变了）', '描述不覆盖');
-  assert.equal(store.getWorkspaceJob(t2).state, 'pending');
-  // 一次性：第二份快照回落正常语义（会把 pending 行按站点进度标 done）
-  r = await wsPost('/workspace/snapshot', {
-    origin: 'https://n.novelia.cc', readable: true, auto: true,
-    jobs: [{ task: t1, description: '已有', createAt: 1, finishAt: 77, progress: { finished: 3, total: 3 } }],
-  });
-  assert.notEqual(r.data.additive, true, JSON.stringify(r.data));
-  assert.equal(store.getWorkspaceJob(t1).state, 'done', JSON.stringify(r.data));
-  // mock 页面应答的不可读快照不消费标记（再置位、推不可读、再推可信才消费）
-  await wsPost('/workspace/request', { mode: 'additive' });
-  r = await wsPost('/workspace/snapshot', { readable: false, jobs: [] });
-  assert.notEqual(r.data.additive, true, JSON.stringify(r.data));
-  assert.equal(Number(store.getConfig('workspaceModesOnce').additive) > 0, true, '不可读不消费');
-  r = await wsPost('/workspace/snapshot', { origin: 'https://n.novelia.cc', readable: true, jobs: [{ task: `web/mock/mode-c-${RUN}?level=all`, description: 'c', createAt: 12, progress: {} }] });
-  assert.equal(r.data.additive, true, JSON.stringify(r.data));
-  assert.deepEqual(store.getConfig('workspaceModesOnce'), {}, JSON.stringify(store.getConfig('workspaceModesOnce')));
-  store.db.exec('DELETE FROM workspace_jobs');
-});
-await t('站点已完成：daemon 待处理行标 done（不自动开跑）', async () => {
-  await wsPost('/workspace/snapshot', { readable: true, jobs: [{ task: WS_TASK, description: 'web sync', createAt: 5, progress: { finished: 0, total: 4 } }] });
-  assert.equal(store.getWorkspaceJob(WS_TASK).state, 'pending');
-  const r = await wsPost('/workspace/snapshot', { readable: true, jobs: [{ task: WS_TASK, description: 'web sync', createAt: 5, finishAt: 9, progress: { finished: 4, total: 4 } }] });
-  assert.equal(r.data.finished, 1, JSON.stringify(r.data));
-  assert.equal(store.getWorkspaceJob(WS_TASK).state, 'done');
-  assert.equal(wsRunner.running, false, '同步完成不会自动开跑');
-});
-await t('写回操作：pendingWorkspaceOps → claim → ack 失败 → ops/retry → 再 claim', async () => {
+await t('站点写回路由已停用：claim 永远空、ack/retry 幂等 200、/ping 恒 0', async () => {
   store.db.exec('DELETE FROM workspace_ops');
-  await wsPost('/workspace/snapshot', { readable: true, jobs: [{ task: 'web/mock/ws-ops', description: 'ops', createAt: 30, progress: { finished: 0, total: 2 } }] });
+  legacyFixture.importSnapshot({ readable: true, jobs: [{ task: 'web/mock/ws-ops', description: 'ops', createAt: 30, progress: { finished: 0, total: 2 } }] });
   store.updateWorkspaceJob('web/mock/ws-ops', { state: 'failed', error: 'x' });
   await wsPost('/workspace/control', { action: 'retry', task: 'web/mock/ws-ops' });
-  let ping = await fetch(`${C}/ping`).then((r) => r.json());
-  assert.equal(ping.pendingWorkspaceOps, 1, JSON.stringify(ping));
-  let claim = await wsPost('/workspace/ops/claim', { claimId: 'tm-test-1', limit: 10 });
+  const ping = await fetch(`${C}/ping`).then((r) => r.json());
+  assert.equal(ping.pendingWorkspaceOps, 0, '/ping 不再播报写回队列');
+  const claim = await wsPost('/workspace/ops/claim', { claimId: 'tm-test-1', limit: 10 });
   assert.equal(claim.status, 200, JSON.stringify(claim.data));
-  assert.equal(claim.data.ops.length, 1, JSON.stringify(claim.data));
-  assert.equal(claim.data.ops[0].kind, 'retry');
-  assert.equal(claim.data.ops[0].task, 'web/mock/ws-ops');
-  ping = await fetch(`${C}/ping`).then((r) => r.json());
-  assert.equal(ping.pendingWorkspaceOps, 0, 'inflight 不再计入 pending');
-  let ack = await wsPost('/workspace/ops/ack', { claimId: 'tm-test-1', results: [{ id: claim.data.ops[0].id, ok: false, error: '站点写入失败' }] });
-  assert.equal(ack.status, 200, JSON.stringify(ack.data));
-  assert.equal(ack.data.failed, 1);
-  let st = await wsGet();
-  assert.equal(st.ops.failed, 1);
-  assert.equal(st.ops.lastError, '站点写入失败');
+  assert.equal(claim.data.disabled, true);
+  assert.deepEqual(claim.data.ops, [], '旧版页面拿不到任何写回操作');
+  const ack = await wsPost('/workspace/ops/ack', { claimId: 'tm-test-1', results: [] });
+  assert.equal(ack.status, 200, '缺 claimId 也不再 400（路由已停用）');
+  assert.equal(ack.data.disabled, true);
   const retry = await wsPost('/workspace/ops/retry', {});
-  assert.equal(retry.status, 200, JSON.stringify(retry.data));
-  assert.equal(retry.data.retried, 1);
-  claim = await wsPost('/workspace/ops/claim', { claimId: 'tm-test-2', limit: 10 });
-  assert.equal(claim.data.ops.length, 1);
-  ack = await wsPost('/workspace/ops/ack', { claimId: 'tm-test-2', results: [{ id: claim.data.ops[0].id, ok: true }] });
-  assert.equal(ack.data.applied, 1);
-  st = await wsGet();
-  assert.equal(st.ops.pending + st.ops.inflight + st.ops.failed, 0);
-  await wsPost('/workspace/control', { action: 'delete', task: 'web/mock/ws-ops' });
-  claim = await wsPost('/workspace/ops/claim', { claimId: 'tm-test-3', limit: 10 });
-  await wsPost('/workspace/ops/ack', { claimId: 'tm-test-3', results: (claim.data.ops || []).map((x) => ({ id: x.id, ok: true })) });
-  assert.equal((await wsPost('/workspace/ops/ack', { claimId: '', results: [] })).status, 400);
+  assert.equal(retry.status, 200);
+  assert.equal(retry.data.disabled, true);
+  assert.equal(retry.data.retried, 0);
+  const st = await wsGet();
+  assert.equal(st.pendingSyncAt, 0);
+  store.db.exec('DELETE FROM workspace_jobs; DELETE FROM workspace_ops;');
 });
 await t('站点账号：/auth/status、登录成功/失败、立即刷新、清除；/auth 推送走优先级钩子', async () => {
   let st = await fetch(`${C}/auth/status`).then((r) => r.json());
@@ -2773,7 +3199,8 @@ await t('/ui：GPT 工作区页与控制按钮存在；内嵌脚本可解析', a
   assert.ok(html.includes('id="ws-current-a"') && html.includes('id="ws-current-b"'), '两端点各自当前任务');
   assert.ok(!html.includes('id="ws-confirm"'), '不再要求勾选停止站点 worker');
   assert.ok(html.includes('共享 FIFO · 最多 2 个运行'), '队列说明');
-  assert.ok(html.includes('id="ws-queue"') && html.includes('id="ws-mirror"'));
+  assert.ok(html.includes('id="ws-queue"'));
+  assert.ok(!html.includes('id="ws-mirror"'), '站点快照镜像区块已移除');
   assert.ok(html.includes('id="ws-seglines"'), '每段行数输入');
   assert.ok(html.includes('id="ws-job-log"') && html.includes('id="ws-ops-info"') && html.includes('id="ws-crawler-info"'), '日志/写回/爬虫状态');
   // 端点池已并入设置页：工作区页只留跳转按钮，不再有只读折叠卡
@@ -2789,12 +3216,10 @@ await t('/ui：GPT 工作区页与控制按钮存在；内嵌脚本可解析', a
   assert.ok(html.includes('<option value="daemon">'), '队列筛选含仅 Daemon 原生');
   assert.ok(html.includes('id="ws-locks"') && html.includes('id="ws-clear-dead-locks"'), '运行锁面板');
   assert.ok(html.includes('id="ws-clear-queue"') && html.includes('id="ws-clear-records"'), '清空队列/完成记录');
-  assert.ok(html.includes('id="ws-mirror-fold"') && html.includes('id="ws-mirror-details"'), '站点快照默认折叠容器');
-  const mirrorDetailsTag = (html.match(/<details[^>]*id="ws-mirror-details"[^>]*>/) || [''])[0];
-  assert.ok(mirrorDetailsTag && !/\bopen\b/.test(mirrorDetailsTag), '站点快照默认收起');
-  assert.ok(!html.includes('读写双向'), '不再把快照说成读写双向');
-  assert.ok(html.includes('站点快照（workspace-gpt）'), '站点快照标题');
-  assert.ok(html.includes('id="ws-mirror-age"'), '快照推送时间占位');
+  assert.ok(!html.includes('id="ws-mirror-fold"') && !html.includes('id="ws-mirror-details"'), '站点快照同步已停用，折叠容器移除');
+  assert.ok(html.includes('站点快照同步已停用') || html.includes('站点 workspace 快照同步已停用'), '页面明确说明快照同步已停用');
+  assert.ok(!html.includes('id="ws-autoimport"'), '自动导入站点任务的开关已移除');
+  assert.ok(!html.includes('从站点导入翻译器') && !html.includes('id="pool-import-workers"'), '端点池不再有站点导入入口');
   const script = html.split('<script>')[1].split('</script>')[0];
   new Function(script);
 });
@@ -2874,6 +3299,12 @@ await t('/workspace：返回端点池与当前选择；工作区端点覆盖可�
     assert.equal(store.getConfig('llm').maxInFlight, 2, '并发上限自动提到 2');
     const st2 = await wsGet();
     assert.equal(st2.config.secondaryWorkerId, 'ws-t1');
+    const stSettings = await fetch(`${C}/settings`).then((r) => r.json());
+    assert.deepEqual(
+      (stSettings.settings.workspaceLanes || []).map((l) => l && l.workerId),
+      ['ws-t0', 'ws-t1'],
+      'GET /settings 下发工作区通道当前端点（设置页胶囊菜单用）：' + JSON.stringify(stSettings.settings.workspaceLanes),
+    );
     const collide = await wsPost('/workspace/config', { workerId: 'ws-t1' });
     assert.equal(collide.status, 400, '端点 1 也不能改成与端点 2 相同：' + JSON.stringify(collide));
     assert.equal(wsRunner.getConfig().workerId, 'ws-t0', '冲突时保存不生效');
@@ -3020,8 +3451,7 @@ await t('跨域白名单：内置默认保留 + serve.origins 附加生效', asy
   assert.equal(builtin.status, 200, String(builtin.status));
 });
 await t('serve 端口持久化：config.serve.port + .serve-port 落盘（子进程验证）', async () => {
-  const tmpDb = path.join(here, '.tmp-conn-test.db');
-  for (const suffix of ['', '-wal', '-shm']) { try { fs.unlinkSync(tmpDb + suffix); } catch { } }
+  const tmpDb = path.join(TEST_ROOT, 'conn-test.db');
   const { Store: TmpStore } = await imp('store.mjs');
   const tmpStore = new TmpStore(tmpDb);
   tmpStore.setConfig('serve', { port: 7371 });
@@ -3037,9 +3467,10 @@ await t('serve 端口持久化：config.serve.port + .serve-port 落盘（子进
   const portOnDisk = fs.existsSync(portFile) ? Number(fs.readFileSync(portFile, 'utf8').trim()) : 0;
   try { child.kill('SIGKILL'); } catch { }
   await new Promise((r) => setTimeout(r, 300));
-  for (const suffix of ['', '-wal', '-shm']) { try { fs.unlinkSync(tmpDb + suffix); } catch { } }
-  if (prevPortFile !== null) fs.writeFileSync(portFile, prevPortFile, 'utf8');
-  else { try { fs.unlinkSync(portFile); } catch { } }
+  if (portOnDisk === 7371) {
+    if (prevPortFile !== null) fs.writeFileSync(portFile, prevPortFile, 'utf8');
+    else { try { fs.unlinkSync(portFile); } catch { } }
+  }
   assert.ok(ready, 'daemon 应起在 config.serve.port=7371');
   assert.equal(portOnDisk, 7371, '.serve-port 已写实际端口');
 });
@@ -3096,7 +3527,7 @@ await t('/ui 新结构标记：回到底部、空态容器、内联 markdown 实
   assert.ok(UI_HTML.includes("'msg assistant'") && UI_HTML.includes("'tool'") && UI_HTML.includes("'msg system'"), '消息/工具卡 class 契约');
 });const LGG_BOOK = `mock-trans-lg3-${RUN}`;
 store.upsertBook({ key: `web:mock/${LGG_BOOK}`, kind: 'web', providerId: 'mock', novelId: LGG_BOOK, origin: MOCK, title: 'LG GUI 测试' });
-const lgTmp = { exportsDir: path.join(here, '.tmp-lg-exports'), uploadsDir: path.join(here, '.tmp-lg-uploads') };
+const lgTmp = { exportsDir: path.join(TEST_ROOT, 'lg-exports'), uploadsDir: path.join(TEST_ROOT, 'lg-uploads') };
 for (const d of [lgTmp.exportsDir, lgTmp.uploadsDir]) fs.rmSync(d, { recursive: true, force: true });
 const lgRunner = createLgImportRunner({ store, makeClient, log: quiet });
 const lgReadback = createLgReadbackRunner({ store, makeClient, log: quiet });
@@ -3631,7 +4062,12 @@ console.log('== 审校队列：/reviews API（edit → decide → apply → 回�
     assert.equal(dto.oldParagraphZh.length, 6, JSON.stringify(dto.oldParagraphZh));
   });
   const rvService = createReviewService({ store, makeClient, log: quiet });
-  const rvServer = await startServer({ store, pipeline: null, glossaryPipeline: null, scheduler: null, queue: createJobQueue({ resolveRunner: () => null, log: quiet }), makeClient, engine, port: 7373, log: quiet, reviewService: rvService });
+  const rvEvents = createAgentEvents();
+  const rvScheduler = new LlmScheduler({ engine, store, log: quiet, options: { workers: [] } });
+  const rvLoop = createAgentLoop({ store, chat: createAgentLlm({ scheduler: rvScheduler }).chat, tools: createWriteTools(), log: quiet,
+    options: { deps: { engine, makeClient, review: rvService, enqueue: p => agentQueue.enqueue(p) } } });
+  const rvServer = await startServer({ store, pipeline: null, glossaryPipeline: null, scheduler: null, queue: agentQueue,
+    makeClient, engine, port: 7373, log: quiet, reviewService: rvService, agentLoop: rvLoop, agentEvents: rvEvents });
   const RV = 'http://127.0.0.1:7373';
   const rvGet = async (p) => fetch(RV + p).then(async (r) => ({ status: r.status, body: await r.json() }));
   const rvPost = async (p, body) => fetch(RV + p, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then(async (r) => ({ status: r.status, body: await r.json() }));
@@ -3726,6 +4162,93 @@ console.log('== 审校队列：/reviews API（edit → decide → apply → 回�
     } finally { noSvc.close(); }
   });
 
+  await t('自动审校 HTTP：回环授权、选中行独立复核、实传到 mock、回读与助手记录', async () => {
+    const book = { ...rvBook, novelId: `mock-trans-auto-${RUN}`, key: `web:mock/mock-trans-auto-${RUN}` };
+    store.upsertBook(book);
+    const chapters = await rvGet('/reviews/auto/chapters?book=' + encodeURIComponent(book.key));
+    assert.deepEqual(chapters.body.chapters.map(c => c.chapterId), ['t1', 't2', 't3']);
+    const p = await rvService.propose({ book: book.key, chapterId: 't3', edits: [{ n: 1, text: '爱丽丝正在读魔导书。' }, { n: 2, text: '未选中' }] });
+    const id = p.ids[0];
+    const answer = encodeURIComponent(JSON.stringify({ results: [{ id, approve: true, reason: '符合原文及语境' }] }));
+    rvScheduler.setWorkers([mkW('review', 'fake', `?toolcall=judge_edits&toolargs=${answer}`)]);
+    const input = { book: book.key, ids: [id], actions: ['apply'], origin: MOCK };
+    const foreign = await fetch(RV + '/reviews/auto', { method: 'POST', headers: { Origin: 'https://n.novelia.cc' }, body: JSON.stringify(input) });
+    assert.equal(foreign.status, 403);
+    assert.equal((await rvPost('/reviews/auto', { ...input, actions: ['run_translate'] })).status, 400);
+    assert.equal((await rvPost('/reviews/auto', input)).status, 400);
+    assert.equal((await rvPost('/reviews/apply', { auto: { ...input, origin: 'https://example.test' } })).status, 409);
+    const foreignApply = await fetch(RV + '/reviews/apply', { method: 'POST', headers: { Origin: 'https://n.novelia.cc' }, body: JSON.stringify({ auto: input }) });
+    assert.equal(foreignApply.status, 403);
+    const resp = await rvPost('/reviews/apply', { auto: input });
+    assert.equal(resp.status, 202, JSON.stringify(resp.body));
+    const sid = resp.body.sessionId;
+    const { batchId } = resp.body;
+    assert.ok(batchId);
+    if (rvLoop.running(sid)) await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { unsub(); reject(new Error('自动审校超时')); }, 15000);
+      const unsub = rvEvents.subscribe(sid, ev => { if (ev.type === 'turn_end') { clearTimeout(timer); unsub(); resolve(); } });
+    });
+    const log = (await rvGet('/reviews/auto?session=' + sid + '&batch=' + batchId)).body;
+    assert.equal(log.running, false);
+    assert.ok(log.events.every(e => e.batchId === batchId));
+    assert.equal(log.events.at(-1)?.stats?.applied, 1, JSON.stringify(log.events));
+    assert.equal(log.events.filter(e => e.phase === 'step').length, 2);
+    assert.equal((await rvGet('/reviews/auto?session=' + sid + '&after=' + log.events.at(-1).id)).body.events.length, 0);
+    const back = await rvClient.getChapterTask(book, 't3', 'gpt', '', { sync: false });
+    assert.deepEqual(back.oldParagraphZh, ['爱丽丝正在读魔导书。', '【已译】第2行']);
+    assert.equal(store.getChapterEdit(p.ids[1]).state, 'pending');
+    const snap = (await rvGet('/agent/snapshot?session=' + sid)).body;
+    assert.equal(snap.messages[1].toolCalls[0].name, 'delegate_review');
+    assert.equal(snap.messages[1].toolCalls[0].batchId, batchId);
+    assert.equal(snap.messages[2].toolCallId, snap.messages[1].toolCalls[0].id);
+    assert.equal(snap.pendingDecision, null);
+    assert.equal(snap.usage.requests, 2);
+    // 同会话再发一批，确认审批、互斥、分批记录和旧页面的停止按钮互不干扰。
+    const next = { ...input, ids: [p.ids[1]] };
+    // mock 按历史 tool 消息数取下标，第一批的工具回执已占第一个位置。
+    rvScheduler.setWorkers([mkW('review', 'fake', `?toolcall=delegate_review,delegate_review&toolargs=${encodeURIComponent(JSON.stringify(next))}`)]);
+    const parent = await rvPost('/agent/message', { session: sid, message: '继续复核', approvalMode: 'auto' });
+    assert.equal(parent.status, 202);
+    const pending = await pollUntil(() => store.getPendingAgentDecision(sid));
+    assert.ok(pending, '第二批应在等待单独授权');
+    assert.equal(pending.payload.tool, 'delegate_review');
+    const decision = { id: pending.id, status: 'allowed' };
+    const blocked = await fetch(RV + '/agent/decision', { method: 'POST', headers: { Origin: 'https://n.novelia.cc' }, body: JSON.stringify(decision) });
+    assert.equal(blocked.status, 403);
+    assert.equal((await rvPost('/agent/decision', decision)).status, 403);
+    const approval = { session: sid, batchId: pending.payload.batchId, decisionId: pending.id };
+    assert.equal((await rvPost('/reviews/apply', { ...approval, batchId })).status, 409);
+    assert.equal((await rvPost('/reviews/apply', { ...approval, force: true })).status, 409);
+    const call = rvScheduler.call;
+    rvScheduler.call = async (_, { signal }) => {
+      if (!signal.aborted) await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+      return { ok: false, error: 'aborted' };
+    };
+    try {
+      const authorized = await rvPost('/reviews/apply', approval);
+      assert.equal(authorized.status, 202, JSON.stringify(authorized.body));
+      assert.equal(authorized.body.batchId, approval.batchId);
+      assert.equal((await rvPost('/reviews/apply', approval)).status, 409);
+      const step = await pollUntil(() => store.reviewEvents(sid).find(e => e.batchId !== batchId && e.phase === 'step'));
+      assert.ok(step, '第二批应进入子 Agent 复核');
+      const current = step.batchId;
+      assert.ok(current && current !== batchId);
+      assert.equal((await rvGet(`/reviews/auto?session=${sid}&batch=${batchId}`)).body.running, false);
+      assert.equal((await rvGet(`/reviews/auto?session=${sid}&batch=${current}`)).body.running, true);
+      assert.equal((await rvPost('/reviews/apply', { auto: next })).status, 409);
+      assert.equal((await rvPost('/reviews/auto', { ...next, actions: [] })).status, 409);
+      assert.equal((await rvPost('/agent/stop', { session: sid, batchId })).body.stopped, false);
+      assert.equal((await rvPost('/agent/stop', { session: sid, batchId: current })).body.stopped, true);
+      assert.ok(await pollUntil(() => !rvLoop.running(sid)));
+      const stopped = (await rvGet(`/reviews/auto?session=${sid}&batch=${current}`)).body;
+      assert.ok(stopped.events.every(e => e.batchId === current));
+      assert.equal(stopped.events.at(-1).stats.aborted, true);
+      assert.equal(store.getChapterEdit(p.ids[1]).state, 'pending');
+      assert.equal((await rvGet(`/reviews/auto?session=${sid}&batch=${batchId}`)).body.events.length, log.events.length);
+    } finally { rvLoop.stop(sid); rvScheduler.call = call; }
+    store.deleteAgentSession(sid);
+    store.forgetBook(book.key);
+  });
   await t('清理：审校测试服务器', () => { rvServer.close(); });
   store.db.prepare('DELETE FROM chapter_edits WHERE bookKey = ?').run(rvKey);
 }
@@ -3796,9 +4319,8 @@ console.log('== Agent 记忆（/agent/memory + agent-loop 注入 + forgetBook �
 console.log('== Phase 1 P0 回归：JWT 防回退、401 自愈与端点重复 ID 拦截 ==');
 {
   const { AuthSession } = await imp('auth-session.mjs');
-  const p1Db = path.join(os.tmpdir(), `ntr-p1-test-${RUN}.db`);
-  const p1Key = path.join(os.tmpdir(), `ntr-p1-key-${RUN}`);
-  for (const s of ['', '-wal', '-shm']) { try { fs.unlinkSync(p1Db + s); } catch { } }
+  const p1Db = path.join(TEST_ROOT, 'p1.db');
+  const p1Key = path.join(TEST_ROOT, 'p1.key');
   const p1Store = new Store(p1Db);
   const realAuth = new AuthSession({ store: p1Store, keyPath: p1Key, log: quiet });
   const p1Srv = await startServer({
@@ -3863,7 +4385,7 @@ console.log('== Phase 1 P0 回归：JWT 防回退、401 自愈与端点重复 ID
       assert.equal(p1Store.getConfig('workers')[0].id, 'keep-w');
     });
 
-    await t('401 自愈：翻译/术语/质检/工作区遇到 unauthorized 自动置 authRequest 且不降级 withWorkers', async () => {
+    await t('401 自愈：翻译/术语/质检/工作区遇到 unauthorized 自动置仅凭据 authRequest', async () => {
       const bKey = 'web:syosetu/unauth401';
       p1Store.upsertBook({ key: bKey, kind: 'web', providerId: 'syosetu', novelId: 'unauth401', origin: MOCK, title: '401测试' });
       const err401 = () => Object.assign(new Error('HTTP 401 未授权'), { code: 'unauthorized' });
@@ -3877,18 +4399,19 @@ console.log('== Phase 1 P0 回归：JWT 防回退、401 自愈与端点重复 ID
       const tp = new TranslationPipeline({ store: p1Store, engine, scheduler: schedStub, makeClient: unauthMakeClient, log: quiet });
       p1Store.setConfig('authRequest', null);
       await assert.rejects(() => tp.runBook(bKey, { options: { translatorId: 'gpt', level: 'normal' } }), /401/);
-      assert.ok(p1Store.getConfig('authRequest') && p1Store.getConfig('authRequest').withWorkers === false, 'TranslationPipeline 401 置 authRequest');
+      assert.ok(p1Store.getConfig('authRequest') && p1Store.getConfig('authRequest').at > 0, 'TranslationPipeline 401 置 authRequest');
+      assert.equal(p1Store.getConfig('authRequest').withWorkers, undefined, '只写凭据');
 
-      // 已有 withWorkers=true 请求时，401 自愈绝不降级它
+      // 旧记录里残留的 withWorkers 会被新的写入覆盖为空（端点池同步已停用）
       p1Store.setConfig('authRequest', { at: Date.now(), ua: 'ui', withWorkers: true });
       const gp = new GlossaryPipeline({ store: p1Store, engine, scheduler: schedStub, makeClient: unauthMakeClient, log: quiet });
       await assert.rejects(() => gp.runBook(bKey), /401/);
-      assert.equal(p1Store.getConfig('authRequest').withWorkers, true, 'GlossaryPipeline 401 不降级 withWorkers');
+      assert.equal(p1Store.getConfig('authRequest').withWorkers, undefined, 'GlossaryPipeline 401 只写凭据');
 
       p1Store.setConfig('authRequest', null);
       const cp = new CheckPipeline({ store: p1Store, engine, makeClient: unauthMakeClient, log: quiet });
       await assert.rejects(() => cp.runBook(bKey), /401/);
-      assert.equal(p1Store.getConfig('authRequest').withWorkers, false, 'CheckPipeline 401 置 authRequest');
+      assert.equal(p1Store.getConfig('authRequest').withWorkers, undefined, 'CheckPipeline 401 只写凭据');
     });
 
     await t('Phase 2 生命周期：abortStaleRuns / abortAll / POST /shutdown / EADDRINUSE 抛错', async () => {
@@ -4159,10 +4682,38 @@ console.log('== Phase 1 P0 回归：JWT 防回退、401 自愈与端点重复 ID
         assert.equal(dryRes.body.segments[0].lines.length, 6);
         assert.equal(dryRes.body.segments[0].lines[0].dryZh, '试译行1');
         assert.equal(dryRes.body.segments[0].lines[0].oldZh, '旧译第1行');
+        const runId = p1Store.startRun(p4Key, 'translate');
+        p1Store.setProgress(p4Key, 't1', { state: 'done' });
+        p1Store.finishRun(runId, 'done', {});
+        const done = p1Store.getProgress(p4Key, 't1');
+        const at = done.updateAt;
+        p1Store.addWorkspaceJob({ task: p4Task, bookKey: p4Key, state: 'done', logs: [
+          { at, scope: 'chapter', msg: '完成第 1/2 章', chapter: '第一章', segments: 3 },
+          { at: at - 1, scope: 'chapter', msg: '完成第 2/2 章', chapter: '范围外' },
+        ] });
+        const url = '/progress?candidates=1&book=' + encodeURIComponent(p4Key);
+        const candidates = await get4(`${url}&from=${at}&to=${at}`);
+        assert.equal(candidates.status, 200);
+        assert.deepEqual(candidates.body.runs.map(r => r.id), [runId]);
+        assert.deepEqual(candidates.body.chapters, [{ chapterKey: 't1', updateAt: at }]);
+        assert.deepEqual(candidates.body.logs, [{ at, chapter: '第一章', segments: 3 }]);
+        assert.match(candidates.body.uncertainty, /复核/);
+        assert.equal((await get4(url + '&from=2&to=1')).status, 400);
+        assert.equal((await get4('/progress?candidates=1')).status, 400);
+        p4Runner.setConfig({ segMaxLines: 2 });
+        p4Sched._request = async () => ({ ok: true, content: '#1:尾段首行\n#2:尾段末行', workerId: 'p4-w' });
+        const tailRes = await post4('/workspace/chapter-dryrun', { task: p4Task, chapterId: 't1', startSegment: 3, maxSegments: 2 });
+        assert.equal(tailRes.status, 200, JSON.stringify(tailRes.body));
+        assert.deepEqual(tailRes.body.segments.map(s => s.index), [3]);
+        assert.deepEqual(tailRes.body.segments[0].lines.map(l => [l.lineNo, l.oldZh, l.dryZh]),
+          [[5,'旧译第5行','尾段首行'],[6,'旧译第6行','尾段末行']]);
+        assert.equal((await post4('/workspace/chapter-dryrun', { task: p4Task, chapterId: 't1', startSegment: 4 })).status, 400);
+        assert.deepEqual(p1Store.getProgress(p4Key, 't1'), done);
+        assert.equal(p1Store.segCount(p4Key), 0);
         const siteAfterDry = await makeClient(mockBook).getChapterTask(mockBook, 't1', 'gpt', '', { sync: false });
-        assert.equal(siteAfterDry.oldParagraphZh[0], '旧译第1行', 'dryrun 绝不上传站点');
+        assert.deepEqual(siteAfterDry.oldParagraphZh, siteAfterProp.oldParagraphZh, 'dryrun 绝不上传站点');
         const afterStats = await fetch(`${MOCK}/__stats`).then((r) => r.json());
-        assert.equal(afterStats.lastChapterUpload.chapterId, beforeStats.lastChapterUpload.chapterId, '站点最近上传记录保持不变');
+        assert.deepEqual(afterStats.lastChapterUpload, beforeStats.lastChapterUpload, '站点最近上传记录保持不变');
       } finally {
         lock.release();
         p4Srv.close();
@@ -4170,7 +4721,7 @@ console.log('== Phase 1 P0 回归：JWT 防回退、401 自愈与端点重复 ID
       }
     });
 
-    await t('Phase 5 控制台后端契约：/workspace 裁剪 logs / /workspace/logs 全量 / serve.port 校验 / regenerate approvalMode', async () => {
+    await t('Phase 5 控制台后端契约：/workspace 默认仅活动任务带 logs / logs 模式 / compact / /workspace/logs 全量 / serve.port 校验 / regenerate approvalMode', async () => {
       const p5Task = `web/mock/p5-logs-${Date.now()}?level=all&startIndex=0&endIndex=1`;
       const p5Logs = Array.from({ length: 150 }, (_, i) => ({ at: 1700000000000 + i, level: 'info', scope: 'run', msg: `日志#${i + 1}` }));
       p1Store.addWorkspaceJob({ task: p5Task, description: 'p5 logs', bookKey: 'web:mock/p5-logs', state: 'done', logs: p5Logs });
@@ -4199,15 +4750,59 @@ console.log('== Phase 1 P0 回归：JWT 防回退、401 自愈与端点重复 ID
           assert.equal(r.status, 400, `port=${bad}: ${JSON.stringify(r.body)}`);
           assert.match(r.body.error, /1–65535/);
         }
-        // 2) /workspace 队列行裁剪 logs，保留 logCount
+        // 2) /workspace 默认只给运行中通道的当前任务带日志：非活动行 logs=[] 但保留 logCount
+        const rowsOf = (r) => (r.body.state && r.body.state.queue) || r.body.queue || [];
         const ws = await get5('/workspace');
         assert.equal(ws.status, 200, JSON.stringify(ws.body).slice(0, 200));
-        const rows = (ws.body.state && ws.body.state.queue) || ws.body.queue || [];
+        const rows = rowsOf(ws);
         const row = rows.find((x) => x.task === p5Task);
         assert.ok(row, '队列里应有 p5 任务：' + JSON.stringify(Object.keys(ws.body)));
         assert.equal(row.logCount, 150);
-        assert.equal(row.logs.length, 120);
-        assert.equal(row.logs[119].msg, '日志#150');
+        assert.deepEqual(row.logs, []);
+        // 2b) logs=tail 兼容旧口径：所有行带最近 120 条
+        const wsTail = await get5('/workspace?logs=tail');
+        assert.equal(wsTail.status, 200);
+        const tailRow = rowsOf(wsTail).find((x) => x.task === p5Task);
+        assert.equal(tailRow.logCount, 150);
+        assert.equal(tailRow.logs.length, 120);
+        assert.equal(tailRow.logs[119].msg, '日志#150');
+        // 2c) 运行中通道的当前任务默认带日志；logs=none 强制不带
+        p5Runner.lanes[0].currentTask = p5Task;
+        try {
+          const wsActive = await get5('/workspace');
+          const activeRow = rowsOf(wsActive).find((x) => x.task === p5Task);
+          assert.equal(activeRow.logCount, 150);
+          assert.equal(activeRow.logs.length, 120);
+          assert.equal(activeRow.logs[119].msg, '日志#150');
+          const wsNone = await get5('/workspace?logs=none');
+          const noneRow = rowsOf(wsNone).find((x) => x.task === p5Task);
+          assert.equal(noneRow.logCount, 150);
+          assert.deepEqual(noneRow.logs, []);
+        } finally {
+          p5Runner.lanes[0].currentTask = '';
+        }
+        // 2d) compact=1 省略站点快照镜像与写回统计（控制台轮询用）
+        const open = fs.openSync;
+        let wsCompact, reads = 0;
+        try {
+          fs.openSync = (file, ...args) => {
+            if (String(file).startsWith(p1Store.logDir + path.sep)) reads++;
+            return open(file, ...args);
+          };
+          wsCompact = await get5('/workspace?logs=active&compact=1');
+          assert.equal(reads, 0, '空闲轮询不打开任务日志文件');
+        } finally { fs.openSync = open; }
+        assert.equal(wsCompact.status, 200);
+        assert.deepEqual(wsCompact.body.siteJobs, []);
+        assert.deepEqual(wsCompact.body.siteRecords, []);
+        assert.equal(wsCompact.body.snapshot, null);
+        assert.deepEqual(wsCompact.body.ops, { pending: 0, inflight: 0, failed: 0, lastError: '' });
+        assert.equal(wsCompact.body.tombstones, 0);
+        assert.equal(wsCompact.body.lastImport, null);
+        const compactRow = rowsOf(wsCompact).find((x) => x.task === p5Task);
+        assert.equal(compactRow.logCount, 150);
+        assert.deepEqual(compactRow.logs, []);
+        assert.ok(wsCompact.body.stats && wsCompact.body.lanes && Array.isArray(wsCompact.body.queue));
         // 3) /workspace/logs 全量
         const full = await get5('/workspace/logs?task=' + encodeURIComponent(p5Task));
         assert.equal(full.status, 200, JSON.stringify(full.body).slice(0, 200));
@@ -4338,11 +4933,244 @@ console.log('== Phase 1 P0 回归：JWT 防回退、401 自愈与端点重复 ID
   } finally {
     p1Srv.close();
     p1Store.close();
-    for (const s of ['', '-wal', '-shm']) { try { fs.unlinkSync(p1Db + s); } catch { } }
-    try { fs.unlinkSync(p1Key); } catch { }
+  }
+}
+
+console.log('== 模型扩展设置 / 多 Key 轮询 / 单模型限流 / OAuth & ACP 控制面 ==');
+{
+  const httpMod = await import('node:http');
+  const { createChatGptOAuth } = await imp('chatgpt-oauth.mjs');
+  const mDb = path.join(TEST_ROOT, 'model-ext.db');
+  const mKey = path.join(TEST_ROOT, 'model-ext.key');
+
+  const mStore = new Store(mDb);
+  const authHeadersSeen = [];
+  const bodiesSeen = [];
+  const callTimestamps = [];
+  let inFlightNow = 0;
+  let maxInFlightSeen = 0;
+  let slowMs = 0;
+
+  const capSrv = httpMod.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const bodyText = Buffer.concat(chunks).toString('utf8');
+    if (req.url === '/v1beta/models' && req.method === 'GET') {
+      authHeadersSeen.push({ path: req.url, xGoog: req.headers['x-goog-api-key'] || '' });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ models: [{ name: 'models/gemini-2.5-flash', displayName: 'Gemini 2.5 Flash' }] }));
+      return;
+    }
+    if (req.url === '/v1/chat/completions' && req.method === 'POST') {
+      inFlightNow += 1;
+      maxInFlightSeen = Math.max(maxInFlightSeen, inFlightNow);
+      callTimestamps.push(Date.now());
+      authHeadersSeen.push({ path: req.url, auth: req.headers.authorization || '' });
+      try { bodiesSeen.push(JSON.parse(bodyText || '{}')); } catch { bodiesSeen.push({}); }
+      if (slowMs > 0) await new Promise((r) => setTimeout(r, slowMs));
+      inFlightNow -= 1;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 5, completion_tokens: 2 } }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise((resolve) => capSrv.listen(0, '127.0.0.1', resolve));
+  const capBase = `http://127.0.0.1:${capSrv.address().port}`;
+
+  const oauthSvc = createChatGptOAuth({ store: mStore, keyPath: mKey, log: quiet });
+  let acpCheckCalls = 0;
+  const fakeAcpSvc = {
+    snapshot: () => ({ status: 'connected', revision: 1, error: '' }),
+    checkStatus: async () => { acpCheckCalls += 1; return { status: 'connected', revision: 2, error: '' }; },
+    listModels: async () => [{ id: 'gemini-3-flash', name: 'Gemini 3 Flash', ownedBy: 'antigravity-acp' }],
+    complete: async () => ({ content: 'acp-ok', reasoning: '', toolCalls: [], finishReason: 'end_turn', truncated: false, usage: null }),
+    dispose: async () => {},
+  };
+
+  const mSched = new LlmScheduler({ engine, store: mStore, log: quiet, chatgptOAuth: oauthSvc, acpService: fakeAcpSvc, options: { maxInFlight: 8 } });
+  const mAgSched = new LlmScheduler({ engine, store: mStore, log: quiet, chatgptOAuth: oauthSvc, acpService: fakeAcpSvc, options: { maxInFlight: 8, isAgent: true } });
+  const mRunner = new WorkspaceRunner({ store: mStore, pipeline: { async runBook() { return { stats: {} }; } }, log: quiet });
+  const mSrv = await startServer({
+    store: mStore,
+    pipeline: null,
+    glossaryPipeline: null,
+    scheduler: mSched,
+    agentScheduler: mAgSched,
+    queue: createJobQueue({ resolveRunner: () => null, log: quiet }),
+    makeClient,
+    engine,
+    workspaceRunner: mRunner,
+    chatgptOAuth: oauthSvc,
+    acpService: fakeAcpSvc,
+    port: 7384,
+    log: quiet,
+  });
+  const M_URL = 'http://127.0.0.1:7384';
+  const mGet = (u) => fetch(M_URL + u).then(async (r) => ({ status: r.status, body: await r.json() }));
+  const mPost = (u, b = {}) => fetch(M_URL + u, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(b) }).then(async (r) => ({ status: r.status, body: await r.json() }));
+
+  try {
+    await t('模型设置与直测在派发前拒绝错配，拒绝时不更新其它配置', async () => {
+      const before = (await mGet('/settings')).body.settings;
+      for (const [w, field] of [
+        [{ profile: { id: 'openai-responses' }, endpoint: capBase, authType: 'oauth' }, '官方端点'],
+        [{ profile: { id: 'google-native', values: { thinking_budget: 0 } }, model: 'gemini-2.5-pro', endpoint: capBase }, 'thinkingBudget'],
+        [{ profile: { id: 'openai' }, endpoint: 'https://api.openai.com/v1', model: 'gpt-5-mini', generation: { topPEnable: true, topP: 0.2 } }, 'top_p'],
+      ]) {
+        const r = await mPost('/settings', { workers: [w], llm: { rpm: 456 } });
+        assert.equal(r.status, 400);
+        assert.ok(r.body.error.includes(field), r.body.error);
+        const probe = await mPost('/workspace/test-worker', { worker: w });
+        assert.ok(!probe.body.ok && probe.body.error.includes(field), probe.body.error);
+      }
+      const after = (await mGet('/settings')).body.settings;
+      assert.deepEqual(after.workers, before.workers);
+      assert.equal(after.llm.rpm, before.llm.rpm);
+      assert.equal((await mPost('/models/list', { authType: 'oauth', endpoint: capBase, profileId: 'openai-responses' })).status, 400);
+    });
+    await t('GET /settings 与 /workspace 保留 w.agent 配置并分离 agentStats（不冲突）', async () => {
+      const save = await mPost('/settings', {
+        workers: [{
+          id: 'ag-win',
+          model: 'mock-glossary-1',
+          endpoint: `${capBase}/v1`,
+          key: 'sk-1\nsk-2',
+          concurrency: 4,
+          profile: { id: 'openai', values: {} },
+          presetId: 'preset-openai',
+          threshold: { inputTokenLimit: 1000, outputTokenLimit: 640, concurrencyLimit: 1, rpmLimit: 0 },
+          agent: { contextWindow: 128000, maxOutputTokens: 8192 },
+        }],
+        workerOff: {},
+      });
+      assert.equal(save.status, 200);
+      await mAgSched.call([{ role: 'user', content: 'ping' }], { workerId: 'ag-win' });
+      const gs = await mGet('/settings');
+      assert.equal(gs.body.settings.builtinPresets.length, 11);
+      assert.ok(gs.body.settings.chatgptAuth && gs.body.settings.acpAuth);
+      const wSet = gs.body.settings.workers.find((w) => w.id === 'ag-win');
+      assert.deepEqual(wSet.agent, { contextWindow: 128000, maxOutputTokens: 8192 });
+      assert.equal(wSet.agentStats.requests, 1);
+
+      const ws = await mGet('/workspace');
+      const wWs = ws.body.pool.find((w) => w.id === 'ag-win');
+      assert.deepEqual(wWs.agent, { contextWindow: 128000, maxOutputTokens: 8192 });
+      assert.equal(wWs.agentStats.requests, 1);
+    });
+
+    await t('ChatGPT OAuth 与 ACP 状态/登录/取消/注销/探测接口', async () => {
+      const s0 = await mGet('/auth/chatgpt/status');
+      assert.equal(s0.status, 200);
+      assert.equal(s0.body.auth.connected, false);
+      const lg = await mPost('/auth/chatgpt/login');
+      assert.equal(lg.status, 200);
+      assert.ok(String(lg.body.authorizeUrl).includes('code_challenge_method=S256'));
+      const cn = await mPost('/auth/chatgpt/cancel');
+      assert.equal(cn.body.auth.status, 'idle');
+      const lo = await mPost('/auth/chatgpt/logout');
+      assert.equal(lo.body.auth.connected, false);
+
+      const as0 = await mGet('/auth/acp/status');
+      assert.equal(as0.body.auth.status, 'connected');
+      const ac = await mPost('/auth/acp/check', { force: true });
+      assert.equal(ac.status, 200);
+      assert.equal(acpCheckCalls, 1);
+      assert.equal(ac.body.auth.revision, 2);
+    });
+
+    await t('POST /settings/reset-preset 重置内置预设并保留用户 API Key', async () => {
+      await mPost('/settings', {
+        workers: [{
+          id: '我的DS',
+          model: 'wrong-m',
+          endpoint: `${capBase}/v1`,
+          key: 'sk-keep-me',
+          presetId: 'preset-deepseek',
+          profile: { id: '', values: {} },
+          threshold: { rpmLimit: 55 },
+        }],
+      });
+      const r = await mPost('/settings/reset-preset', { id: '我的DS' });
+      assert.equal(r.status, 200, JSON.stringify(r.body));
+      assert.equal(r.body.worker.model, 'deepseek-chat');
+      assert.equal(r.body.worker.endpoint, 'https://api.deepseek.com');
+      assert.equal(r.body.worker.threshold.rpmLimit, 0);
+      const stored = mStore.getConfig('workers').find((w) => w.id === '我的DS');
+      assert.equal(stored.key, 'sk-keep-me');
+    });
+
+    await t('POST /models/list 多行 Key 取首行且 google-native 走 x-goog-api-key', async () => {
+      await mPost('/settings', {
+        workers: [{
+          id: 'gem-nat',
+          model: 'gemini-2.5-flash',
+          endpoint: `${capBase}/v1beta`,
+          key: 'gk-alpha\ngk-beta',
+          profile: { id: 'google-native', values: {} },
+        }],
+      });
+      authHeadersSeen.length = 0;
+      const r = await mPost('/models/list', { id: 'gem-nat' });
+      assert.equal(r.status, 200);
+      assert.equal(r.body.ok, true, JSON.stringify(r.body));
+      assert.deepEqual(r.body.models.map((m) => m.id), ['gemini-2.5-flash']);
+      assert.equal(authHeadersSeen[0].xGoog, 'gk-alpha');
+    });
+
+    await t('调度器：多行 Key 轮询、单模型 concurrencyLimit/rpmLimit/outputTokenLimit/inputTokenLimit 生效', async () => {
+      authHeadersSeen.length = 0;
+      bodiesSeen.length = 0;
+      callTimestamps.length = 0;
+      inFlightNow = 0;
+      maxInFlightSeen = 0;
+      slowMs = 80;
+
+      const sch = new LlmScheduler({
+        engine,
+        store: mStore,
+        log: quiet,
+        options: {
+          maxInFlight: 8,
+          strictPrompt: true,
+          workers: [{
+            id: 'multi-k',
+            model: 'm1',
+            endpoint: `${capBase}/v1`,
+            key: 'sk-first\nsk-second',
+            concurrency: 10,
+            threshold: { inputTokenLimit: 50, outputTokenLimit: 640, concurrencyLimit: 1, rpmLimit: 400 },
+          }],
+        },
+      });
+      const rAll = await Promise.all([
+        sch.call([{ role: 'user', content: 'one' }], { workerId: 'multi-k' }),
+        sch.call([{ role: 'user', content: 'two' }], { workerId: 'multi-k' }),
+        sch.call([{ role: 'user', content: 'three' }], { workerId: 'multi-k' }),
+      ]);
+      assert.ok(rAll.every((x) => x.ok), JSON.stringify(rAll));
+      assert.equal(maxInFlightSeen, 1, 'concurrencyLimit=1 应强制串行');
+      assert.deepEqual(authHeadersSeen.map((h) => h.auth), ['Bearer sk-first', 'Bearer sk-second', 'Bearer sk-first']);
+      assert.ok(bodiesSeen.every((b) => b.max_tokens === 640), JSON.stringify(bodiesSeen));
+      // rpmLimit=400 -> 每请求间隔至少 ~150ms；3 次请求首尾至少 >= 250ms
+      assert.ok(callTimestamps[2] - callTimestamps[0] >= 250, JSON.stringify(callTimestamps));
+
+      const over = await sch.call([{ role: 'user', content: '一二三四五六七八九十'.repeat(6) }], { workerId: 'multi-k' });
+      assert.equal(over.ok, false);
+      assert.match(over.error, /prompt-too-long/);
+    });
+  } finally {
+    slowMs = 0;
+    await oauthSvc.dispose();
+    await fakeAcpSvc.dispose();
+    mSrv.close();
+    capSrv.close();
+    capSrv.closeAllConnections?.();
+    mStore.close();
   }
 }
 
 console.log(`\n通过 ${pass}，失败 ${fail}`);
 store.close();
+fs.rmSync(TEST_ROOT, { recursive: true, force: true });
 process.exit(fail === 0 ? 0 : 1);

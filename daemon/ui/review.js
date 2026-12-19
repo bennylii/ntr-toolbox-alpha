@@ -193,6 +193,7 @@ function rvUpdateApplyCount() {
   if ($('rv-select-all')) {
     $('rv-select-all').checked = RV_ROWS.length > 0 && RV_ROWS.every((r) => RV_SELECTED.has(r.id));
   }
+  rvAutoControls();
   return pendingIds;
 }
 
@@ -430,6 +431,7 @@ function rvBadgeTick() {
 }
 
 function initReviewEvents() {
+  initAutoReview();
   $('rv-book').addEventListener('change', function () { RV_SIG = ''; rvRefresh(false); });
   $('rv-state').addEventListener('change', function () { RV_SIG = ''; rvRefresh(false); });
   $('rv-source').addEventListener('change', function () { RV_SIG = ''; rvRefresh(false); });

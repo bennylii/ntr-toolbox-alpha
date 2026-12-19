@@ -7,10 +7,8 @@
 // - 免译行：空行、`<图片>` 行（管线预过滤）、纯符号/装饰行、只剩预处理占位符的行——它们
 //   **不占 `#n` 编号、不发请求、按原文原位回填**；整段全是这类行时 0 请求直接返回。
 //   因此模型看到的 `#n` 与 `lines` 数组下标不是同一映射（解析只对 pending 重编号）。
-// - 重试：≤3 次；"输出语言不是中文"用 detectChinese 判定（utils.ts 的阈值）
-// - 二分拆分：站点版仅在「连续 3 次显式行数检查失败且行数>1」触发；本实现改为条目级补发
-//   （缺行只补发缺失行），该触发条件从未成立，因此 translateSegment 不再调用 binaryTranslate。
-//   binaryTranslate 仍导出，供逐行兜底/调试与测试显式调用。
+// - 重试：先按编号补缺，≤3 次；中文校验用 detectChinese。
+// - 二分兜底：截断或拒译（含端点以 HTTP 400 返回的硬拒译）立即拆；部分缺行则先补发。子段串行请求，不拿原文冒充译文。
 // - 相邻段上下文：可选的「参考上文/参考下文」块（默认 0 行 = 关闭，与现状逐字相同）。
 //   上文镜像 LinguaGacha 的 preceding_lines_threshold（含"句末标点门槛"）；下文是本仓库的对称扩展。
 
@@ -18,6 +16,7 @@
 // 判「有没有可翻译文字」、算中文占比之前必须先剥：占位符里的 ASCII 序号会被当成数字，
 // 纯链接行/`<hr>` 行会被当正文发出去，模型丢掉 PUA 占位符后整段必挂（processor.post 本可无损还原）。
 import { stripProcessTokens } from './processors.mjs';
+import { shortLatin } from './quality.mjs';
 
 export const TRANSLATE_SYSTEM_PROMPT =
   '你是一个轻小说翻译者，将下面的轻小说翻译成简体中文。要求翻译准确，译文流畅，尽量保持原文写作风格。要求人名和专有名词也要翻译成中文。既不要漏掉任何一句，也不要增加额外的说明。注意保持换行格式，译文的行数必须要和原文相等。';
@@ -344,7 +343,7 @@ export function parseTranslateAnswer(answer, originalLines) {
   return result;
 }
 
-// ---- 条目级对账解析（③ 补发重试用；语义与 parseTranslateAnswer 逐条一致，缺行不抛）----
+// ---- 条目级对账解析（补发用：缺编号或空译文都视为缺行，不抛错）----
 // 返回 { map: Map<index0, 已含前导空白的译文>, missing: number[]（缺失行 index0） }；
 // 空行不进 map/missing（调用方原样保留原文）。
 export function parseTranslateAnswerPartial(answer, originalLines) {
@@ -361,44 +360,49 @@ export function parseTranslateAnswerPartial(answer, originalLines) {
     const originalLine = originalLines[i];
     if (originalLine.trim().length === 0) continue;
     const translated = lineContentMap.get(i + 1);
-    if (translated === undefined) { missing.push(i); continue; }
+    if (!translated?.trim()) { missing.push(i); continue; }
     const heading = originalLine.match(/^(\s*)/)?.[1] ?? '';
     map.set(i, heading + translated.trimStart());
   }
   return { map, missing };
 }
 
-// ---- 单段翻译（镜像 openai-translator 的重试/二分语义）----
-// call: (messages) => Promise<{ ok, content?, error? }>（由管线注入，测试可桩）
+// ---- 单段翻译：补发优先，二分兜底 ----
+// call: (messages) => Promise<{ ok, content?, error?, finishReason?, truncated? }>（由管线注入）
 // context.preceding / context.following：相邻段上下文（可选；补发请求同样带上——刻意偏离 LG 的"重试丢上下文"：
 // 补发只剩缺行，上下文此时最有用于对齐人称/指代）
-async function translateLines(lines, context) {
-  if (lines.length === 0) return [];
-  // 免译行（空行 / 纯符号 / 只剩占位符；binaryTranslate 逐行兜底时可能只剩一行）：原样返回，不发请求
-  if (!segmentHasTranslatableText(lines)) return [...lines];
-  if (context.signal && context.signal.aborted) throw new Error('aborted');
-  const messages = buildTranslateMessages(lines, context.glossary, {
-    systemPrompt: context.systemPrompt,
-    thinking: context.thinking,
-    preceding: context.preceding,
-    following: context.following,
-    contextPairs: context.contextPairs,
-  });
-  const result = await context.call(messages);
-  if (!result || !result.ok) {
-    const err = new Error((result && result.error) || '请求失败');
-    if (result && result.retryAfterMs) err.retryAfterMs = result.retryAfterMs;   // 调度器重试耗尽后仍失败：给调用方等待依据
-    throw err;
-  }
-  return parseTranslateAnswer(String(result.content || ''), lines);
+function isTextRefusal(raw) {
+  // 兼容把拒译作为普通正文返回的端点。编号译文中的台词不参与文本拒译识别。
+  const prose = raw.split('\n').filter((s) => !/^\s*#\d+(?:[:：]|\s)/.test(s)).join(' ').trim().slice(0, 400);
+  return /^(?:(?:很?抱歉|对不起)[，,。\s]*)?(?:(?:这段|该段|这篇|该篇|您提供的|你提供的).{0,180})?(?:我(?:很抱歉)?[，,\s]*)?(?:无法|不能|不便|不予)(?:为(?:您|你))?(?:提供|协助|继续|完成)?(?:该段|这段|此段|此类)?(?:内容的)?翻译/u.test(prose)
+    || /^(?:(?:I(?:'m| am) sorry|sorry)[,.\s]*)?I (?:can(?:not|'t)|am unable to|won't) (?:help (?:with |you )?)?(?:translate|provide (?:a |the )?translation)/i.test(prose);
 }
 
-// 条目级对账单次请求：返回 { map, missing }（缺行不抛，供补发模式使用；请求失败仍抛）
+// 端点把拒译作为 HTTP 错误返回（而非 200 + finish_reason）：gemini_proxy 硬拒是 400 +
+// error.code=content_policy_refusal（body 仍带 finish_reason=content_filter）；Azure/OpenAI
+// 同类错误用 error.code=content_filter。软拒（403 soft_refusal，带抑制窗口）是暂时状态，
+// 拆段反而绕过冷却，仍按普通错误重试。识别为拒译后与 200 拒译同路：立即二分，单行直接失败。
+function isHttpRefusalError(message, result) {
+  const text = String(message || '');
+  if (!/^HTTP 4\d\d(?:\s|：|:)/i.test(text)) return false;
+  const code = String((result && result.errorCode) || '');
+  const finishReason = String((result && result.errorFinishReason) || '');
+  // 软拒是带抑制窗口的暂时状态，拆段会绕过冷却；先按 code/文本排除。
+  if (/^soft_refusal$/i.test(code) || /soft_refusal|soft[- ]refused|suppression window/i.test(text)) return false;
+  // scheduler 的错误文本只保留 180 字，长 message 会把 code 挤掉——优先用原始结构化签名。
+  if (/^(?:content_policy_refusal|content_filter)$/i.test(code)) return true;
+  if (/^(?:content_filter|refusal|safety|blocklist|prohibited_content|spii|image_safety|image_prohibited_content|model_armor|recitation)$/i.test(finishReason)) return true;
+  return /content_policy_refusal/i.test(text)
+    || /"code"\s*:\s*"content_filter"/i.test(text)
+    || /input previously refused by upstream content policy/i.test(text);
+}
+
+// 条目级对账单次请求：返回 { map, missing } 或拒译/截断标记，传输失败仍抛。
 async function translateLinesPartial(lines, context) {
   // 免译行（空行 / 纯符号 / 只剩占位符；如补发阶段只剩符号行）：视为已就位，不请求；
   // 否则模型必然返回无编号文本 → 误报「未按 #编号 格式输出」并耗尽重试。
   if (!segmentHasTranslatableText(lines)) return { map: new Map(), missing: [], raw: '' };
-  if (context.signal && context.signal.aborted) throw new Error('aborted');
+  context.signal?.throwIfAborted();
   const messages = buildTranslateMessages(lines, context.glossary, {
     systemPrompt: context.systemPrompt,
     thinking: context.thinking,
@@ -407,32 +411,82 @@ async function translateLinesPartial(lines, context) {
     contextPairs: context.contextPairs,
   });
   const result = await context.call(messages);
+  context.signal?.throwIfAborted();
   if (!result || !result.ok) {
-    const err = new Error((result && result.error) || '请求失败');
+    const message = (result && result.error) || '请求失败';
+    // 端点把硬拒译作为 HTTP 错误返回（gemini_proxy：400 content_policy_refusal）：与 200 拒译同路，
+    // 交给上层立即二分；软拒/其它 HTTP 错误仍抛出，走普通重试。放在这里让二分内外都生效。
+    if (['refusal', 'content_filter'].includes(result?.finishReason) || isHttpRefusalError(message, result)) return { refused: true };
+    if (result?.truncated) return { truncated: true };
+    const err = new Error(message);
+    err.code = result?.errorCode;
+    err.retryExhausted = result?.retryExhausted || result?.retryable === false;
     if (result && result.retryAfterMs) err.retryAfterMs = result.retryAfterMs;   // 调度器重试耗尽后仍失败：给调用方等待依据
     throw err;
   }
-  return { ...parseTranslateAnswerPartial(String(result.content || ''), lines), raw: String(result.content || '') };
+  const raw = String(result.content || '');
+  // 拒译优先于截断；两种响应都不采信其中的译文。
+  if (/^(?:refusal|content_filter|safety|blocklist|prohibited_content|spii|image_safety|image_prohibited_content|model_armor|recitation)$/i.test(result.finishReason || '') || isTextRefusal(raw)) {
+    return { refused: true };
+  }
+  if (result.truncated || /^(?:length|max_tokens|max_output_tokens)$/i.test(result.finishReason || '')) {
+    return { truncated: true };
+  }
+  return { ...parseTranslateAnswerPartial(raw, lines), raw };
 }
 
-// 二分拆分（对单行失败回退原文；与站点 binaryTranslate 相同）
-export async function binaryTranslate(lines, context) {
-  const binary = async (left, right) => {
-    if (context.signal && context.signal.aborted) throw new Error('aborted');
-    if (left >= right) return [];
-    if (right - left === 1) {
-      const result = await translateLines([lines[left]], context);
-      return result.length === 1 ? result : [lines[left]];
-    }
-    const mid = Math.floor((left + right) / 2);
-    const [partLeft, partRight] = await Promise.all([binary(left, mid), binary(mid, right)]);
-    const expectedLeftLen = mid - left;
-    const expectedRightLen = right - mid;
-    const fixedLeft = partLeft.length === expectedLeftLen ? partLeft : await binary(left, mid);
-    const fixedRight = partRight.length === expectedRightLen ? partRight : await binary(mid, right);
-    return fixedLeft.concat(fixedRight);
+const MAX_SPLIT_REQUESTS = 8;
+const SINGLE_LINE_REFUSAL = '单行仍未译完整（模型拒绝翻译）';
+const splitFailed = (detail) => new Error(`二分翻译失败：${detail}`);
+
+function checkTranslation(lines, got, indices = lines.keys()) {
+  const sample = [];
+  for (const i of indices) {
+    if (isPassthroughLine(lines[i])) continue;
+    if (!got[i]?.trim()) return { ok: false, text: '' };
+    if (got[i] === lines[i] && shortLatin(lines[i])) continue;
+    sample.push(got[i]);
+  }
+  const text = sample.join(' ');
+  return { ok: !sample.length || detectChinese(text), text };
+}
+
+// 先尝试整半段，有缺行、截断或拒译才继续缩小；不并发派发另一半，不回退原文。
+export async function binaryTranslate(lines, context, initialReason = 'missing') {
+  if (!segmentHasTranslatableText(lines)) return [...lines];
+  const got = lines.map((line) => (isPassthroughLine(line) ? line : null));
+  const pending = lines.map((_, i) => i).filter((i) => got[i] === null);
+  let requests = 0;
+
+  const split = async (group, reason) => {
+    context.signal?.throwIfAborted();
+    if (group.length < 2) throw splitFailed(reason === 'refused' ? SINGLE_LINE_REFUSAL : '单行仍未译完整');
+    if (requests >= MAX_SPLIT_REQUESTS) throw splitFailed(`已达到 ${MAX_SPLIT_REQUESTS} 次子段调用上限`);
+    const mid = Math.floor(group.length / 2);
+    context.onSplit?.({ total: group.length, left: mid, right: group.length - mid, reason });
+    await translateGroup(group.slice(0, mid));
+    await translateGroup(group.slice(mid));
   };
-  return binary(0, lines.length);
+  const translateGroup = async (group) => {
+    context.signal?.throwIfAborted();
+    if (requests >= MAX_SPLIT_REQUESTS) throw splitFailed(`已达到 ${MAX_SPLIT_REQUESTS} 次子段调用上限`);
+    requests += 1;
+    const parsed = await translateLinesPartial(group.map((i) => lines[i]), context);
+    if (parsed.truncated || parsed.refused) {
+      await split(group, parsed.refused ? 'refused' : 'truncated');
+    } else {
+      if (parsed.map.size === 0) throw splitFailed('子段未按 #编号 输出');
+      for (const [i, text] of parsed.map) got[group[i]] = text;
+      const missing = group.filter((i) => got[i] === null);
+      if (missing.length === 1) await translateGroup(missing);
+      else if (missing.length > 1) await split(missing, 'missing');
+    }
+    if (!checkTranslation(lines, got, group).ok) throw splitFailed('子段输出非中文');
+  };
+
+  if (pending.length === 1) await translateGroup(pending);
+  else await split(pending, initialReason);
+  return got;
 }
 
 export async function translateSegment(lines, context) {
@@ -442,13 +496,24 @@ export async function translateSegment(lines, context) {
   if (!segmentHasTranslatableText(lines)) return [...lines];
   const log = context.log || (() => { });
   let retry = 0;
-  const bump = (detail) => { retry += 1; if (context.onRetry) context.onRetry(retry, detail || null); };
+  let missingAttempts = 0;
+  const bump = (detail) => {
+    retry += 1;
+    if (detail.reason === 'missing') missingAttempts += 1;
+    context.onRetry?.(retry, detail);
+  };
   // 条目级补发（③）：已拿到的行按原位保存；免译行原样保留、不占编号。整段重试时重置回全量。
   const resetPending = () => {
     const got = lines.map((line) => (isPassthroughLine(line) ? line : null));
     return { got, pending: lines.map((line, idx) => ({ idx, line })).filter((p) => got[p.idx] === null) };
   };
   let { got, pending } = resetPending();
+  const finishBySplitting = async (reason) => {
+    const translated = await binaryTranslate(pending.map((p) => p.line), context, reason);
+    pending.forEach(({ idx }, i) => { got[idx] = translated[i]; });
+    if (!checkTranslation(lines, got).ok) throw splitFailed('合并后输出非中文');
+    return got;
+  };
   while (retry < 3) {
     let parsed;
     try {
@@ -456,13 +521,25 @@ export async function translateSegment(lines, context) {
       parsed = await translateLinesPartial(pending.map((p) => p.line), context);
     } catch (err) {
       const message = (err && err.message) || String(err);
-      if (context.signal && context.signal.aborted) throw err;
+      if (context.signal?.aborted || err?.name === 'AbortError' || err?.retryExhausted) throw err;
       log(`翻译错误：${message}`);
       // 上游限流/超时（带 retryAfterMs）时先按给出时间等待再重试，避免连续重锤
       if (context.wait && err && err.retryAfterMs) {
         try { await context.wait(err.retryAfterMs); } catch (e) { throw err; }
       }
       bump({ reason: 'error', error: message, retryAfterMs: Number(err && err.retryAfterMs) || 0 });
+      continue;
+    }
+    if (parsed.refused) {
+      if (pending.length === 1) throw new Error(`翻译失败：${SINGLE_LINE_REFUSAL}`);
+      log('输出错误：模型拒绝翻译');
+      bump({ reason: 'refused' });
+      return finishBySplitting('refused');
+    }
+    if (parsed.truncated) {
+      log('输出错误：上游标记输出截断，丢弃本次输出');
+      bump({ reason: 'truncated' });
+      if (pending.length > 1) return finishBySplitting('truncated');
       continue;
     }
     let hit = 0;
@@ -472,14 +549,12 @@ export async function translateSegment(lines, context) {
       hit += 1;
     }
     if (hit === 0) {
-      // 全失败（一条编号都没对账上）：真实原因常是模型改说「抱歉我无法翻译这段」，
-      // 不是行数差一。带上模型原文前几十字，一眼能分清是「拒译」还是「格式不守」。
+      // 本轮没对上编号，记录返回片段；下轮仍只发剩下的行，不清空前几轮的译文。
       const rawText = String((parsed && parsed.raw) || '');
       const snippet = rawText.replace(/\s+/g, ' ').trim().slice(0, 80);
       log(snippet
         ? `输出错误：未按 #编号 格式输出（模型返回：${snippet}）`
         : '输出错误：未按 #编号 格式输出（模型返回为空）');
-      ({ got, pending } = resetPending());
       bump({ reason: 'format', snippet, raw: rawText.slice(0, 400) });
       continue;
     }
@@ -491,8 +566,8 @@ export async function translateSegment(lines, context) {
     }
     // 只看真正送译的行：免译行（分隔线里的 …/— 与 join 空格都算在 RE_CHINESE 里）会把
     // 漏译日文稀释到 pZh>0.75 以下阈值以上，误判成中文放行。
-    const zhSample = got.filter((line) => !isPassthroughLine(line)).join(' ');
-    if (!detectChinese(zhSample)) {
+    const { ok, text: zhSample } = checkTranslation(lines, got);
+    if (!ok) {
       log('输出错误：输出语言不是中文');
       ({ got, pending } = resetPending());
       bump({ reason: 'not-chinese', sample: zhSample.slice(0, 200) });
@@ -500,5 +575,6 @@ export async function translateSegment(lines, context) {
     }
     return got;
   }
+  if (missingAttempts === retry && pending.length > 1) return finishBySplitting('missing');
   throw new Error('翻译失败：重试次数过多');
 }

@@ -5,11 +5,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const T = await import(pathToFileURL(path.join(here, 'workspace-task.mjs')).href);
-const { Store } = await import(pathToFileURL(path.join(here, 'store.mjs')).href);
+const { Store, workspaceLogDirFor, WORKSPACE_LOG_RETENTION_MS } = await import(pathToFileURL(path.join(here, 'store.mjs')).href);
 const { WorkspaceRunner } = await import(pathToFileURL(path.join(here, 'workspace-runner.mjs')).href);
 const { TOMBSTONE_MARKER } = await import(pathToFileURL(path.join(here, 'workspace-runner.mjs')).href);
 
@@ -142,7 +143,7 @@ await t('readable=false 保留；字节上限抛错', () => {
 console.log('== 运行器：快照导入 / 墓碑 / 配置 ==');
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ntr-ws-test-'));
 const store = new Store(path.join(dir, 'ws.db'));
-const makeRunner = (pipeline) => new WorkspaceRunner({ store, pipeline, log: quiet });
+const makeRunner = (pipeline) => new WorkspaceRunner({ store, pipeline, log: quiet, legacyReplay: true });
 const runner = makeRunner({ async runBook() { return { stats: {} }; } });
 
 await t('未完成 web/文库任务入队；local/已完成不入队', async () => {
@@ -276,8 +277,11 @@ await t('两个端点各跑一个 job；单 job 内 sakura 选项与进度落库
   assert.equal('secondaryWorkerId' in b.options, false);
   assert.equal(a.options.level, 'normal');
   const rows = store.listWorkspaceJobs();
-  const doneA = rows.find((x) => x.task === 'web/p/1?level=normal');
-  const doneB = rows.find((x) => x.task === 'web/p/2?level=all');
+  const metaA = rows.find((x) => x.task === 'web/p/1?level=normal');
+  const doneA = store.getWorkspaceJob('web/p/1?level=normal');
+  const doneB = store.getWorkspaceJob('web/p/2?level=all');
+  assert.equal(metaA.state, 'done');
+  assert.deepEqual(metaA.logs, [], '列表查询不读日志文件/logJson');
   assert.equal(doneA.state, 'done');
   assert.equal(doneB.state, 'done');
   assert.equal(doneA.progress.finished, 2);
@@ -468,10 +472,62 @@ await t('失败章标记 failed + 可重试；retry/置顶/置底/删除', async
   assert.ok(row.error.includes('2'));
   r.retry('web/p/4');
   assert.equal(store.getWorkspaceJob('web/p/4').state, 'pending');
+  assert.equal(r.running, false, '失败任务重试不自动开跑（仍等用户点开始）');
   r.moveTop('web/p/4');
   r.moveBottom('web/p/4');
   r.delete('web/p/4');
   assert.equal(store.getWorkspaceJob('web/p/4'), null);
+});
+await t('已完成任务重试：默认置顶 + 空闲端点自动开跑且只跑这本', async () => {
+  store.db.exec('DELETE FROM workspace_jobs; DELETE FROM workspace_ops; DELETE FROM locks;');
+  const runs = [];
+  const r = makeRunner({
+    async runBook(bookKey) {
+      runs.push(bookKey);
+      return { stats: { uploaded: 1, skipped: 0, failed: 0, targets: 1, requests: 1 } };
+    },
+  });
+  store.addWorkspaceJob({ task: 'web/dr/done?level=all', bookKey: 'web:dr/done', kind: 'web', state: 'done', sortOrder: 1, origin: 'daemon' });
+  store.addWorkspaceJob({ task: 'web/dr/a?level=all', bookKey: 'web:dr/a', kind: 'web', state: 'pending', sortOrder: 10, origin: 'daemon' });
+  store.addWorkspaceJob({ task: 'web/dr/b?level=all', bookKey: 'web:dr/b', kind: 'web', state: 'pending', sortOrder: 11, origin: 'daemon' });
+  const res = r.retry('web/dr/done?level=all');
+  assert.equal(res.wasDone, true);
+  assert.equal(res.queuedTop, true);
+  assert.equal(res.autoStarted, true);
+  assert.equal(r.state().queue[0].task, 'web/dr/done?level=all', '重试的已完成任务排到队首');
+  assert.equal(await waitUntil(() => runs.length === 1, 1500), true, '空闲端点未自动开跑');
+  assert.equal(await waitUntil(() => !r.running, 2000), true, '自动开跑未结束');
+  assert.deepEqual(runs, ['web:dr/done'], '只跑重试的这本');
+  assert.equal(store.getWorkspaceJob('web/dr/done?level=all').state, 'done');
+  assert.equal(store.getWorkspaceJob('web/dr/a?level=all').state, 'pending', '跑完即停，不顺手跑其它任务');
+  assert.equal(store.getWorkspaceJob('web/dr/b?level=all').state, 'pending');
+  assert.equal(r.state().lanes[0].stopAfterBook, false);
+  store.db.exec('DELETE FROM workspace_jobs; DELETE FROM workspace_ops;');
+});
+await t('已完成任务重试：用户显式暂停过的端点不自动开跑', async () => {
+  store.db.exec('DELETE FROM workspace_jobs; DELETE FROM workspace_ops; DELETE FROM locks;');
+  let release = null;
+  const r = makeRunner({
+    runBook(bookKey, ctx) {
+      return new Promise((resolve) => {
+        release = () => resolve({ stats: { uploaded: 1, skipped: 0, failed: 0, targets: 1 } });
+        if (ctx.signal) ctx.signal.addEventListener('abort', () => resolve({ stats: { aborted: true } }));
+      });
+    },
+  });
+  store.addWorkspaceJob({ task: 'web/dp/1?level=all', bookKey: 'web:dp/1', kind: 'web', state: 'pending', sortOrder: 1, origin: 'daemon' });
+  r.start(0);
+  assert.equal(await waitUntil(() => typeof release === 'function', 1500), true, '任务未开始');
+  assert.equal(r.pause(0).ok, true);
+  assert.equal(await waitUntil(() => !r.running && !r.state().stopping, 2000), true, '暂停未完成');
+  store.updateWorkspaceJob('web/dp/1?level=all', { state: 'done', finishedAt: Date.now() });
+  const res = r.retry('web/dp/1?level=all');
+  assert.equal(res.wasDone, true);
+  assert.equal(res.autoStarted, false, '显式暂停后重试不自动开跑');
+  assert.ok(String(res.autoStartSkipped).includes('暂停'), res.autoStartSkipped);
+  assert.equal(r.running, false);
+  assert.equal(store.getWorkspaceJob('web/dp/1?level=all').state, 'pending');
+  store.db.exec('DELETE FROM workspace_jobs; DELETE FROM workspace_ops;');
 });
 await t('401 失败标记 progress.phase=need-auth 并置 authRequest', async () => {
   store.clearWorkspaceJobs('pending');
@@ -487,7 +543,8 @@ await t('401 失败标记 progress.phase=need-auth 并置 authRequest', async ()
   const row = store.getWorkspaceJob('web/p/401');
   assert.equal(row.state, 'failed');
   assert.equal(row.progress.phase, 'need-auth');
-  assert.ok(store.getConfig('authRequest') && store.getConfig('authRequest').withWorkers === false, '工作区 401 置 authRequest');
+  assert.ok(store.getConfig('authRequest') && store.getConfig('authRequest').at, '工作区 401 置 authRequest');
+  assert.equal(store.getConfig('authRequest').withWorkers, undefined, '只写凭据，不携带清单语义');
   store.setConfig('authRequest', null);
   store.clearWorkspaceJobs('failed');
 });
@@ -942,7 +999,9 @@ await t('原生任务完成/重试/删除不产生站点写回操作', async () 
   await waitUntil(() => !r2.running, 3000);
   assert.equal(store.getWorkspaceJob(task).state, 'done');
   assert.equal(store.workspaceOpsStatus().pending, 0, '完成不写 complete op');
-  r2.retry(task, { top: true });
+  const retried = r2.retry(task, { top: true });
+  assert.equal(retried.autoStarted, true, '空闲端点重试已完成任务应自动开跑');
+  assert.equal(await waitUntil(() => !r2.running, 3000), true, '自动重试未结束');
   r2.reorder(r2.state().queue.map((x) => x.task));
   r2.delete(task);
   assert.equal(store.workspaceOpsStatus().pending, 0, '重试/重排/删除都不写 op');
@@ -1566,6 +1625,615 @@ await t('空快照守卫：auto=true 且全空（含 workersCount=0）时不墓�
   clearWs();
 });
 
+console.log('== 未完成即停止：不得标 done（内存超限等提前停止） ==');
+for (const failed of [0,1]) await t(`内存提前停止，已有 ${failed} 章失败时仅停该端点，后续任务保持 pending`, async () => {
+  clearWs();
+  const pipeline = {
+    async runBook() {
+      return { stats: { uploaded: 1, skipped: 0, failed, targets: 3 + failed, requests: 4, aborted: false, stopped: 'memory', complete: false, chaptersDone: 1 + failed } };
+    },
+  };
+  const r = makeRunner(pipeline);
+  store.addWorkspaceJob({ task: 'web/mem/1?level=all', description: 'A', bookKey: 'web:mem/1', state: 'pending', sortOrder: 1, origin: 'daemon' });
+  store.addWorkspaceJob({ task: 'web/mem/2?level=all', description: 'B', bookKey: 'web:mem/2', state: 'pending', sortOrder: 2, origin: 'daemon' });
+  r.start(0);
+  assert.equal(await waitUntil(() => !r.running && !r.state().stopping, 3000), true, '未停止');
+  const row = store.getWorkspaceJob('web/mem/1?level=all');
+  assert.equal(row.state, 'failed');
+  assert.ok(row.error.includes('内存'), row.error);
+  if (failed) assert.match(row.progress.message, /失败 1/);
+  assert.equal(row.progress.phase, 'failed');
+  assert.equal(row.progress.finished, 1);
+  assert.equal(row.progress.total, 3 + failed);
+  assert.equal(row.progress.error, 1);
+  assert.equal(store.getWorkspaceJob('web/mem/2?level=all').state, 'pending', '内存停止后不继续领取下一个任务');
+  assert.equal(r.state().lanes[0].running, false);
+  assert.equal(r.state().lanes[0].userPaused, false, '不标用户暂停（重试/手动开始仍可用）');
+  clearWs();
+});
+await t('已有章节失败再超内存只停所在通道，另一条在途任务仍可完成', async () => {
+  clearWs();
+  let release;
+  const wait = new Promise(resolve => { release = resolve; });
+  const r = new WorkspaceRunner({ store, log: quiet, pipeline: { async runBook(key, ctx) {
+    if (key === 'web:mem/a') return { stats: { failed: 1, uploaded: 1, targets: 4, complete: false, stopped: 'memory' } };
+    await wait;
+    return { stats: { aborted: ctx.signal.aborted, complete: true, targets: 1, uploaded: 1, failed: 0 } };
+  } } });
+  r.setConfig({ secondaryWorkerId: 'B' });
+  const tasks = ['a','b'].map(id => `web/mem/${id}?level=all`);
+  tasks.forEach((task, i) => store.addWorkspaceJob({ task, bookKey: `web:mem/${'ab'[i]}`, sortOrder: i + 1, origin: 'daemon' }));
+  r.start();
+  try {
+    assert.ok(await waitUntil(() => !r.lanes[0].running && r.lanes[1].running));
+    assert.deepEqual(tasks.map(task => store.getWorkspaceJobMeta(task).state), ['failed','running']);
+    assert.equal(r.state().lanes[0].userPaused, false);
+    assert.equal(r.state().lanes[0].stopAfterBook, false);
+  } finally { release(); await waitUntil(() => !r.running); }
+  assert.equal(store.getWorkspaceJobMeta(tasks[1]).state, 'done');
+  clearWs();
+});
+await t('生产重排零写回，旧操作仅退役一次，载荷保留且不可领取', () => {
+  clearWs();
+  const prod = new WorkspaceRunner({ store, pipeline: {}, log: quiet });
+  const tasks = ['web/mix/1','web/mix/2','web/mix/3'];
+  tasks.forEach((task, i) => store.addWorkspaceJob({ task, state: i === 1 ? 'running' : 'pending', origin: i ? 'site' : 'daemon', sortOrder: i }));
+  for (let i = 0; i < 10; i++) assert.equal(prod.reorder(tasks.slice().reverse()).tasks[1], tasks[1]);
+  assert.equal(store.workspaceOpsStatus().pending, 0);
+  for (const state of ['pending','inflight','failed']) {
+    const id = store.addWorkspaceOp('retry', tasks[2], { state });
+    store.db.prepare('UPDATE workspace_ops SET state=? WHERE id=?').run(state, id);
+  }
+  assert.equal(store.retireWorkspaceOps(), 3);
+  assert.equal(store.retireWorkspaceOps(), 0);
+  assert.equal(store.retryFailedWorkspaceOps(), 0);
+  assert.equal(store.claimWorkspaceOps('retired').length, 0);
+  assert.equal(store.workspaceOpTasks().size, 0);
+  for (const row of store.db.prepare('SELECT * FROM workspace_ops').all()) {
+    assert.equal(row.state, 'retired');
+    assert.equal(row.previousState, JSON.parse(row.payloadJson).state);
+  }
+  clearWs();
+});
+await t('非内存的提前停止（complete=false）同样标 failed，不自动停端点', async () => {
+  clearWs();
+  let n = 0;
+  const pipeline = {
+    async runBook() {
+      n += 1;
+      return { stats: { uploaded: 0, skipped: 1, failed: 0, targets: 2, stopped: 'unknown-stop', complete: false, aborted: false } };
+    },
+  };
+  const r = makeRunner(pipeline);
+  store.addWorkspaceJob({ task: 'web/inc/1?level=all', description: 'A', bookKey: 'web:inc/1', state: 'pending', sortOrder: 1, origin: 'daemon' });
+  store.addWorkspaceJob({ task: 'web/inc/2?level=all', description: 'B', bookKey: 'web:inc/2', state: 'pending', sortOrder: 2, origin: 'daemon' });
+  r.start(0);
+  assert.equal(await waitUntil(() => !r.running && !r.state().stopping, 3000), true, '未停止');
+  const a = store.getWorkspaceJob('web/inc/1?level=all');
+  assert.equal(a.state, 'failed');
+  assert.ok(a.error.includes('1/2'), a.error);
+  const b = store.getWorkspaceJob('web/inc/2?level=all');
+  assert.equal(b.state, 'failed', '端点未停，继续处理下一个（同样不完整 → failed）');
+  assert.equal(n, 2);
+  clearWs();
+});
+await t('历史误报完成一次性修正：total>0 且 finished<total 的 done → failed；完整完成/total=0 保留', () => {
+  const mdir = fs.mkdtempSync(path.join(os.tmpdir(), 'ntr-ws-mig-'));
+  const ms = new Store(path.join(mdir, 'm.db'));
+  try {
+    ms.addWorkspaceJob({ task: 'web/mig/partial?level=all', bookKey: 'web:mig/partial', state: 'done', finishedAt: 123, progress: { finished: 14, total: 18, phase: 'done', uploaded: 14 }, origin: 'daemon', sortOrder: 1 });
+    ms.addWorkspaceJob({ task: 'web/mig/full?level=all', bookKey: 'web:mig/full', state: 'done', finishedAt: 123, progress: { finished: 3, total: 3, phase: 'done' }, origin: 'daemon', sortOrder: 2 });
+    ms.addWorkspaceJob({ task: 'web/mig/zero?level=all', bookKey: 'web:mig/zero', state: 'done', finishedAt: 123, progress: { finished: 0, total: 0, phase: 'done' }, origin: 'daemon', sortOrder: 3 });
+    ms.addWorkspaceJob({ task: 'web/mig/none?level=all', bookKey: 'web:mig/none', state: 'done', finishedAt: 123, origin: 'daemon', sortOrder: 4 });
+    let logged = 0;
+    new WorkspaceRunner({
+      store: ms,
+      pipeline: { async runBook() { return { stats: {} }; } },
+      log: { log(m) { if (String(m).includes('修正历史误报完成')) logged += 1; }, error() { } },
+    });
+    const partial = ms.getWorkspaceJob('web/mig/partial?level=all');
+    assert.equal(partial.state, 'failed');
+    assert.equal(partial.finishedAt, 0);
+    assert.ok(partial.error.includes('历史误报完成') && partial.error.includes('14/18'), partial.error);
+    assert.equal(partial.progress.phase, 'failed');
+    assert.equal(partial.progress.finished, 14);
+    assert.equal(partial.progress.total, 18);
+    assert.equal(ms.getWorkspaceJob('web/mig/full?level=all').state, 'done');
+    assert.equal(ms.getWorkspaceJob('web/mig/zero?level=all').state, 'done');
+    assert.equal(ms.getWorkspaceJob('web/mig/none?level=all').state, 'done');
+    assert.equal(logged, 1);
+    assert.equal(ms.getConfig('workspaceIncompleteDoneMigrated').fixed, 1);
+    // 一次性：后续新增的同类形态不再被启动修正（新代码也不会再产生）
+    ms.addWorkspaceJob({ task: 'web/mig/late?level=all', bookKey: 'web:mig/late', state: 'done', finishedAt: 1, progress: { finished: 1, total: 2, phase: 'done' }, origin: 'daemon', sortOrder: 5 });
+    new WorkspaceRunner({ store: ms, pipeline: { async runBook() { return { stats: {} }; } }, log: quiet });
+    assert.equal(ms.getWorkspaceJob('web/mig/late?level=all').state, 'done');
+  } finally {
+    ms.close();
+    fs.rmSync(mdir, { recursive: true, force: true });
+  }
+});
+
+console.log('== /workspace 瘦身：logCount / logs 模式 / compact ==');
+await t('logCount：add/update 维护、meta 查询不解析 logJson、旧库迁移回填', () => {
+  clearWs();
+  store.addWorkspaceJob({
+    task: 'web/logc/a?level=all', bookKey: 'web:logc/a', state: 'pending', sortOrder: 1,
+    logs: [{ at: 1, msg: 'a' }, { at: 2, msg: 'b' }],
+  });
+  let metaRow = store.listWorkspaceJobsMeta().find((x) => x.task === 'web/logc/a?level=all');
+  assert.equal(metaRow.logCount, 2);
+  assert.deepEqual(metaRow.logs, []);
+  assert.equal(store.getWorkspaceJob('web/logc/a?level=all').logCount, 2);
+  store.updateWorkspaceJob('web/logc/a?level=all', { logs: [{ at: 3, msg: 'c' }] });
+  metaRow = store.listWorkspaceJobsMeta().find((x) => x.task === 'web/logc/a?level=all');
+  assert.equal(metaRow.logCount, 1);
+  store.updateWorkspaceJob('web/logc/a?level=all', { logs: Array.from({ length: 1005 }, (_, i) => ({ at: i, msg: 'm' + i })) });
+  metaRow = store.listWorkspaceJobsMeta().find((x) => x.task === 'web/logc/a?level=all');
+  assert.equal(metaRow.logCount, 1000, '按落库上限 1000 条计');
+  assert.equal(store.getWorkspaceJob('web/logc/a?level=all').logs.length, 1000);
+  clearWs();
+  // 旧库（无 logCount 列）启动时补列并一次性回填历史行
+  const ldir = fs.mkdtempSync(path.join(os.tmpdir(), 'ntr-ws-logc-'));
+  const lpath = path.join(ldir, 'old.db');
+  try {
+    const raw = new DatabaseSync(lpath);
+    raw.exec(`CREATE TABLE workspace_jobs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT UNIQUE NOT NULL, description TEXT DEFAULT '',
+      bookKey TEXT DEFAULT '', kind TEXT DEFAULT '', volumeId TEXT DEFAULT '', level TEXT DEFAULT '',
+      startIndex INTEGER DEFAULT 0, endIndex INTEGER DEFAULT 65535, origin TEXT DEFAULT 'site',
+      state TEXT DEFAULT 'pending', progressJson TEXT DEFAULT '', siteProgressJson TEXT DEFAULT '',
+      siteCreateAt INTEGER DEFAULT 0, siteFinishAt INTEGER DEFAULT 0, currentChapter TEXT DEFAULT '',
+      error TEXT DEFAULT '', logJson TEXT DEFAULT '', sortOrder INTEGER DEFAULT 0,
+      createdAt INTEGER, updatedAt INTEGER, startedAt INTEGER DEFAULT 0, finishedAt INTEGER DEFAULT 0
+    )`);
+    const ins = raw.prepare('INSERT INTO workspace_jobs(task, state, logJson, createdAt, updatedAt) VALUES(?, ?, ?, ?, ?)');
+    ins.run('web/old/a?level=all', 'done', JSON.stringify([{ at: 1, msg: 'x' }, { at: 2, msg: 'y' }, { at: 3, msg: 'z' }]), 1, 1);
+    ins.run('web/old/b?level=all', 'pending', '', 2, 2);
+    raw.close();
+    const old = new Store(lpath);
+    try {
+      const rows = old.listWorkspaceJobsMeta();
+      assert.equal(rows.find((x) => x.task === 'web/old/a?level=all').logCount, 3);
+      assert.deepEqual(rows.find((x) => x.task === 'web/old/a?level=all').logs, []);
+      assert.equal(rows.find((x) => x.task === 'web/old/b?level=all').logCount, 0);
+      assert.equal(old.getWorkspaceJob('web/old/a?level=all').logs.length, 3);
+      // 旧日志已搬到磁盘 NDJSON，logJson 清空，记录迁移统计
+      assert.deepEqual(old.lastLogMigration, { rows: 1, logs: 3 });
+      assert.equal(old.logDir, workspaceLogDirFor(lpath));
+      const rawRead = new DatabaseSync(lpath);
+      let rawRow;
+      try {
+        rawRow = rawRead.prepare('SELECT logJson, logCount FROM workspace_jobs WHERE task = ?').get('web/old/a?level=all');
+      } finally { rawRead.close(); }
+      assert.equal(rawRow.logJson, '', '迁移后 SQLite 不再保存日志正文');
+      assert.equal(rawRow.logCount, 3);
+      const logFile = old.workspaceLogPath('web/old/a?level=all');
+      assert.ok(fs.existsSync(logFile), '应写出 NDJSON 日志文件');
+      assert.equal(fs.readFileSync(logFile, 'utf8').trim().split('\n').length, 3);
+      assert.equal(old.readWorkspaceLogs('web/old/a?level=all').count, 3);
+    } finally { old.close(); }
+    // 再次启动不重复迁移
+    const again = new Store(lpath);
+    try {
+      assert.equal(again.lastLogMigration.rows, 0);
+      assert.equal(again.getWorkspaceJob('web/old/a?level=all').logs.length, 3);
+    } finally { again.close(); }
+  } finally {
+    fs.rmSync(ldir, { recursive: true, force: true });
+  }
+});
+await t('state：默认仅活动通道任务带日志；tail/none/compact 语义', () => {
+  clearWs();
+  const sr = new WorkspaceRunner({ store, pipeline: { async runBook() { return { stats: {} }; } }, log: quiet });
+  const logs = Array.from({ length: 130 }, (_, i) => ({ at: 1000 + i, level: 'info', scope: 'run', msg: 'L' + (i + 1) }));
+  store.addWorkspaceJob({ task: 'web/state/a?level=all', bookKey: 'web:state/a', state: 'done', logs, origin: 'daemon', sortOrder: 1 });
+  store.addWorkspaceJob({ task: 'web/state/b?level=all', bookKey: 'web:state/b', state: 'pending', logs: logs.slice(0, 5), origin: 'daemon', sortOrder: 2 });
+  store.setConfig('workspaceSnapshot', { at: 1, origin: 'https://n.novelia.cc', jobs: [{ task: 'web/state/a?level=all' }], records: [] });
+  store.setConfig('workspaceLastImport', { at: 1, imported: 1 });
+  store.addWorkspaceOp('retry', 'web/state/a?level=all');
+
+  const def = sr.state();
+  const defA = def.queue.find((x) => x.task === 'web/state/a?level=all');
+  assert.equal(defA.logCount, 130);
+  assert.deepEqual(defA.logs, []);
+  assert.equal(def.siteJobs.length, 1);
+  assert.ok(def.snapshot && def.snapshot.records === 0);
+  assert.equal(def.lastImport.imported, 1);
+  assert.equal(def.ops.pending, 1);
+
+  sr.lanes[0].currentTask = 'web/state/a?level=all';
+  try {
+    const act = sr.state();
+    const actA = act.queue.find((x) => x.task === 'web/state/a?level=all');
+    assert.equal(actA.logCount, 130);
+    assert.equal(actA.logs.length, 120);
+    assert.equal(actA.logs[119].msg, 'L130');
+    const none = sr.state({ logs: 'none' });
+    const noneA = none.queue.find((x) => x.task === 'web/state/a?level=all');
+    assert.equal(noneA.logCount, 130);
+    assert.deepEqual(noneA.logs, []);
+  } finally {
+    sr.lanes[0].currentTask = '';
+  }
+
+  const tail = sr.state({ logs: 'tail' });
+  const tailB = tail.queue.find((x) => x.task === 'web/state/b?level=all');
+  assert.equal(tailB.logCount, 5);
+  assert.equal(tailB.logs.length, 5);
+  assert.equal(tail.queue.find((x) => x.task === 'web/state/a?level=all').logs.length, 120);
+
+  const slim = sr.state({ logs: 'active', compact: true });
+  assert.deepEqual(slim.siteJobs, []);
+  assert.deepEqual(slim.siteRecords, []);
+  assert.equal(slim.snapshot, null);
+  assert.equal(slim.lastImport, null);
+  assert.deepEqual(slim.ops, { pending: 0, inflight: 0, failed: 0, lastError: '' });
+  assert.equal(slim.tombstones, 0);
+  assert.equal(slim.queue.length, 2);
+  assert.equal(slim.queue.find((x) => x.task === 'web/state/a?level=all').logCount, 130);
+  assert.equal(slim.stats.done, 1);
+  assert.equal(slim.stats.pending, 1);
+
+  store.updateWorkspaceJob('web/state/a?level=all', { state: 'ignored', error: TOMBSTONE_MARKER });
+  assert.equal(sr.tombstoneCount(), 0, 'daemon 原生行不算同步墓碑');
+  store.updateWorkspaceJob('web/state/a?level=all', { origin: 'site' });
+  assert.equal(sr.tombstoneCount(), 1);
+  clearWs();
+});
+
+console.log('== 工作区日志磁盘化 / 追加写 / 清理 ==');
+const dlogRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ntr-ws-dlog-'));
+const dstore = new Store(path.join(dlogRoot, 'disk.db'));
+await t('同名不同扩展与双内存库，任务和 UI 清理互不影响', () => {
+  const stores = ['project.db','project.sqlite','project.sqlite3',':memory:',':memory:'].map(name => new Store(name === ':memory:' ? name : path.join(dlogRoot, name)));
+  try {
+    const task = 'web/shared/task';
+    for (const [i, s] of stores.entries()) {
+      if (i === 2) continue;
+      s.addWorkspaceJob({ task, logs: [{ i }] });
+      s.appendUiLogs([{ i }]);
+    }
+    stores[2].pruneWorkspaceLogs(); stores[2].clearUiLogs();
+    stores[1].deleteWorkspaceJob(task); stores[1].clearUiLogs();
+    for (const i of [0,3,4]) {
+      assert.deepEqual(stores[i].getWorkspaceJob(task).logs, [{ i }]);
+      assert.equal(stores[i].readUiLogs().logs[0].i, i);
+      assert.equal(path.dirname(stores[i].logDir), path.dirname(stores[i].uiLogDir));
+    }
+  } finally { for (const s of stores) s.close(); }
+  assert.ok(!fs.existsSync(path.dirname(stores[3].logDir)));
+});
+await t('旧磁盘目录唯一归属可重复迁移，歧义保留旧计数和原件', () => {
+  for (const ambiguous of [false,true]) {
+    const stem = ambiguous ? 'ambiguous' : 'unique';
+    const db = path.join(dlogRoot, stem + '.db');
+    const task = 'web/legacy/a';
+    let s = new Store(db);
+    s.addWorkspaceJob({ task, logs: [{ msg: '旧' }] });
+    const file = s.workspaceLogPath(task);
+    s.close();
+    const legacy = path.join(dlogRoot, 'logs', stem, 'workspace');
+    fs.mkdirSync(legacy, { recursive: true });
+    const old = path.join(legacy, path.basename(file));
+    if (old !== file) fs.renameSync(file, old);
+    if (ambiguous) new Store(path.join(dlogRoot, stem + '.sqlite')).close();
+    for (let i = 0; i < 2; i++) {
+      s = new Store(db);
+      try {
+        assert.notEqual(s.logDir, legacy);
+        s.pruneWorkspaceLogs();
+        assert.equal(s.getWorkspaceJobMeta(task).logCount, 1);
+        assert.equal(s.getWorkspaceJob(task).logs.length, ambiguous ? 0 : 1);
+        assert.ok(fs.existsSync(old));
+      } finally { s.close(); }
+    }
+  }
+});
+await t('迁移在文件改名后中断，重启补计数但不覆盖新增内容', () => {
+  const db = path.join(dlogRoot, 'interrupted.db');
+  const task = 'web/interrupt/1';
+  const first = new Store(db);
+  const dest = first.workspaceLogPath(task);
+  const legacy = path.join(dlogRoot, 'logs', 'interrupted', 'workspace');
+  fs.mkdirSync(legacy, { recursive: true });
+  const src = path.join(legacy, path.basename(dest));
+  try {
+    first.addWorkspaceJob({ task, logs: [{ i: 1 }] });
+    fs.copyFileSync(dest, src);
+    first.appendWorkspaceLogs(task, [{ i: 2 }]);
+    first.setWorkspaceLogCount(task, 0);
+  } finally { first.close(); }
+  for (let i = 0; i < 2; i++) {
+    const reopened = new Store(db);
+    try {
+      assert.equal(reopened.getWorkspaceJobMeta(task).logCount, 2);
+      assert.deepEqual(reopened.getWorkspaceJob(task).logs, [{ i: 1 }, { i: 2 }]);
+      assert.equal(fs.readFileSync(src, 'utf8'), '{"i":1}\n');
+    } finally { reopened.close(); }
+  }
+});
+await t('旧 logJson 迁移写临时文件失败仍能重试，冲突时保留两份证据', () => {
+  const db = path.join(dlogRoot, 'inline.db');
+  const first = new Store(db);
+  const task = 'web/inline/a', conflict = 'web/inline/b';
+  const file = first.workspaceLogPath(task), other = first.workspaceLogPath(conflict);
+  const raw = JSON.stringify([{ msg: '旧甲' }, { msg: '旧乙' }]);
+  try {
+    first.addWorkspaceJob({ task });
+    first.addWorkspaceJob({ task: conflict, logs: [{ msg: '新' }] });
+    first.db.prepare('UPDATE workspace_jobs SET logJson=?').run(raw);
+  } finally { first.close(); }
+  const rename = fs.renameSync;
+  try {
+    fs.renameSync = (src, dest) => { if (dest === file) throw Error('模拟中断'); return rename(src, dest); };
+    assert.throws(() => new Store(db).close(), /模拟中断/);
+    assert.equal(fs.existsSync(file), false);
+  } finally { fs.renameSync = rename; }
+  const reopened = new Store(db);
+  try {
+    assert.deepEqual(reopened.getWorkspaceJob(task).logs, JSON.parse(raw));
+    assert.deepEqual(reopened.getWorkspaceJob(conflict).logs, [{ msg: '新' }]);
+    assert.match(reopened.logMigrationWarning, /冲突/);
+    const backup = fs.readdirSync(reopened.logDir).find(n => n.startsWith(path.basename(other) + '.legacy-'));
+    assert.equal(fs.readFileSync(path.join(reopened.logDir, backup), 'utf8'), raw);
+    assert.ok(!fs.readdirSync(reopened.logDir).some(n => n.endsWith('.tmp')));
+  } finally { reopened.close(); }
+});
+await t('UI 日志追加递增总数，外部改写后重计一次，后续只读尾块', () => {
+  const s = new Store(':memory:');
+  const read = fs.readSync;
+  try {
+    s.appendUiLogs([{ msg: '开始' }]);
+    const file = path.join(s.uiLogDir, s.uiLogFiles()[0].name);
+    const prefix = '{"i":1}\n'.repeat(100000);
+    fs.writeFileSync(file, prefix);
+    let bytes = 0;
+    fs.readSync = (...args) => { const n = read(...args); bytes += n; return n; };
+    assert.equal(s.readUiLogs({ limit: 120 }).count, 100000);
+    assert.ok(bytes >= prefix.length);
+    bytes = 0;
+    s.appendUiLogs([{ i: 2 }]);
+    const tail = s.readUiLogs({ limit: 120 });
+    assert.deepEqual([tail.count, tail.logs.length, tail.logs.at(-1).i], [100001,120,2]);
+    assert.ok(bytes <= 65536);
+    fs.writeFileSync(file, '{"i":3}\n');
+    assert.equal(s.readUiLogs().count, 1);
+    fs.unlinkSync(file);
+    assert.equal(s.readUiLogs().count, 0);
+  } finally { fs.readSync = read; s.close(); }
+});
+await t('十万条 NDJSON 尾读字节有界，跨块汉字、坏行、空行和无换行末条', () => {
+  const task = 'web/tail/a';
+  dstore.addWorkspaceJob({ task, logs: [{ i: 0 }] });
+  const file = dstore.workspaceLogPath(task);
+  const read = fs.readSync, full = fs.readFileSync;
+  let bytes = 0;
+  try {
+    fs.readSync = (...args) => { const n = read(...args); bytes += n; return n; };
+    fs.readFileSync = (p, ...args) => { assert.notEqual(p, file, '不应全文读取'); return full(p, ...args); };
+    for (const n of [10000,100000]) {
+      fs.writeFileSync(file, Array.from({ length: n }, (_, i) => JSON.stringify({ i, msg: '汉字'.repeat(10) })).join('\n'));
+      dstore.setWorkspaceLogCount(task, n);
+      for (const limit of [120,1000]) {
+        bytes = 0;
+        const tail = dstore.readWorkspaceLogs(task, { limit });
+        assert.deepEqual([tail.count, tail.logs.length, tail.logs[0].i, tail.logs.at(-1).i], [n,limit,n-limit,n-1]);
+        assert.ok(bytes > 0 && bytes <= 196608, `读取 ${bytes} 字节`);
+      }
+    }
+    const msg = '章'.repeat(90000);
+    fs.writeFileSync(file, '{"x":0}\n\n坏行\n' + JSON.stringify({ msg }) + '\n\n');
+    assert.equal(dstore.recountWorkspaceLog(task), 4);
+    assert.deepEqual(dstore.readWorkspaceLogs(task, { limit: 3 }).logs, [{ msg }]);
+    fs.unlinkSync(file);
+    assert.deepEqual(dstore.readWorkspaceLogs(task), { count: 0, logs: [] });
+    const runner = new WorkspaceRunner({ store: dstore, pipeline: {}, log: quiet });
+    assert.equal(runner.getJobLogs(task).logCount, 0);
+    assert.equal(runner.state({ logs: 'tail' }).queue.find(row => row.task === task).logCount, 0);
+  } finally { fs.readSync = read; fs.readFileSync = full; dstore.deleteWorkspaceJob(task); }
+});
+const mkDiskRunner = (pipeline) => new WorkspaceRunner({ store: dstore, pipeline, log: quiet });
+const dclear = () => {
+  for (const row of dstore.listWorkspaceJobs()) dstore.deleteWorkspaceJob(row.task);
+  dstore.db.exec('DELETE FROM workspace_ops; DELETE FROM locks;');
+};
+await t('日志磁盘化：add/update 写 NDJSON、SQLite logJson 恒空、上限 1000', () => {
+  dclear();
+  assert.equal(path.basename(workspaceLogDirFor(path.join('/x', 'daemon.db'))), 'workspace');
+  assert.equal(path.basename(path.dirname(workspaceLogDirFor(path.join('/x', 'daemon.db')))), 'logs');
+  assert.equal(path.basename(path.dirname(path.dirname(workspaceLogDirFor(path.join('/x', '.test.db'))))), 'by-db');
+  const task = 'web/dlog/a?level=all';
+  const logs = Array.from({ length: 1005 }, (_, i) => ({ at: i + 1, level: 'info', scope: 'run', msg: 'M' + (i + 1) }));
+  dstore.addWorkspaceJob({ task, bookKey: 'web:dlog/a', state: 'pending', logs });
+  const raw = dstore.db.prepare('SELECT logJson, logCount FROM workspace_jobs WHERE task = ?').get(task);
+  assert.equal(raw.logJson, '', 'SQLite 不保存日志正文');
+  assert.equal(raw.logCount, 1005, 'add 保留全部传入条数');
+  const file = dstore.workspaceLogPath(task);
+  assert.ok(fs.existsSync(file), '磁盘 NDJSON 已生成');
+  const lines = fs.readFileSync(file, 'utf8').trim().split('\n');
+  assert.equal(lines.length, 1005);
+  assert.equal(JSON.parse(lines[1004]).msg, 'M1005');
+  const meta = dstore.listWorkspaceJobsMeta().find((x) => x.task === task);
+  assert.deepEqual(meta.logs, []);
+  assert.equal(meta.logCount, 1005);
+  assert.equal(dstore.getWorkspaceJob(task).logs.length, 1000, '兼容读取水合最近 1000 条');
+  const got = mkDiskRunner({ async runBook() { return { stats: {} }; } }).getJobLogs(task);
+  assert.equal(got.logCount, 1005, '总数可超过 1000');
+  assert.equal(got.logs.length, 1000);
+  assert.equal(got.logs[999].msg, 'M1005');
+  // update logs：截断最近 1000 并覆盖文件
+  dstore.updateWorkspaceJob(task, { logs: logs.slice(0, 3) });
+  assert.equal(dstore.getWorkspaceJobMeta(task).logCount, 3);
+  assert.equal(fs.readFileSync(file, 'utf8').trim().split('\n').length, 3);
+  // 空 logs 删除文件
+  dstore.updateWorkspaceJob(task, { logs: [] });
+  assert.equal(fs.existsSync(file), false);
+  assert.equal(dstore.getWorkspaceJobMeta(task).logCount, 0);
+  dclear();
+});
+await t('运行期日志只追加文件：不逐条 UPDATE logs/logJson，收尾一次写回 logCount', async () => {
+  dclear();
+  const task = 'web/dlog/run?level=all';
+  const totalPush = 1105;
+  let mid = null;
+  const pipeline = {
+    async runBook(bookKey, ctx) {
+      for (let i = 1; i <= totalPush; i += 1) {
+        ctx.onLog({ at: 5000 + i, level: 'info', scope: 'run', msg: 'RUN' + i });
+        if (i === 150) {
+          const row = runner.state().queue.find((x) => x.task === task);
+          mid = {
+            count: row.logCount,
+            len: row.logs.length,
+            last: row.logs.length > 0 ? row.logs[row.logs.length - 1].msg : '',
+            first: row.logs.length > 0 ? row.logs[0].msg : '',
+            dbCount: dstore.getWorkspaceJobMeta(task).logCount,
+            dbLogJson: dstore.db.prepare('SELECT logJson FROM workspace_jobs WHERE task = ?').get(task).logJson,
+          };
+        }
+      }
+      return { stats: { uploaded: 1, skipped: 0, failed: 0, targets: 1, requests: 1 } };
+    },
+  };
+  const runner = new WorkspaceRunner({ store: dstore, pipeline, log: quiet });
+  const origUpdate = dstore.updateWorkspaceJob.bind(dstore);
+  const origAppend = dstore.appendWorkspaceLogs.bind(dstore);
+  const origSetCount = dstore.setWorkspaceLogCount.bind(dstore);
+  let logPatches = 0;
+  let appendCalls = 0;
+  let countWrites = 0;
+  dstore.updateWorkspaceJob = (t, patch) => {
+    if (patch && Object.prototype.hasOwnProperty.call(patch, 'logs')) logPatches += 1;
+    return origUpdate(t, patch);
+  };
+  dstore.appendWorkspaceLogs = (t, entries) => { appendCalls += 1; return origAppend(t, entries); };
+  dstore.setWorkspaceLogCount = (t, count) => { countWrites += 1; return origSetCount(t, count); };
+  try {
+    dstore.addWorkspaceJob({ task, bookKey: 'web:dlog/run', state: 'pending', origin: 'daemon', sortOrder: 1 });
+    runner.start(0);
+    assert.equal(await waitUntil(() => !runner.running && !runner.state().stopping, 3000), true, '未结束');
+  } finally {
+    dstore.updateWorkspaceJob = origUpdate;
+    dstore.appendWorkspaceLogs = origAppend;
+    dstore.setWorkspaceLogCount = origSetCount;
+  }
+  assert.ok(mid, '运行中应取到状态');
+  assert.equal(mid.count, 151, '运行中内存计数实时增长（开始 1 + 150）');
+  assert.equal(mid.len, 120, '运行中只保留最近 120 条日志尾');
+  assert.equal(mid.last, 'RUN150');
+  assert.equal(mid.first, 'RUN31', '最旧日志被滑出 tail');
+  assert.equal(mid.dbCount, 0, '运行中不逐条更新 SQLite logCount');
+  assert.equal(mid.dbLogJson, '');
+  assert.equal(logPatches, 0, '运行期不得用 updateWorkspaceJob({logs}) 重写日志');
+  assert.equal(appendCalls, 1107, '开始 1 + 运行 1105 + 完成 1 条，全部只追加');
+  assert.equal(countWrites, 1, '只在收尾写一次 logCount');
+  const raw = dstore.db.prepare('SELECT logJson, logCount FROM workspace_jobs WHERE task = ?').get(task);
+  assert.equal(raw.logJson, '');
+  assert.equal(raw.logCount, 1107, '总条数可超过 1000，不被截断');
+  assert.equal(fs.readFileSync(dstore.workspaceLogPath(task), 'utf8').trim().split('\n').length, 1107);
+  assert.equal(dstore.getWorkspaceJob(task).logs.length, 1000);
+  const got = runner.getJobLogs(task);
+  assert.equal(got.logCount, 1107);
+  assert.equal(got.logs.length, 1000);
+  assert.ok(got.logs[999].msg.includes('完成'), got.logs[999].msg);
+  const tail = runner.state({ logs: 'tail' }).queue.find((x) => x.task === task);
+  assert.equal(tail.logCount, 1107);
+  assert.equal(tail.logs.length, 120);
+  assert.ok(tail.logs[119].msg.includes('完成'), tail.logs[119].msg);
+  assert.equal(runner.activeLogs.size, 0, '任务结束后清空运行态日志缓存');
+  assert.equal(runner.state().queue.find((x) => x.task === task).logCount, 1107);
+  dclear();
+});
+await t('pruneLogs：过期/孤儿清理、keepTasks 与运行中跳过、残留计数归零', () => {
+  dclear();
+  const mk = (task, state = 'done') => dstore.addWorkspaceJob({
+    task, bookKey: 'web:dlog/' + task.slice(9).split('?')[0], state,
+    logs: [{ at: 1, msg: 'x' }, { at: 2, msg: 'y' }], origin: 'daemon', sortOrder: 1,
+  });
+  const expired = 'web/dlog/expired?level=all';
+  const fresh = 'web/dlog/fresh?level=all';
+  const keep = 'web/dlog/keep?level=all';
+  const running = 'web/dlog/running?level=all';
+  const stale = 'web/dlog/stale?level=all';
+  const orphan = 'web/dlog/orphan?level=all';
+  mk(expired); mk(fresh); mk(keep); mk(running, 'running'); mk(stale); mk(orphan);
+  fs.unlinkSync(dstore.workspaceLogPath(stale));
+  dstore.db.prepare('DELETE FROM workspace_jobs WHERE task = ?').run(orphan);
+  const old = new Date(Date.now() - 60 * 1000);
+  for (const task of [expired, keep, running]) fs.utimesSync(dstore.workspaceLogPath(task), old, old);
+  const runner = mkDiskRunner({ async runBook() { return { stats: {} }; } });
+  runner.lanes[0].currentTask = running;
+  const res = runner.pruneLogs({ maxAgeMs: 1000, keepTasks: [keep] });
+  assert.equal(res.expired, 1, JSON.stringify(res));
+  assert.equal(res.orphans, 1, JSON.stringify(res));
+  assert.equal(res.removed, 2, JSON.stringify(res));
+  assert.ok(res.freedBytes > 0, JSON.stringify(res));
+  assert.equal(fs.existsSync(dstore.workspaceLogPath(expired)), false);
+  assert.equal(fs.existsSync(dstore.workspaceLogPath(orphan)), false);
+  assert.equal(fs.existsSync(dstore.workspaceLogPath(keep)), true, 'keepTasks 跳过');
+  assert.equal(fs.existsSync(dstore.workspaceLogPath(running)), true, '运行中任务跳过');
+  assert.equal(fs.existsSync(dstore.workspaceLogPath(fresh)), true, '未过期保留');
+  assert.equal(dstore.getWorkspaceJobMeta(expired).logCount, 0, '被清理任务计数归零');
+  assert.equal(dstore.getWorkspaceJobMeta(stale).logCount, 0, '文件缺失的残留计数归零');
+  assert.equal(dstore.getWorkspaceJobMeta(keep).logCount, 2);
+  assert.equal(dstore.getWorkspaceJobMeta(fresh).logCount, 2);
+  assert.equal(WORKSPACE_LOG_RETENTION_MS, 7 * 24 * 60 * 60 * 1000);
+  // 解除运行中后按默认 7 天保留期清理
+  runner.lanes[0].currentTask = '';
+  const old2 = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+  fs.utimesSync(dstore.workspaceLogPath(fresh), old2, old2);
+  const res2 = dstore.pruneWorkspaceLogs();
+  assert.equal(res2.expired, 1, JSON.stringify(res2));
+  assert.equal(fs.existsSync(dstore.workspaceLogPath(fresh)), false);
+  assert.equal(dstore.getWorkspaceJobMeta(fresh).logCount, 0);
+  dclear();
+});
+await t('删除/清空/forget 同步删日志文件；recover 按磁盘重算 running 行计数', () => {
+  dclear();
+  const mk = (task, opts = {}) => dstore.addWorkspaceJob({
+    task, bookKey: opts.bookKey || 'web:dlog/' + task.slice(9).split('?')[0],
+    state: opts.state || 'done', logs: [{ at: 1, msg: 'x' }], origin: 'daemon', sortOrder: 1,
+  });
+  const t1 = 'web/dlog/del?level=all';
+  mk(t1);
+  assert.ok(fs.existsSync(dstore.workspaceLogPath(t1)));
+  dstore.deleteWorkspaceJob(t1);
+  assert.equal(fs.existsSync(dstore.workspaceLogPath(t1)), false);
+  const t2 = 'web/dlog/cdone?level=all';
+  mk(t2);
+  dstore.clearWorkspaceJobs('done');
+  assert.equal(fs.existsSync(dstore.workspaceLogPath(t2)), false);
+  const t3 = 'web/dlog/cstates?level=all';
+  mk(t3, { state: 'failed' });
+  dstore.clearWorkspaceJobsByStates(['failed', 'ignored']);
+  assert.equal(fs.existsSync(dstore.workspaceLogPath(t3)), false);
+  const t4 = 'web/dlog/forget?level=all';
+  const bk = 'web:dlog/forget';
+  mk(t4, { bookKey: bk });
+  assert.ok(fs.existsSync(dstore.workspaceLogPath(t4)));
+  dstore.forgetBook(bk);
+  assert.equal(fs.existsSync(dstore.workspaceLogPath(t4)), false);
+  // recover：running 行崩溃时 logCount 落后于文件（追加了但没来得及写回）→ 按文件重算
+  const t5 = 'web/dlog/rec?level=all';
+  mk(t5, { state: 'running' });
+  dstore.appendWorkspaceLogs(t5, [{ at: 2, msg: 'b' }, { at: 3, msg: 'c' }]);
+  assert.equal(dstore.getWorkspaceJobMeta(t5).logCount, 1);
+  const runner = mkDiskRunner({ async runBook() { return { stats: {} }; } });
+  assert.equal(runner.recover(), 1);
+  const rec = dstore.getWorkspaceJobMeta(t5);
+  assert.equal(rec.state, 'pending');
+  assert.equal(rec.logCount, 3, '按磁盘文件重算');
+  assert.equal(dstore.getWorkspaceJob(t5).logs.length, 3);
+  const missing = 'web/dlog/lost?level=all';
+  mk(missing, { state: 'running' });
+  fs.unlinkSync(dstore.workspaceLogPath(missing));
+  runner.recover();
+  assert.equal(dstore.getWorkspaceJobMeta(missing).logCount, 0, '文件丢失时计数归零');
+  dclear();
+});
+
+dstore.close();
+fs.rmSync(dlogRoot, { recursive: true, force: true });
 store.close();
 fs.rmSync(dir, { recursive: true, force: true });
 

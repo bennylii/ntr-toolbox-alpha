@@ -6,14 +6,22 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const imp = (name) => import(pathToFileURL(path.join(here, name)).href);
-const { Store } = await imp('store.mjs');
-const { parseToolArguments, trimToBudget } = await imp('agent-llm.mjs');
+const { Store, workspaceLogDirFor } = await imp('store.mjs');
+const { parseToolArguments, trimToBudget, agentBudget, normalizeAgentAutoResume, autoResumeDelayMs, isRetryableModelError } = await imp('agent-llm.mjs');
+const { buildRequest } = await imp('llm-protocol.mjs');
 const { createAgentSession, DEFAULT_AGENT_SYSTEM, resetSummaryIfBeyond } = await imp('agent-session.mjs');
 const { createAgentLoop, MEMORY_INJECT_LIMIT } = await imp('agent-loop.mjs');
 const { doingTool, askUserTool } = await imp('agent-tools.mjs');
 
 const TEST_DB = path.join(here, '.test-agent.db');
+const removeLogDirFor = (dbPath) => {
+  const logDir = workspaceLogDirFor(dbPath);
+  const parent = path.dirname(logDir);
+  if (path.basename(parent) === 'logs') return;
+  try { fs.rmSync(parent, { recursive: true, force: true }); } catch { }
+};
 for (const suffix of ['', '-wal', '-shm']) { try { fs.unlinkSync(TEST_DB + suffix); } catch { } }
+removeLogDirFor(TEST_DB);
 const store = new Store(TEST_DB);
 const quiet = { log: () => { }, error: () => { } };
 
@@ -60,7 +68,7 @@ await t('未超预算不动；超预算丢最旧且保留 system；工具组整�
   const msgs = [
     { role: 'system', content: 'S' },
     { role: 'user', content: 'u1' },
-    { role: 'assistant', content: '', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'x', arguments: '{}' } }] },
+    { role: 'assistant', content: '', tool_calls: [{ id: 'c1', name: 'x', args: {}, argsRaw: '{}' }] },
     { role: 'tool', tool_call_id: 'c1', content: '{"ok":true}' },
     { role: 'assistant', content: 'a1' },
     { role: 'user', content: 'u2' },
@@ -89,7 +97,7 @@ await t('会话 CRUD / 消息 seq / 用量累计', () => {
   assert.deepEqual(usage, { requests: 1, promptTokens: 10, completionTokens: 5 });
   assert.equal(store.listAgentMessages(sid).length, 2);
 });
-await t('buildMessages：角色映射 + assistant tool_calls 线上格式', () => {
+await t('buildMessages：角色映射 + assistant tool_calls 内部中立格式', () => {
   store.appendAgentMessage({ sessionId: sid, role: 'assistant', content: '', toolCalls: [{ id: 'c9', name: 'doing', args: { text: 'x' }, argsRaw: '{"text":"x"}' }] });
   store.appendAgentMessage({ sessionId: sid, role: 'tool', content: '{"ok":true}', toolCallId: 'c9', name: 'doing' });
   const api = createAgentSession({ store, chat: null, log: quiet });
@@ -97,11 +105,24 @@ await t('buildMessages：角色映射 + assistant tool_calls 线上格式', () =
   assert.equal(messages[0].role, 'system');
   assert.ok(messages[0].content.startsWith(DEFAULT_AGENT_SYSTEM.slice(0, 10)));
   const assistant = messages.find((m) => m.role === 'assistant' && m.tool_calls);
-  assert.equal(assistant.tool_calls[0].function.name, 'doing');
-  assert.equal(assistant.tool_calls[0].function.arguments, '{"text":"x"}');
+  assert.equal(assistant.tool_calls[0].name, 'doing');
+  assert.equal(assistant.tool_calls[0].argsRaw, '{"text":"x"}');
+  assert.deepEqual(assistant.tool_calls[0].args, { text: 'x' });
   assert.equal(assistant.content, null);
   const tool = messages.find((m) => m.role === 'tool');
   assert.equal(tool.tool_call_id, 'c9');
+});
+await t('buildMessages → buildRequest：历史工具调用名/参数不丢失（死循环回归）', () => {
+  const api = createAgentSession({ store, chat: null, log: quiet });
+  const messages = api.buildMessages(sid);
+  const req = buildRequest({
+    worker: { endpoint: 'http://127.0.0.1:1/v1', model: 'm', key: 'k' },
+    messages,
+  });
+  const wire = req.body.messages.find((m) => Array.isArray(m.tool_calls) && m.tool_calls.length > 0);
+  assert.ok(wire, JSON.stringify(req.body.messages));
+  assert.equal(wire.tool_calls[0].function.name, 'doing');
+  assert.equal(wire.tool_calls[0].function.arguments, '{"text":"x"}');
 });
 await t('摘要注入 + summaryUpTo 之前的消息不再进模型历史', () => {
   const rows = store.listAgentMessages(sid);
@@ -143,6 +164,76 @@ await t('maybeCompact：旧段并入摘要、retain 最近消息、摘要请求�
   const r2 = await api2.maybeCompact(sid3, { tokens: 999999 });
   assert.equal(r2.compacted, false);
   assert.equal(store.getAgentSession(sid3).summaryUpTo, 0);
+});
+
+await t('maybeCompact：force 跳过阈值；消息不足/未达阈值返回机器可读 reason', async () => {
+  const sid = store.createAgentSession({ bookKey: '', title: 'force' });
+  for (let i = 0; i < 6; i += 1) store.appendAgentMessage({ sessionId: sid, role: i % 2 ? 'assistant' : 'user', content: `m${i}` });
+  const api = createAgentSession({ store, chat: async () => text('摘要正文'), log: quiet, options: { keepRecentMessages: 4, compactThresholdTokens: 999999 } });
+  const below = await api.maybeCompact(sid, { tokens: 1 });
+  assert.deepEqual([below.compacted, below.reason], [false, 'below_threshold'], JSON.stringify(below));
+  const forced = await api.maybeCompact(sid, { tokens: 1, force: true });
+  assert.equal(forced.compacted, true, JSON.stringify(forced));
+  assert.equal(forced.summarized, 2);
+  const few = store.createAgentSession({ bookKey: '', title: 'few' });
+  store.appendAgentMessage({ sessionId: few, role: 'user', content: '只有一条' });
+  const rFew = await api.maybeCompact(few, { force: true });
+  assert.deepEqual([rFew.compacted, rFew.reason], [false, 'too_few'], JSON.stringify(rFew));
+  const onlyOneTurn = store.createAgentSession({ bookKey: '', title: 'one-turn' });
+  store.appendAgentMessage({ sessionId: onlyOneTurn, role: 'user', content: '只有一轮' });
+  for (let i = 0; i < 5; i += 1) store.appendAgentMessage({ sessionId: onlyOneTurn, role: 'assistant', content: `a${i}` });
+  const rOne = await api.maybeCompact(onlyOneTurn, { force: true });
+  assert.deepEqual([rOne.compacted, rOne.reason], [false, 'no_turn_boundary'], JSON.stringify(rOne));
+});
+
+console.log('== Agent：自动会话标题 ==');
+await t('generateTitle：占位标题用首条用户消息生成并清洗；成功后 titleAuto=0', async () => {
+  const sidAuto = store.createAgentSession({ bookKey: '', title: '新会话', titleAuto: 1 });
+  store.appendAgentMessage({ sessionId: sidAuto, role: 'user', content: '帮我把《堤亚穆帝国物语》的术语表整理一下' });
+  store.appendAgentMessage({ sessionId: sidAuto, role: 'assistant', content: '好的。' });
+  let seen = null;
+  const api = createAgentSession({ store, chat: async ({ messages }) => { seen = messages; return text('《堤亚穆帝国物语》术语整理。'); }, log: quiet });
+  const title = await api.generateTitle(sidAuto);
+  assert.equal(title, '堤亚穆帝国物语术语整理');
+  assert.ok(String(seen[0].content).includes('标题生成器'), String(seen[0].content).slice(0, 40));
+  assert.ok(String(seen[1].content).includes('术语表'), '应使用第一条用户消息');
+  const s = store.getAgentSession(sidAuto);
+  assert.equal(s.title, '堤亚穆帝国物语术语整理');
+  assert.equal(Number(s.titleAuto), 0);
+});
+
+await t('generateTitle：用户命名（titleAuto=0）不调用模型、不覆盖标题', async () => {
+  const sidFixed = store.createAgentSession({ bookKey: '', title: '我的标题' });
+  store.appendAgentMessage({ sessionId: sidFixed, role: 'user', content: '随便' });
+  let calls = 0;
+  const api = createAgentSession({ store, chat: async () => { calls += 1; return text('x'); }, log: quiet });
+  const r = await api.generateTitle(sidFixed);
+  assert.equal(r, null);
+  assert.equal(calls, 0);
+  assert.equal(store.getAgentSession(sidFixed).title, '我的标题');
+});
+
+await t('runTurn：首轮成功结束自动生成标题并发出 title 事件', async () => {
+  const sid = store.createAgentSession({ bookKey: '', title: '新会话', titleAuto: 1 });
+  const events = [];
+  const loop = createAgentLoop({
+    store,
+    chat: async ({ messages }) => {
+      const sys = String((messages[0] && messages[0].content) || '');
+      if (sys.includes('标题生成器')) return text('自动标题测试');
+      return text('好的。');
+    },
+    log: quiet,
+  });
+  const r = await loop.runTurn(sid, '你好', { onEvent: (e) => events.push(e) });
+  assert.equal(r.ok, true);
+  // generateTitle 是异步火并的：轮询到 title 事件/标题落库为止
+  for (let i = 0; i < 50 && !events.some((e) => e.type === 'title'); i += 1) {
+    await new Promise((res) => setTimeout(res, 10));
+  }
+  assert.equal(store.getAgentSession(sid).title, '自动标题测试');
+  assert.equal(Number(store.getAgentSession(sid).titleAuto), 0);
+  assert.ok(events.some((e) => e.type === 'title' && e.title === '自动标题测试'), JSON.stringify(events.map((e) => e.type)));
 });
 
 console.log('== Agent：系统指令与点名技能 ==');
@@ -201,10 +292,261 @@ const mkLoop = ({ script, tools, options = {}, onEvent = null }) => {
   const ses = store.createAgentSession({ bookKey: '', title: 'loop' });
   const loop = createAgentLoop({
     store, chat: scriptChat(script), takeUsage: () => ({ requests: 1, promptTokens: 3, completionTokens: 2 }),
-    tools, log: quiet, options: { maxSteps: 4, approvalMode: 'manual', ...options },
+    tools, log: quiet, options: { maxSteps: 4, approvalMode: 'manual', autoResume: { enabled: false }, ...options },
   });
   return { ses, loop, events: () => loop.__events || [] };
 };
+
+await t('autoResume：默认值、指数退避封顶与可重试分类', () => {
+  assert.deepEqual(normalizeAgentAutoResume({}), { enabled: true, initialDelayMs: 5000, maxDelayMs: 300000, maxAttempts: 0 });
+  const policy = { initialDelayMs: 5000, maxDelayMs: 12000 };
+  assert.deepEqual([1, 2, 3, 4].map((n) => autoResumeDelayMs(n, policy)), [5000, 10000, 12000, 12000]);
+  assert.equal(normalizeAgentAutoResume({ initialDelayMs: 10000, maxDelayMs: 1000 }).maxDelayMs, 10000);
+  assert.equal(isRetryableModelError({ ok: false, error: 'fetch failed' }), true);
+  assert.equal(isRetryableModelError({ ok: false, error: 'HTTP 500', status: 500, retryable: true }), true);
+  assert.equal(isRetryableModelError({ ok: false, error: 'content_filter', retryable: false }), false);
+  assert.equal(isRetryableModelError({ ok: false, error: 'aborted' }), false);
+  assert.equal(isRetryableModelError({ ok: false, error: '工具调用被截断，未执行' }), false);
+});
+await t('runTurn：网络失败按退避自动重发，成功后只保留一条用户消息与最终回复', async () => {
+  const ses = store.createAgentSession({ bookKey: '', title: 'retry-ok' });
+  let calls = 0;
+  const events = [];
+  const loop = createAgentLoop({
+    store, log: quiet, tools: [doingTool],
+    options: { autoResume: { enabled: true, initialDelayMs: 1, maxDelayMs: 2, maxAttempts: 0 } },
+    chat: async () => {
+      calls += 1;
+      if (calls < 3) return { ok: false, error: 'fetch failed', retryable: true };
+      return text('恢复成功');
+    },
+  });
+  const r = await loop.runTurn(ses, '你好', { onEvent: (e) => events.push(e) });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(calls, 3);
+  assert.deepEqual(events.filter((e) => e.type === 'retry').map((e) => [e.attempt, e.maxAttempts]), [[1, 0], [2, 0]]);
+  const msgs = store.listAgentMessages(ses);
+  assert.equal(msgs.filter((m) => m.role === 'user').length, 1);
+  assert.equal(msgs.filter((m) => m.role === 'assistant').length, 1);
+  assert.equal(msgs.at(-1).content, '恢复成功');
+  assert.ok(!msgs.some((m) => String(m.content).includes('模型请求失败')));
+});
+await t('runTurn：内容过滤等确定性失败不自动重发', async () => {
+  const ses = store.createAgentSession({ bookKey: '', title: 'retry-no' });
+  let calls = 0;
+  const events = [];
+  const loop = createAgentLoop({
+    store, log: quiet, tools: [doingTool],
+    options: { autoResume: { enabled: true, initialDelayMs: 1, maxDelayMs: 2, maxAttempts: 0 } },
+    chat: async () => { calls += 1; return { ok: false, error: 'content_filter', retryable: false }; },
+  });
+  const r = await loop.runTurn(ses, '你好', { onEvent: (e) => events.push(e) });
+  assert.equal(r.ok, false);
+  assert.equal(calls, 1);
+  assert.equal(events.filter((e) => e.type === 'retry').length, 0);
+  assert.ok(store.listAgentMessages(ses).some((m) => m.role === 'assistant' && m.content.includes('（模型请求失败：content_filter）')));
+});
+await t('runTurn：自动重发次数耗尽后落一条失败说明', async () => {
+  const ses = store.createAgentSession({ bookKey: '', title: 'retry-limit' });
+  let calls = 0;
+  const events = [];
+  const loop = createAgentLoop({
+    store, log: quiet, tools: [doingTool],
+    options: { autoResume: { enabled: true, initialDelayMs: 1, maxDelayMs: 1, maxAttempts: 2 } },
+    chat: async () => { calls += 1; return { ok: false, error: 'HTTP 500', status: 500, retryable: true, retryExhausted: true }; },
+  });
+  const r = await loop.runTurn(ses, '你好', { onEvent: (e) => events.push(e) });
+  assert.equal(r.ok, false);
+  assert.equal(calls, 3);
+  assert.equal(events.filter((e) => e.type === 'retry').length, 2);
+  const failures = store.listAgentMessages(ses).filter((m) => m.role === 'assistant' && String(m.content).includes('模型请求失败'));
+  assert.equal(failures.length, 1, JSON.stringify(failures));
+  assert.ok(failures[0].content.includes('自动重发 2 次后仍失败'), failures[0].content);
+});
+await t('runTurn：自动重发等待中 /stop 立即中止且不再请求', async () => {
+  const ses = store.createAgentSession({ bookKey: '', title: 'retry-abort' });
+  let calls = 0;
+  const loop = createAgentLoop({
+    store, log: quiet, tools: [doingTool],
+    options: { autoResume: { enabled: true, initialDelayMs: 5000, maxDelayMs: 5000, maxAttempts: 0 } },
+    chat: async () => { calls += 1; return { ok: false, error: 'fetch failed', retryable: true }; },
+  });
+  const t0 = Date.now();
+  const r = await loop.runTurn(ses, '你好', { onEvent: (e) => { if (e.type === 'retry') loop.stop(ses); } });
+  assert.equal(r.error, 'aborted');
+  assert.equal(calls, 1);
+  assert.ok(Date.now() - t0 < 2000, '停止应打断等待');
+});
+await t('Google 两步工具回放保留所有原始 parts 和服务端 ID，事件和其它协议没有签名', async () => {
+  const { LlmScheduler } = await imp('scheduler.mjs');
+  const { createAgentLlm } = await imp('agent-llm.mjs');
+  const w = { id: 'google', endpoint: 'http://localhost', model: 'gemini-3-flash-preview', profile: { id: 'google-native' } };
+  const parts = [{ text: 'before' }, { functionCall: { id: 'srv-A', name: 'lookup', args: { q: 'A' } }, thoughtSignature: 'SIG_A' },
+    { functionCall: { id: 'srv-B', name: 'lookup', args: { q: 'B' } } }, { text: 'after' }];
+  const next = [{ functionCall: { name: 'lookup', args: { q: 'C' } }, thoughtSignature: 'SIG_C' }];
+  const requests = [], events = [];
+  const scheduler = new LlmScheduler({ options: { workers: [w] }, fetchImpl: async (_, init) => {
+    requests.push(JSON.parse(init.body));
+    return Response.json({ candidates: [{ finishReason: 'STOP', content: { parts: [parts, next, [{ text: 'done' }]][requests.length-1] } }] });
+  } });
+  const sessionId = store.createAgentSession({ title: 'google' });
+  const loop = createAgentLoop({ store, chat: createAgentLlm({ scheduler }).chat, tools: [{ name: 'lookup', execute: ({ q }) => q }] });
+  assert.equal((await loop.runTurn(sessionId, '查询', { onEvent: e => events.push(e) })).ok, true);
+  assert.deepEqual(requests[1].contents[1].parts, parts);
+  assert.deepEqual(requests[1].contents[2].parts.map(({ functionResponse: r }) => [r.id, JSON.parse(r.response.result).result]), [['srv-A','A'],['srv-B','B']]);
+  assert.deepEqual(requests[2].contents[1].parts, parts);
+  assert.deepEqual(requests[2].contents[3].parts, next);
+  assert.ok(!('id' in requests[2].contents[4].parts[0].functionResponse));
+  const reopened = new Store(TEST_DB);
+  try {
+    const messages = createAgentSession({ store: reopened }).buildMessages(sessionId);
+    assert.deepEqual(buildRequest({ worker: w, messages }).body.contents[1].parts, parts);
+    for (const id of ['openai', 'anthropic', 'openai-responses', 'antigravity-acp']) {
+      assert.doesNotMatch(JSON.stringify(buildRequest({ worker: { ...w, profile: { id } }, messages })), /SIG_/);
+    }
+    assert.doesNotMatch(JSON.stringify(events), /SIG_/);
+    assert.doesNotMatch(JSON.stringify(reopened.listAgentMessages(sessionId)), /SIG_|replayJson/);
+    const old = messages.map(({ replay, ...m }) => m);
+    assert.throws(() => buildRequest({ worker: w, messages: old }), /签名/);
+    assert.doesNotThrow(() => buildRequest({ worker: w, messages: [...old, { role: 'user', content: '继续' }] }));
+  } finally { reopened.close(); }
+});
+await t('Responses 缺全局终态或并列参数损坏时整批零执行', async () => {
+  const { LlmScheduler } = await imp('scheduler.mjs');
+  const { createAgentLlm } = await imp('agent-llm.mjs');
+  const item = { type: 'function_call', name: 'change', call_id: 'server', arguments: '{}' };
+  for (const event of [{ type: 'response.output_item.done', item }, { type: 'response.completed', response: { output: [item, { ...item, call_id: 'bad', arguments: '{' }] } }]) {
+    const worker = { id: 'w', endpoint: 'http://localhost', profile: { id: 'openai-responses' } };
+    const scheduler = new LlmScheduler({ options: { workers: [worker], transportRetries: 0 }, fetchImpl: async () =>
+      new Response('data: ' + JSON.stringify(event) + '\n\n', { headers: { 'content-type': 'text/event-stream' } }) });
+    const sessionId = store.createAgentSession({ title: 'bad stream' });
+    let writes = 0;
+    const loop = createAgentLoop({ store, chat: createAgentLlm({ scheduler }).chat, tools: [{ name: 'change', execute() { writes++; } }], options: { autoResume: { enabled: false } } });
+    const result = await loop.runTurn(sessionId, '测试');
+    assert.deepEqual([result.ok, writes, scheduler.stats().inFlightNow], [false,0,0]);
+    assert.ok(!store.listAgentMessages(sessionId).some(m => m.toolCalls));
+  }
+});
+await t('并列工具第三次重复时跳过所有剩余写操作，历史逐项匹配', async () => {
+  let writes = 0;
+  const batch = { ok: true, toolCalls: ['x','x','x','write'].map((name, i) => ({ id: String(i), name, args: {} })) };
+  const { ses, loop } = mkLoop({ script: [batch], tools: [{ name: 'x', execute() {} }, { name: 'write', execute() { writes++; } }] });
+  assert.equal((await loop.runTurn(ses, 'go')).error, 'repeated_tool_call');
+  const receipts = store.listAgentMessages(ses).filter(m => m.role === 'tool');
+  assert.deepEqual(receipts.map(r => r.toolCallId), ['0','1','2','3']);
+  assert.equal(JSON.parse(receipts[3].content).error, 'skipped');
+  assert.equal(writes, 0);
+  assert.equal(store.getAgentSession(ses).state, 'idle');
+});
+await t('并列中断保留已执行结果，余项按序 skipped', async () => {
+  for (const reason of ['abort','throw','approval']) {
+    const ctrl = new AbortController();
+    let writes = 0;
+    const batch = { ok: true, toolCalls: ['first','second','third'].map(name => ({ id: name, name, args: {} })) };
+    const { ses, loop } = mkLoop({ script: [batch, text('完成')], tools: [
+      { name: 'first', requiresApproval: reason === 'approval', execute() {
+        if (reason === 'throw') throw Error('unknown');
+        ctrl.abort(); return '已执行';
+      } }, ...['second','third'].map(name => ({ name, execute() { writes++; } })),
+    ] });
+    await loop.runTurn(ses, 'go', { signal: ctrl.signal, onEvent: e => { if (e.type === 'decision') loop.stop(ses); } });
+    const rows = store.listAgentMessages(ses).filter(m => m.role === 'tool');
+    assert.deepEqual(rows.map(r => r.toolCallId), ['first','second','third']);
+    assert.deepEqual(rows.map(r => { const v = JSON.parse(r.content); return v.error || v.result; }),
+      [{ abort: '已执行', throw: 'unknown', approval: 'approval_denied' }[reason], 'skipped', 'skipped']);
+    assert.equal(writes, 0);
+    assert.equal(store.getAgentSession(ses).state, 'idle');
+  }
+});
+await t('旧历史只在模型视图补 unknown 回执', () => {
+  const sessionId = store.createAgentSession({ title: 'orphan' });
+  store.appendAgentMessage({ sessionId, role: 'assistant', toolCalls: call('x', {}).toolCalls });
+  const view = createAgentSession({ store }).buildMessages(sessionId);
+  assert.equal(view.at(-1).tool_call_id, 'call_x');
+  assert.match(view.at(-1).content, /unknown/);
+  assert.equal(store.listAgentMessages(sessionId).length, 1);
+});
+await t('当前用户原文或工具定义超预算时零请求，保留原文', async () => {
+  for (const longText of [true,false]) {
+    let n = 0;
+    const input = longText ? '文'.repeat(2100) : '原文';
+    const { ses, loop } = mkLoop({ script: [() => { n++; return text('不应发送'); }],
+      tools: longText ? [] : [{ name: 'huge', description: '文'.repeat(2200), execute() {} }], options: { maxContextTokens: 2048 } });
+    const r = await loop.runTurn(ses, input);
+    assert.deepEqual([n, r.error], [0, 'context_budget_exceeded']);
+    assert.equal(store.listAgentMessages(ses)[0].content, input);
+  }
+});
+await t('恰好容纳时保留最新原文和工具组，输出预留超一 token 就拒绝', () => {
+  const worker = { id: 'w', endpoint: 'http://localhost', agent: { maxOutputTokens: 128 } };
+  const current = [{ role: 'user', content: '最新原文' }, { role: 'assistant', tool_calls: call('read', { n: 1 }).toolCalls },
+    { role: 'tool', name: 'read', tool_call_id: 'call_read', content: '结果' }];
+  const core = { role: 'system', content: '核心' };
+  const rows = [core, { role: 'user', content: '前文'.repeat(900) }, { role: 'assistant', content: '旧答' }, ...current];
+  const maxTokens = agentBudget([core, ...current], { worker }).required;
+  const fit = trimToBudget(rows, { worker, maxTokens });
+  assert.deepEqual(fit.messages, [core, ...current]);
+  assert.equal(fit.exceeded, false);
+  worker.agent.maxOutputTokens++;
+  assert.equal(trimToBudget(rows, { worker, maxTokens }).exceeded, true);
+});
+await t('上下文预留包含调度器回落上限和最终请求体中的自定义输出上限', async () => {
+  const { LlmScheduler } = await imp('scheduler.mjs');
+  const { createAgentLlm } = await imp('agent-llm.mjs');
+  for (const custom of [false, true]) {
+    let sent = 0;
+    const worker = { id: 'w', endpoint: 'http://localhost', agent: { contextWindow: 2048 },
+      request: { extraBodyEnable: custom, extraBody: { max_tokens: 2000 } } };
+    const scheduler = new LlmScheduler({ options: { workers: [worker], maxTokens: custom ? 10 : 2000 },
+      fetchImpl: async () => { sent++; return Response.json({ choices: [{ message: { content: '意外请求' } }] }); } });
+    const result = await createAgentLlm({ scheduler }).chat({ messages: [{ role: 'user', content: '甲'.repeat(100) }] });
+    assert.deepEqual([sent,result.error,result.available], [0,'context_budget_exceeded',2048]);
+    assert.ok(result.required >= 2100);
+  }
+});
+await t('端点未设窗口时，对话、摘要和标题都按当前调度器输出上限预留全局窗口', async () => {
+  const { LlmScheduler } = await imp('scheduler.mjs');
+  const { createAgentLlm } = await imp('agent-llm.mjs');
+  const sent = [];
+  const scheduler = new LlmScheduler({ options: { workers: [{ id: 'w', endpoint: 'http://localhost' }], maxTokens: 2048 },
+    fetchImpl: async (_, init) => {
+      sent.push(JSON.parse(init.body).max_tokens);
+      return Response.json({ choices: [{ message: { content: '简短答复' }, finish_reason: 'stop' }] });
+    } });
+  const loop = createAgentLoop({ store, log: quiet, chat: createAgentLlm({ scheduler }).chat,
+    options: { maxContextTokens: 2048, compactThresholdTokens: 1, keepRecentMessages: 1, deps: {
+      getActiveWorker: () => scheduler.workers[0], getAgentLimits: () => ({ defaultOutput: scheduler.options.maxTokens }),
+    } } });
+  const sessionId = store.createAgentSession({ title: '占位', titleAuto: 1 });
+  store.appendAgentMessage({ sessionId, role: 'user', content: '第一问' });
+  store.appendAgentMessage({ sessionId, role: 'assistant', content: '前文' });
+  const result = await loop.runTurn(sessionId, '第二问');
+  await loop.generateTitle(sessionId);
+  assert.deepEqual(sent, []);
+  assert.equal(result.error, 'context_budget_exceeded');
+  assert.ok(result.required > result.available && result.available === 2048);
+  assert.equal(store.getAgentSession(sessionId).summaryUpTo, 0);
+  assert.equal(store.getAgentSession(sessionId).title, '占位');
+  scheduler.setOptions({ maxTokens: 128 });
+  assert.equal(await loop.generateTitle(sessionId), '简短答复');
+  assert.equal((await loop.runTurn(sessionId, '第三问')).ok, true);
+  assert.ok(store.getAgentSession(sessionId).summaryUpTo > 0);
+  assert.deepEqual(sent, [128, 128, 128]);
+});
+await t('热更新后的同一窗口也约束自动标题和摘要', async () => {
+  const sent = [];
+  const sessionId = store.createAgentSession({ title: '占位', titleAuto: 1 });
+  store.appendAgentMessage({ sessionId, role: 'user', content: '甲'.repeat(2300) });
+  store.appendAgentMessage({ sessionId, role: 'assistant', content: '先前答复' });
+  const loop = createAgentLoop({ store, chat: async p => { sent.push(p); return text('答复'); }, log: quiet,
+    options: { compactThresholdTokens: 1, keepRecentMessages: 1 } });
+  loop.setOptions({ maxContextTokens: 2048 });
+  assert.equal((await loop.runTurn(sessionId, '新问题')).ok, true);
+  assert.deepEqual(sent.map(p => p.purpose), ['agent']);
+  assert.equal(sent[0].messages.at(-1).content, '新问题');
+  assert.equal(store.getAgentSession(sessionId).summaryUpTo, 0);
+  assert.equal(store.getAgentSession(sessionId).title, '占位');
+});
 await t('工具调用 → 回填 → 最终文本；消息与事件序列正确', async () => {
   const { ses, loop } = mkLoop({
     script: [call('doing', { text: '第一步' }), text('完成了。')],
@@ -269,11 +611,69 @@ await t('未知工具 / 非法参数 → 归一化错误回填后继续', async 
   assert.ok(tools[1].content.includes('bad_arguments'));
 });
 await t('超步数终止（max_steps）', async () => {
-  const { ses, loop } = mkLoop({ script: [call('doing', { text: 'x' })], tools: [doingTool], options: { maxSteps: 3 } });
+  // 脚本项轮转（不同参数，不触发重复调用防护），专门验证步数预算
+  const { ses, loop } = mkLoop({ script: [call('doing', { text: 'x' }), call('doing', { text: 'y' })], tools: [doingTool], options: { maxSteps: 3 } });
   const r = await loop.runTurn(ses, 'go', {});
   assert.equal(r.ok, false);
   assert.equal(r.error, 'max_steps');
   assert.equal(r.steps, 3);
+});
+await t('重复工具调用防护：同工具同参数第二次警告不执行、第三次终止本轮', async () => {
+  let executed = 0;
+  const loopTool = {
+    name: 'read_skill',
+    description: '读技能',
+    parameters: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] },
+    async execute() { executed += 1; return { ok: true, skill: 'agent-charter' }; },
+  };
+  const { ses, loop } = mkLoop({
+    // 脚本最后一项被重复：模型会反复发起同参数 read_skill 调用
+    script: [call('read_skill', { name: 'agent-charter' })],
+    tools: [loopTool],
+    options: { maxSteps: 10 },
+  });
+  const events = [];
+  const r = await loop.runTurn(ses, '读宪章', { onEvent: (e) => events.push(e.type) });
+  assert.equal(r.ok, false, JSON.stringify(r));
+  assert.equal(r.error, 'repeated_tool_call');
+  assert.equal(executed, 1, '同参数只执行一次（第二次警告、第三次终止）');
+  const tools = store.listAgentMessages(ses).filter((x) => x.role === 'tool');
+  assert.ok(tools[0].content.includes('"ok":true'), '第一次正常执行并回填');
+  assert.ok(tools[1].content.includes('repeated_tool_call'), '第二次回填警告');
+  assert.ok(tools[2].content.includes('repeated_tool_call'), '第三次回填后终止');
+  const lastAssistant = store.listAgentMessages(ses).filter((x) => x.role === 'assistant').at(-1);
+  assert.ok(lastAssistant.content.includes('重复工具调用'), lastAssistant.content);
+  assert.ok(events.includes('error'), JSON.stringify(events));
+});
+await t('参数键顺序、无关的 doing 不影响重复判定，下一轮重新计数', async () => {
+  let reads = 0;
+  const read = call('lookup', { id: 1, window: { start: 2, end: 3 } });
+  const reversed = call('lookup', { window: { end: 3, start: 2 }, id: 1 });
+  const { ses, loop } = mkLoop({ tools: [doingTool, { name: 'lookup', execute: () => ++reads }],
+    script: [read, call('doing', { text: '核实' }), reversed, text('好'), reversed, text('好')] });
+  assert.equal((await loop.runTurn(ses, '查')).ok, true);
+  assert.equal(reads, 1);
+  assert.match(store.listAgentMessages(ses).at(-2).content, /repeated_tool_call/);
+  assert.equal((await loop.runTurn(ses, '重查')).ok, true);
+  assert.equal(reads, 2);
+});
+await t('重复调用防护：同工具不同参数各自独立计数', async () => {
+  let executed = 0;
+  const loopTool = {
+    name: 'read_skill',
+    description: '读技能',
+    parameters: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] },
+    async execute(args) { executed += 1; return { ok: true, skill: args.name }; },
+  };
+  const { ses, loop } = mkLoop({
+    // 两个不同参数各调用一次后正常收尾：不同签名互不干扰，不会误判为重复
+    script: [call('read_skill', { name: 'a' }), call('read_skill', { name: 'b' }), text('读完了。')],
+    tools: [loopTool],
+    options: { maxSteps: 10 },
+  });
+  const r = await loop.runTurn(ses, '读技能', {});
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(executed, 2, '不同参数各自执行一次，互不影响');
 });
 await t('stop() 中止在途轮次（aborted）', async () => {
   const sesAbort = store.createAgentSession({ bookKey: '', title: 'abort' });
@@ -359,6 +759,39 @@ await t('deleteAgentSession：会话/消息/决定三连清，且不再出现在
   assert.equal(store.listAgentDecisions(ses).length, 0);
   assert.ok(!store.listAgentSessions(100).some((s) => s.id === ses));
   assert.equal(store.deleteAgentSession(ses), false, '重复删除返回 false');
+});
+await t('待发送跨重启保留，旧审批失效，写历史失败时回滚出队，已开始项不会再次发送', async () => {
+  const sessionId = store.createAgentSession({ title: '重启保留' });
+  store.touchAgentSession(sessionId, { state: 'running' });
+  store.appendAgentMessage({ sessionId, role: 'user', content: '上轮' });
+  const pending = store.createAgentDecision({ sessionId, kind: 'write' });
+  const id = store.queueAgentMessage(sessionId, '下一轮', { approvalMode: 'manual', pinnedSkills: [] });
+  const reopened = new Store(TEST_DB);
+  try {
+    assert.equal(reopened.getAgentDecision(pending).status, 'pending', '普通打开库不能替 serve 清理审批');
+    reopened.recoverAgentOutbox();
+    assert.equal(reopened.getAgentDecision(pending).status, 'rejected');
+    assert.equal(reopened.getAgentSession(sessionId).state, 'idle');
+    const item = reopened.nextQueuedAgentMessage(sessionId);
+    assert.equal(item.queuedId, id);
+    const seen = [];
+    const loop = createAgentLoop({ store: reopened, tools: [], chat: async ({ messages }) => {
+      seen.push(messages.at(-1).content);
+      return text('答复');
+    } });
+    reopened.db.exec("CREATE TEMP TRIGGER fail_send BEFORE INSERT ON agent_messages BEGIN SELECT RAISE(ABORT, 'test interrupted'); END");
+    await assert.rejects(loop.runTurn(sessionId, item.message, item), /test interrupted/);
+    assert.equal(loop.running(sessionId), false);
+    assert.equal(reopened.nextQueuedAgentMessage(sessionId).queuedId, id);
+    assert.deepEqual(reopened.listAgentMessages(sessionId).map(m => m.content), ['上轮']);
+    reopened.db.exec('DROP TRIGGER fail_send');
+    assert.ok((await loop.runTurn(sessionId, item.message, item)).ok);
+    reopened.recoverAgentOutbox();
+    await assert.rejects(loop.runTurn(sessionId, item.message, item), /已被处理/);
+    assert.deepEqual(seen, ['下一轮']);
+    assert.deepEqual(reopened.listQueuedAgentMessages(sessionId), []);
+    assert.deepEqual(reopened.listAgentMessages(sessionId).map(m => m.content), ['上轮', '下一轮', '答复']);
+  } finally { reopened.close(); }
 });
 await t('agent-events.forget：丢弃该会话的事件历史与 revision', async () => {
   const { createAgentEvents } = await imp('agent-events.mjs');
@@ -536,6 +969,41 @@ console.log('== Agent：sync_source（假 crawler + 假 client；书锁/守卫/�
   };
   const run = async (args, ctx = ctxBase) => syncSource.execute(args, ctx);
   const respondChapter = (action = 'created') => ({ action, status: 200, paragraphs: 15 });
+  await t('同章审批后变更可重读，拒绝、失败、未变或另一章继续防重复', async () => {
+    const { createReadTools } = await imp('agent-tools-read.mjs');
+    for (const [chapterId, action, expected] of [['1','created',2],['1','exists',1],['2','updated',1],['1','denied',1],['1','error',1]]) {
+      let reads = 0, writes = 0;
+      const makeClient = () => ({ getChapterTask() { return { paragraphJp: ++reads === 1 ? [] : ['新正文'] }; } });
+      const reader = createReadTools({ store, makeClient }).find(t => t.name === 'read_chapter');
+      const read = call('read_chapter', { book: 'web:syosetu/book', chapterId: '1' });
+      const { ses, loop } = mkLoop({ tools: [reader, syncSource], script: [read, call('sync_source', { ...read.toolCalls[0].args, chapterId, scope: 'chapter' }), read, text('完成')],
+        options: { deps: { makeClient, crawler: { ...fakeCrawler, syncChapter: async () => { writes++; return respondChapter(action); } } } } });
+      const result = await loop.runTurn(ses, '核对', { onEvent: e => {
+        if (e.type === 'decision') loop.resolveDecision(e.decisionId, action === 'denied' ? 'rejected' : 'allowed');
+      } });
+      assert.equal(result.ok, true, action);
+      assert.equal(writes, action === 'denied' ? 0 : 1);
+      assert.equal(reads, expected);
+      assert.match(store.listAgentMessages(ses).at(-2).content, expected === 2 ? /新正文/ : /repeated_tool_call/);
+    }
+  });
+  await t('目录同步只重置同书目录读取，保留其它书和同步工具本身的计数', async () => {
+    const { createReadTools } = await imp('agent-tools-read.mjs');
+    const book = 'web:syosetu/book', other = 'web:othersite/book';
+    let updates = 0;
+    const reads = [];
+    const makeClient = b => ({ getChapterCatalog() { reads.push(b.key); return { chapters: [] }; } });
+    const reader = createReadTools({ store, makeClient }).find(t => t.name === 'list_chapters');
+    const a = call('list_chapters', { book }), b = call('list_chapters', { book: other });
+    const write = call('sync_source', { book, scope: 'meta' });
+    const { ses, loop } = mkLoop({ tools: [reader, syncSource], script: [a, b, write, a, b, write, text('完成')],
+      options: { maxSteps: 8, approvalMode: 'auto', deps: { makeClient, crawler: { ...fakeCrawler,
+        syncMeta: async () => { updates++; return { action: 'updated', tocCount: 1 }; } } } } });
+    assert.equal((await loop.runTurn(ses, '同步目录')).ok, true);
+    assert.deepEqual(reads, [book, other, book]);
+    assert.equal(updates, 1);
+    assert.deepEqual(store.listAgentMessages(ses).filter(r => r.content.includes('repeated_tool_call')).map(r => r.name), ['list_chapters', 'sync_source']);
+  });
 
   await t('sync_source：单章 created（书锁取放、参数透传、返回结构）', async () => {
     crawlerCalls.length = 0;
@@ -709,6 +1177,21 @@ console.log('== Agent：审校提案/列表工具（只写本地，不写站点�
     assert.equal(q.count, 1, 'q 命中新译文本');
     assert.equal(uploads, 0, 'list_reviews 只读');
   });
+  await t('有新提案才重查本书与全局审校列表，同一修改不重复执行', async () => {
+    const book = 'web:syosetu/reviewtool';
+    const mine = call('list_reviews', { book }), all = call('list_reviews', {}), other = call('list_reviews', { book: 'web:othersite/book' });
+    for (const [value, created] of [['旧译3',0],['新译3',1]]) {
+      const proposal = call('propose_chapter_edits', { book, chapterId: 'c3', edits: [{ n: 3, text: value }] });
+      const { ses, loop } = mkLoop({ tools: [listReviews, propose], options: { deps: ctx.deps, maxSteps: 9 },
+        script: [mine, all, other, proposal, mine, all, other, proposal, text('完成')] });
+      assert.equal((await loop.runTurn(ses, '审校')).ok, true);
+      const replies = store.listAgentMessages(ses).filter(r => r.role === 'tool').map(r => JSON.parse(r.content));
+      assert.equal(replies[3].result.created, created);
+      assert.deepEqual(replies.slice(4).map(r => r.ok), [!!created, !!created, false, false]);
+      if (created) assert.equal(replies[4].result.total, replies[0].result.total + 1);
+      assert.equal(uploads, 0);
+    }
+  });
   localStore.db.prepare('DELETE FROM chapter_edits WHERE bookKey = ?').run('web:syosetu/reviewtool');
 }
 
@@ -739,8 +1222,28 @@ console.log('== Agent：记忆注入上限（8000 字符） ==');
     store.clearMemory('');
     store.clearMemory(MEM_LIMIT_BOOK);
   });
+  await t('收缩超长记忆后多步请求及重新生成都保留当前指令和完整工具组', async () => {
+    const sessionId = store.createAgentSession({ bookKey: MEM_LIMIT_BOOK, title: '预算' });
+    const input = '核实这段原文', sent = [];
+    const loop = createAgentLoop({ store, tools: [doingTool], log: quiet, options: { maxContextTokens: 2048 },
+      chat: async ({ messages }) => { sent.push(messages); return sent.length === 1 ? call('doing', { text: '开始' }) : text('好'); } });
+    store.setMemory(MEM_LIMIT_BOOK, '旧'.repeat(5000));
+    try {
+      assert.equal((await loop.runTurn(sessionId, input)).ok, true);
+      assert.deepEqual(sent[1].map(m => m.role), ['system','user','assistant','tool']);
+      assert.equal(sent[1][2].tool_calls[0].id, sent[1][3].tool_call_id);
+      store.deleteAgentMessagesFrom(sessionId, 2);
+      assert.equal((await loop.runTurn(sessionId, '', { appendUserMessage: false })).ok, true);
+      assert.equal(sent.length, 3);
+      for (const messages of sent) {
+        assert.equal(messages[1].content, input);
+        assert.ok(!messages[0].content.includes('旧'.repeat(5000)));
+      }
+    } finally { store.clearMemory(MEM_LIMIT_BOOK); }
+  });
 }
 
 console.log(`\n通过 ${pass}，失败 ${fail}`);
 store.close();
+removeLogDirFor(TEST_DB);
 process.exit(fail === 0 ? 0 : 1);

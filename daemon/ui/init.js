@@ -54,24 +54,8 @@ function initWorkspaceEvents() {
     if (!confirm('确认清空已完成记录？')) return;
     wsAction('clear-records');
   });
-  $('ws-reimport').addEventListener('click', function () { wsAction('reimport'); });
-  $('ws-revive-tombstones').addEventListener('click', async function () {
-    try {
-      const r = await post('/workspace/control', { action: 'revive-tombstones' });
-      const res = r.result || {};
-      if (res.revived) {
-        toast('已把 ' + res.revived + ' 条墓碑任务恢复为待处理（保留进度' + (res.kept ? '，保留 ' + res.kept + ' 条不动' : '') + '）');
-      } else {
-        toast('没有需要恢复的墓碑任务');
-      }
-      await wsRefresh();
-    } catch (e) { toast(e.message, true); }
-  });
-  $('ws-sync').addEventListener('click', function () { wsManualSync(''); });
-  $('ws-fetch-new').addEventListener('click', function () { wsManualSync('additive'); });
-  $('ws-sync-done').addEventListener('click', function () { wsManualSync('doneSync'); });
   $('ws-config-save').addEventListener('click', wsSaveConfig);
-  ['ws-seglen', 'ws-seglines', 'ws-prevlen', 'ws-prevcount', 'ws-nextcount', 'ws-autoimport'].forEach((id) => {
+  ['ws-seglen', 'ws-seglines', 'ws-prevlen', 'ws-prevcount', 'ws-nextcount'].forEach((id) => {
     const el = $(id);
     if (!el) return;
     const mark = () => {
@@ -342,12 +326,19 @@ function initWorkspaceEvents() {
     if (POOL_MENU_UID && ev.target && (!ev.target.closest || !ev.target.closest('#pool-chip-menu'))) {
       closePoolChipMenu();
     }
+    if (POOL_PRESET_MENU_OPEN && ev.target && (!ev.target.closest || !ev.target.closest('#pool-preset-menu'))) {
+      closePoolPresetMenu();
+    }
   });
   window.addEventListener('keydown', function (ev) {
     if (ev.key !== 'Escape') return;
+    if ($('pool-oauth-modal')?.classList.contains('open')) { cancelChatGptOAuthFlow(); return; }
     if ($('pool-models-modal')?.classList.contains('open')) { closeModelsSelectorModal(); return; }
+    if ($('pool-task-modal')?.classList.contains('open')) { closePoolTaskModal(); return; }
+    if ($('pool-adv-modal')?.classList.contains('open')) { closePoolAdvModal(); return; }
     if ($('pool-edit-modal')?.classList.contains('open')) { closePoolEditModal(); return; }
     if ($('pool-magpie-modal')?.classList.contains('open')) { closeMagpieModal(); return; }
+    if (POOL_PRESET_MENU_OPEN) { closePoolPresetMenu(); return; }
     if (POOL_MENU_UID) { closePoolChipMenu(); return; }
     if (WS_PREVIEW.open) { wsClosePreview(); return; }
     if (WS_LOG_TASK) wsAction('close-log');
@@ -495,6 +486,7 @@ function initWorkspaceEvents() {
   initJobsEvents();
   initAgentEvents();
   initReviewEvents();
+  if (typeof initBooksEvents === 'function') initBooksEvents();
 
   window.addEventListener('hashchange', () => {
     const h = String(location.hash || '').replace(/^#/, '');

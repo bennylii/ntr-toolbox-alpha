@@ -8,6 +8,7 @@ import { LlmScheduler } from './scheduler.mjs';
 import { resolveWorkerId } from './worker-pool.mjs';
 import { acquireBookLock } from './book-lock.mjs';
 import { requestAuth } from './auth-request.mjs';
+import { applyImport } from './glossary-io.mjs';
 
 export class GlossaryPipeline {
   constructor({ store, engine, workers, scheduler, makeClient, log = console, options = {} }) {
@@ -39,7 +40,7 @@ export class GlossaryPipeline {
     return process.memoryUsage().rss / 1e6 <= (limitMB || this.options.rssLimitMB);
   }
 
-  async runBook(bookKey, { signal, options } = {}) {
+  async runBook(bookKey, { signal, options, reviewBatch } = {}) {
     const opt = { ...this.options, ...(options || {}) };
     // 术语管线走 Agent 调度器，端点也跟随 Agent 选择；以调度器实际池为准
     const selectedWorkerId = resolveWorkerId(
@@ -53,11 +54,14 @@ export class GlossaryPipeline {
       : (schedulerWorkers[0] ? schedulerWorkers[0].id : '');
     const lock = acquireBookLock({ store: this.store, bookKey, role: 'glossary', log: this.log });
     const runId = this.store.startRun(bookKey, 'glossary');
+    const usageKey = `run:${runId}`;
     const t0 = Date.now();
     let requests = 0;
+    let published = 0, snapshotId = null;
     const overBudget = () => opt.maxRequests > 0 && requests >= opt.maxRequests;
     const shouldStop = () => (signal ? signal.aborted : false) || overBudget() || !this.memoryOk(opt.rssLimitMB);
     try {
+      reviewBatch?.check();
       const book = this.store.getBook(bookKey);
       if (!book) throw new Error(`book 不存在: ${bookKey}`);
       const client = this.makeClient(book);   // 每次运行按书绑定 origin + 最新 token
@@ -82,7 +86,7 @@ export class GlossaryPipeline {
 
       const result = await this.engine.runJob({
         lines,
-        callLLM: (messages) => { requests += 1; return this.scheduler.call(messages, { signal, workerId }); },
+        callLLM: (messages) => { requests += 1; return this.scheduler.call(messages, { signal, workerId, usageKey, purpose: 'extract' }); },
         options: {
           budgetChars: opt.budgetChars,
           maxRounds: opt.maxRounds,
@@ -117,7 +121,12 @@ export class GlossaryPipeline {
         verifyStats = await this.engine.verifyEntries({
           entries,
           lines,
-          call: (messages) => { requests += 1; return this.scheduler.call(messages, { signal, workerId }); },
+          call: async (messages) => {
+            requests += 1;
+            const reply = await this.scheduler.call(messages, { signal, workerId, usageKey, purpose: 'verify' });
+            if (reviewBatch && (reply.truncated || !/^(?:completed|stop|end_turn|)$/i.test(reply.finishReason || ''))) return { ok: false };
+            return reply;
+          },
           concurrency: opt.concurrency,
           shouldStop,
           onProgress: (p) => this.log.log(`[verify] ${p.done}/${p.total} 批（判定 ${p.marks} 条）`),
@@ -161,14 +170,54 @@ export class GlossaryPipeline {
       }
 
       // ---- PUBLISH | PROPOSE（指南门槛：干净新增直写，其余进提案） ----
-      const isClean = (e) => !e.verifyDrop
+      // 批次授权只覆盖明确通过核实的新增词。普通任务沿用原有的核实失败处理。
+      if (reviewBatch && shouldStop()) throw new Error('术语任务已停止，未发布');
+      const eligible = (e) => verifyStats && !verifyStats.failedBatches && !verifyStats.invalid
+        && e.verified?.keep === true && !e.suspect?.length && typeof e.dst === 'string' && e.dst.trim() !== ''
+        && !/[\r\n#]/.test(e.dst) && e.src !== '__proto__' && !result.pendingLines && !result.seedChunksFailed;
+      const isClean = (e) => !e.verifyDrop && (!reviewBatch || eligible(e))
         && this.engine.suspectReasons(e.src).length === 0
         && !this.engine.looksLikeSourceTampering(e.src);
-      const clean = added.filter(isClean);
+      let clean = added.filter(isClean);
       const unclean = added.filter((e) => !isClean(e));
-      let published = 0;
       let proposalId = null;
-      if (clean.length > 0) {
+      let deferred = '';
+      if (clean.length && reviewBatch) {
+        // 普通核实的 keep 包含「不确定，留给人看」。自动发布另核对确切译名、备注和原文例句。
+        reviewBatch.check();
+        deferred = reviewBatch.deferGlossary();
+        const evidence = this.engine.collectEvidence({ entries: clean, lines });
+        const targets = evidence.map((item, i) => ({ ...item, id: i + 1, dst: clean[i].dst, type: clean[i].type || clean[i].info || '' }))
+          .filter(t => t.count >= 2);
+        const votes = deferred || !targets.length ? [] : await reviewBatch.judgeTerms(targets, currentGlossary);
+        const marks = new Map(votes.map(v => [v.id, v]));
+        clean = clean.filter((entry, i) => {
+          const mark = marks.get(i + 1);
+          if (mark?.approve) return true;
+          unclean.push({ ...entry, suspect: [deferred || mark?.reason || '重复出现的原文证据不足'] });
+          return false;
+        });
+      }
+      if (clean.length && reviewBatch) {
+        const fresh = await client.getGlossary(book);
+        reviewBatch.check();
+        if (shouldStop()) throw new Error('术语任务已停止，未发布');
+        if (Object.keys(fresh).length !== Object.keys(currentGlossary).length
+          || Object.keys(currentGlossary).some(k => fresh[k] !== currentGlossary[k])) {
+          throw new Error('核实期间站点术语表已变化，未发布');
+        }
+        deferred = reviewBatch.deferGlossary();
+        if (deferred) {
+          unclean.push(...clean.map(e => ({ ...e, suspect: [deferred] })));
+          clean = [];
+        } else {
+          const additions = clean.map(e => ({ src: e.src, value: this.engine.formatGlossaryValue(e.dst, e.type || e.info) }));
+          const result = await applyImport({ store: this.store, client, book, currentGlossary,
+            plan: { additions, updates: [] }, note: `自动审校：新增 ${additions.length} 条已核实术语`,
+            onUploaded: id => { snapshotId = id; published = additions.length; } });
+          if (!result.verified) throw new Error('回读内容不一致');
+        }
+      } else if (clean.length > 0) {
         this.store.addSnapshot(bookKey, currentGlossary, `daemon 写入：新增 ${clean.length}`);
         const next = { ...currentGlossary };
         for (const entry of clean) {
@@ -195,6 +244,7 @@ export class GlossaryPipeline {
       const stats = {
         lines: lines.length, entries: merged.length, added: added.length,
         published, proposed: unclean.length,
+        ...(reviewBatch ? { snapshotId, proposalId, deferred, terms: clean.map(({ src, dst }) => ({ src, dst })) } : {}),
         seedRounds: result.seedRounds || 0, seedChunks: result.polishChunks || 0,
         verifyDropped: verifyStats ? verifyStats.dropped : 0, verifyFailedBatches: verifyStats ? verifyStats.failedBatches : 0,
         acceptRate: acceptStats ? acceptStats.stats.rate : null,
@@ -204,13 +254,16 @@ export class GlossaryPipeline {
       this.store.setBookState(bookKey, 'done');
       return { stats, clusters: clusters.clusters.length, proposalId };
     } catch (e) {
-      const state = e.code === 'unauthorized' ? 'need-auth' : 'failed';
-      if (state === 'need-auth') { try { requestAuth(this.store, { withWorkers: false, ua: 'daemon/glossary' }); } catch { } }
-      this.store.finishRun(runId, state, { error: String((e && e.message) || e) });
-      this.store.setBookState(bookKey, state);
+      const state = signal?.aborted ? 'aborted' : e.code === 'unauthorized' ? 'need-auth' : 'failed';
+      if (state === 'need-auth') { try { requestAuth(this.store, { ua: 'daemon/glossary' }); } catch { } }
+      const error = published && reviewBatch ? `术语已上传，回读或记录失败，请核对站点（快照 #${snapshotId}）。${e.message}` : String(e.message || e);
+      const stats = { error, published, snapshotId, complete: false };
+      this.store.finishRun(runId, state, stats);
+      this.store.setBookState(bookKey, state === 'aborted' ? 'idle' : state);
+      if (reviewBatch) throw Object.assign(new Error(error), { code: e.code, stats });
       throw e;
     } finally {
-      const usage = this.scheduler.takeUsage();
+      const usage = this.scheduler.takeUsage(usageKey);
       if (usage.requests > 0) this.store.addUsage({ bookKey, runId, job: 'glossary', ...usage });
       lock.release();
     }

@@ -23,15 +23,14 @@ function registerLgTimer(bookKey, kind, timerId) {
 }
 
 // 「从站点同步」：置同步请求 → 站点页面（油猴）≤5s 探测到 pendingAuth 就推一次凭据 → 等 lastSync 变化。
-async function requestTokenSync({ btn = null, hint = null, label = '从站点同步', withWorkers = false } = {}) {
+// 只同步 token：端点池只在控制台维护，任务条目只走「加入 Daemon 队列」。
+async function requestTokenSync({ btn = null, hint = null, label = '从站点同步' } = {}) {
   if (btn && btn.disabled) return;
   const beforeAt = LAST_SYNC_AT;
   if (btn) { btn.disabled = true; btn.textContent = '等待站点推送…'; }
-  if (hint) hint.textContent = withWorkers
-    ? '已请求，站点页面会在几秒内推送（需页面开着且已登录）；翻译器清单会整表覆盖端点/模型/key/接口格式'
-    : '已请求，站点页面会在几秒内推送（需页面开着且已登录）；只刷新 token，不改端点池';
+  if (hint) hint.textContent = '已请求，站点页面会在几秒内推送（需页面开着且已登录）；只刷新 token，不改端点池';
   try {
-    await post('/auth/request', { withWorkers });
+    await post('/auth/request', {});
   } catch (e) {
     if (btn) { btn.disabled = false; btn.textContent = label; }
     if (hint) hint.textContent = '';
@@ -40,22 +39,16 @@ async function requestTokenSync({ btn = null, hint = null, label = '从站点同
   }
   const done = (okMsg, badMsg, syncAt = 0) => {
     if (btn) { btn.disabled = false; btn.textContent = label; }
-    if (hint) hint.textContent = badMsg || (withWorkers
-      ? '导入站点翻译器会整表覆盖端点/模型/key/接口格式（停用状态与三处选择按 id 沿用）'
-      : '从站点页面（油猴）取当前 token；需站点页面开着且已登录');
+    if (hint) hint.textContent = badMsg || '从站点页面（油猴）取当前 token；需站点页面开着且已登录';
     if (okMsg) toast(okMsg); else toast(badMsg, true);
-    if ((!POOL_DIRTY || (withWorkers && Boolean(okMsg))) && typeof loadSettings === 'function') loadSettings({ skipPool: false });
+    if (!POOL_DIRTY && typeof loadSettings === 'function') loadSettings({ skipPool: false });
     else if (syncAt) LAST_SYNC_AT = Math.max(LAST_SYNC_AT, syncAt);
     refresh();
   };
   const arrived = (s) => {
     const st = (s && s.settings) || {};
     const ls = st.lastSync || null;
-    if (!ls || (ls.at || 0) <= beforeAt) return false;
-    if (!withWorkers) return true;
-    const lastWorkersAt = Number(ls.lastWorkersAt) || 0;
-    const pendingWorkers = !!(st.authRequest && st.authRequest.withWorkers === true);
-    return lastWorkersAt > beforeAt && !pendingWorkers;
+    return Boolean(ls && (ls.at || 0) > beforeAt);
   };
   const deadline = Date.now() + 35000;
   const timer = setInterval(async () => {
@@ -64,17 +57,13 @@ async function requestTokenSync({ btn = null, hint = null, label = '从站点同
     if (arrived(s)) {
       clearInterval(timer);
       const ls = s.settings.lastSync;
-      const n = ls.lastWorkersCount == null ? (ls.workersCount == null ? null : ls.workersCount) : ls.lastWorkersCount;
-      done('已同步（' + (ls.ua || '?') + ' · ' + (n == null ? '仅凭据（翻译器清单未推送）' : n + ' 个端点') + '）', null, ls.at || 0);
+      done('已同步（' + (ls.ua || '?') + ' · 仅凭据）', null, ls.at || 0);
       return;
     }
     if (Date.now() > deadline) {
       clearInterval(timer);
       const st = (s && s.settings) || {};
-      const pendingWorkers = !!(st.authRequest && st.authRequest.withWorkers === true);
-      done(null, withWorkers && pendingWorkers
-        ? '站点只刷新了 token，翻译器清单仍未推送（页面需开着且已登录）；端点池保持不变，可稍后重试「从站点导入翻译器」'
-        : '未收到推送：确认站点页面已打开并且已登录', (st.lastSync && st.lastSync.at) || 0);
+      done(null, '未收到推送：确认站点页面已打开并且已登录', (st.lastSync && st.lastSync.at) || 0);
     }
   }, 1500);
 }
@@ -95,6 +84,7 @@ function buildBookSummaryHtml(b, { run, queueCount, openProposals }) {
     '<button class="btn ghost" data-lgexport="' + esc(b.key) + '">导出 LG 源文</button> ' +
     '<button class="btn ghost" data-lgimport="' + esc(b.key) + '">导入 LG 译文</button> ' +
     '<button class="btn ghost" data-lgreadback="' + esc(b.key) + '">回读校验</button> ' +
+    (!String(b.title || '').trim() ? '<button class="btn ghost" data-fetchtitle="' + esc(b.key) + '">获取标题</button> ' : '') +
     (needAuth ? '<button class="btn" data-tokensync="' + esc(b.key) + '">重新同步凭据</button> ' : '') +
     '<button class="btn danger" data-forget="' + esc(b.key) + '">忘记</button></div>' +
     '</div>';
@@ -167,57 +157,191 @@ function bindBookSummaryHandlers(card) {
     ev.stopPropagation();
     requestTokenSync({ btn: syncBtn, label: '重新同步凭据' });
   });
+  // 单本「获取标题」：从站点拉一次书名补上，避免切换器一直显示 book key（像地址）
+  const fetchTitleBtn = head.querySelector('[data-fetchtitle]');
+  if (fetchTitleBtn) fetchTitleBtn.addEventListener('click', async (ev) => {
+    ev.stopPropagation();
+    const key = fetchTitleBtn.dataset.fetchtitle;
+    const oldText = fetchTitleBtn.textContent;
+    fetchTitleBtn.disabled = true;
+    fetchTitleBtn.textContent = '获取中…';
+    try {
+      const r = await post('/books', { action: 'refresh-titles', keys: [key] });
+      if (r.needAuth) toast('凭据失效：请先在站点页面同步凭据', true);
+      else if (r.updated) toast('已获取书名');
+      else if (r.failed) toast('获取失败：' + ((r.errors && r.errors[0] && r.errors[0].error) || '站点读取失败'), true);
+      else toast('站点没有可用标题');
+      refresh();
+    } catch (e) { toast(e.message, true); }
+    finally { fetchTitleBtn.disabled = false; fetchTitleBtn.textContent = oldText; }
+  });
+}
+
+// 项目列表渲染规模控制：一次只渲染窗口内的 N 张卡片（其余靠搜索 / 「显示更多」），
+// 避免几千个项目时一次性铺全部卡片 + 重新绑定上千个监听造成主线程长时间卡死。
+const BOOKS_RENDER_PAGE = 60;
+let BOOKS_VISIBLE = BOOKS_RENDER_PAGE;
+let BOOKS_QUERY = '';
+let BOOKS_RENDER_SEQ = 0;
+
+// 卡片摘要签名：只有在这些字段变化时才重建 head，避免每次 refresh 都重解析全部卡片 HTML。
+function bookSummarySig(b, info) {
+  return [
+    String(b.title || b.key),
+    String(b.key),
+    String(b.state || ''),
+    Number(b.progress || 0),
+    info.run ? (String(info.run.job) + '/' + String(info.run.state)) : '',
+    Number(info.queueCount || 0),
+    Number(info.openProposals || 0),
+    Number((b.reviews && b.reviews.pending) || 0),
+    b.key === PROJECT ? 'cur' : '',
+  ].join('\u0001');
+}
+
+function updateBooksCount(total, matched, shown) {
+  const el = $('books-count');
+  if (!el) return;
+  let s = '共 ' + total + ' 个项目';
+  if (BOOKS_QUERY.trim()) s += ' · 匹配 ' + matched;
+  if (matched > shown) s += ' · 当前显示前 ' + shown;
+  el.textContent = s;
+}
+
+function updateBooksMore(matched, shown) {
+  const wrap = $('books-more-wrap');
+  if (!wrap) return;
+  const rest = matched - shown;
+  if (rest <= 0) { wrap.innerHTML = ''; return; }
+  wrap.innerHTML = '<button class="btn ghost" id="books-more">显示更多（剩余 ' + rest + '）</button>';
+  const btn = $('books-more');
+  if (btn) btn.addEventListener('click', () => { BOOKS_VISIBLE += BOOKS_RENDER_PAGE; renderBooks(); });
+}
+
+let BOOKS_FETCHING_TITLES = false;
+// 一键刷新文件名：先把「当前没有标题的书 key」拍个快照，再按 offset/limit 分页拉站点元数据补标题。
+// 用快照 + offset 推进，避免「站点也没标题的书」被反复重选导致空转；每批后刷新列表显示进度。
+async function refreshAllBookTitles() {
+  if (BOOKS_FETCHING_TITLES) return;
+  const btn = $('books-fetch-titles');
+  const st = $('books-fetch-status');
+  const targets = (STATE.books || []).filter((b) => !String(b.title || '').trim()).map((b) => b.key);
+  if (targets.length === 0) { if (st) st.textContent = '所有项目都已有标题'; toast('所有项目都已有标题'); return; }
+  BOOKS_FETCHING_TITLES = true;
+  if (btn) { btn.disabled = true; btn.textContent = '刷新中…'; }
+  let offset = 0, updated = 0, failed = 0, checked = 0, guard = 0;
+  const total = targets.length;
+  try {
+    while (offset < total) {
+      const r = await post('/books', { action: 'refresh-titles', keys: targets, offset, limit: 40 });
+      if (r.needAuth) {
+        if (st) st.textContent = '凭据失效：请先在站点页面同步凭据后再刷新';
+        toast('凭据失效：先同步凭据再刷新文件名', true);
+        break;
+      }
+      updated += r.updated || 0;
+      failed += r.failed || 0;
+      checked += r.checked || 0;
+      offset = r.nextOffset != null ? r.nextOffset : (offset + 40);
+      if (st) st.textContent = '已检查 ' + Math.min(offset, total) + '/' + total + '，更新 ' + updated + '，失败 ' + failed;
+      try { await refresh(); } catch (e) { /* 进度刷新失败不打断批量 */ }
+      if (r.done) break;
+      if (++guard > 2000) break; // 安全阀
+    }
+    if (st) st.textContent = '完成：共 ' + total + ' 本无标题，更新 ' + updated + '，失败 ' + failed;
+    toast('文件名刷新完成：更新 ' + updated + (failed ? ('，失败 ' + failed) : ''));
+  } catch (e) {
+    if (st) st.textContent = '刷新失败：' + e.message;
+    toast(e.message, true);
+  } finally {
+    BOOKS_FETCHING_TITLES = false;
+    if (btn) { btn.disabled = false; btn.textContent = '一键刷新文件名'; }
+    refresh();
+  }
+}
+
+function initBooksEvents() {
+  const q = $('books-query');
+  if (q) {
+    let timer = null;
+    q.addEventListener('input', () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        BOOKS_QUERY = q.value || '';
+        BOOKS_VISIBLE = BOOKS_RENDER_PAGE;
+        renderBooks();
+      }, 150);
+    });
+  }
+  const fetchBtn = $('books-fetch-titles');
+  if (fetchBtn) fetchBtn.addEventListener('click', refreshAllBookTitles);
 }
 
 async function renderBooks() {
   const table = $('books-table');
   if (!table) return;
+  const seq = ++BOOKS_RENDER_SEQ;
   let openByBook = {};
   try {
     const pr = await api('/proposals');
     (pr.proposals || []).forEach((p) => { if (p.status === 'open') openByBook[p.bookKey] = (openByBook[p.bookKey] || 0) + 1; });
   } catch (e) { }
+  if (seq !== BOOKS_RENDER_SEQ) return; // 期间又发起了一次渲染，丢弃本次（防止旧结果覆盖新结果）
   const queueByBook = {};
   (STATE.queue || []).forEach((q) => { if (q.state !== 'done' && q.state !== 'failed') queueByBook[q.bookKey] = (queueByBook[q.bookKey] || 0) + 1; });
   const runsByBook = {};
   (STATE.runs || []).forEach((r) => { if (!runsByBook[r.bookKey]) runsByBook[r.bookKey] = r; });
 
+  const books = STATE.books || [];
   const existing = new Map();
   table.querySelectorAll('.proj-card[data-pk]').forEach((card) => existing.set(card.dataset.pk, card));
-  const books = STATE.books || [];
   if (books.length === 0) {
     for (const k of existing.keys()) clearLgTimer(k);
     table.innerHTML = '<span class="muted">还没有项目：用上方 URL 登记一本书。</span>';
+    updateBooksCount(0, 0, 0);
+    updateBooksMore(0, 0);
     return;
   }
 
-  const nextKeys = new Set(books.map((b) => b.key));
-  for (const [k] of existing) {
-    if (!nextKeys.has(k)) clearLgTimer(k);
-  }
+  // 过滤（标题 / key，大小写不敏感），再只取渲染窗口内的前 N 个
+  const q = BOOKS_QUERY.trim().toLowerCase();
+  const matched = q
+    ? books.filter((b) => String(b.title || '').toLowerCase().includes(q) || String(b.key || '').toLowerCase().includes(q))
+    : books;
+  const shown = matched.slice(0, BOOKS_VISIBLE);
+  updateBooksCount(books.length, matched.length, shown.length);
+  updateBooksMore(matched.length, shown.length);
 
-  // 清除空态占位文字
-  if (existing.size === 0) table.textContent = '';
+  const wanted = new Set(shown.map((b) => b.key));
+  // 销毁不在本次窗口内的卡片（含其定时器），避免 DOM 无限增长
+  for (const [k, c] of Array.from(existing)) {
+    if (!wanted.has(k)) { clearLgTimer(k); c.remove(); existing.delete(k); }
+  }
+  // 首次渲染/窗口变化后，清掉旧的空态占位
+  if (existing.size === 0 && shown.length > 0) table.innerHTML = '';
 
   const frag = document.createDocumentFragment();
-  for (const b of books) {
+  for (const b of shown) {
     const info = {
       run: runsByBook[b.key],
       queueCount: queueByBook[b.key] || 0,
       openProposals: openByBook[b.key] || 0,
     };
+    const sig = bookSummarySig(b, info);
     let card = existing.get(b.key);
     if (!card) {
       card = document.createElement('div');
       card.className = 'proj-card' + (b.key === PROJECT ? ' current' : '');
       card.dataset.pk = b.key;
+      card.dataset.sig = sig;
       card.innerHTML = buildBookSummaryHtml(b, info) + '<div class="proj-detail" style="display:none"></div>';
       card.addEventListener('click', (ev) => {
         if (ev.target && (ev.target.closest('.proj-detail') || ev.target.closest('button, a, input, select, textarea, label'))) return;
         toggleProjectDetail(card);
       });
       bindBookSummaryHandlers(card);
-    } else {
+    } else if (card.dataset.sig !== sig) {
+      // 仅当摘要变化时才替换 head（保留已展开的 .proj-detail 内容与状态）
       card.className = 'proj-card' + (b.key === PROJECT ? ' current' : '');
       const oldHead = card.querySelector('.proj-head');
       const tmp = document.createElement('div');
@@ -227,10 +351,10 @@ async function renderBooks() {
         oldHead.replaceWith(newHead);
         bindBookSummaryHandlers(card);
       }
+      card.dataset.sig = sig;
     }
     frag.appendChild(card);
   }
-  table.innerHTML = '';
   table.appendChild(frag);
 }
 

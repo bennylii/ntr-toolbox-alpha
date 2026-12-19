@@ -1,4 +1,6 @@
 // tools/.e2e-workspace-gui.js —— 控制台「GPT 工作区」页 GUI 烟测（对真实 daemon /ui）
+// 现状口径：站点快照同步 / 双向写回 / 端点清单导入已全部停用——任务只来自「加入 Daemon 队列」
+//   与控制台原生表单，端点池只在设置页维护。历史快照相关控件必须不存在。
 // 前置：PORT=8790 node mock-llm/server.mjs（端点「测试」按钮要真发一次请求）
 //      node daemon/index.mjs serve --port 7371 --db daemon/.ws-gui-test.db（空库）
 // 跑法：CDP_PORT=9334 node tools/cdp.mjs open http://127.0.0.1:7371/ui && CDP_PORT=9334 node tools/cdp.mjs evalf tools/.e2e-workspace-gui.js
@@ -13,8 +15,17 @@ const waitFor = async (fn, ms = 5000) => {
   return false;
 };
 const TASK = 'web/mock/gui-ws?level=all&startIndex=0&endIndex=3';
+const TASK2 = 'web/mock/gui-ws-2?level=all&startIndex=0&endIndex=2';
 
 try {
+  // 0) 从干净状态开始（重复跑同一库时不留旧任务/旧端点）
+  await postJson('/workspace/control', { action: 'clear-queue' });
+  await postJson('/settings', { workers: [] });
+  await postJson('/workspace/config', {
+    lanes: [{ workerId: '' }, { workerId: '' }],
+    segLength: 1500, segMaxLines: 20, prevSegLength: 3000, prevSegCount: 2, nextSegCount: 1,
+  });
+
   // 1) 导航页存在并可切换
   const nav = document.querySelector('#side-nav button[data-tab="workspace"]');
   check('侧栏有「GPT 工作区」入口', !!nav, nav && nav.textContent);
@@ -22,14 +33,17 @@ try {
   check('工作区页激活', await waitFor(() => $('tab-workspace').classList.contains('active'), 1000));
   check('端点控制卡位于工作区队列上方（先控后队）',
     !!$('ws-lane-a') && !!$('ws-queue') && (($('ws-lane-a').compareDocumentPosition($('ws-queue')) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0), null);
-  check('页面包含两张端点卡/队列/快照/分段设置（无常驻任务日志空框）', !!( $('ws-lane-a') && $('ws-lane-b') && $('ws-start-a') && $('ws-start-b') && $('ws-pause-a') && $('ws-pause-b') && $('ws-current-a') && $('ws-current-b') && $('ws-queue') && $('ws-mirror') && $('ws-seglen') && $('ws-seglines') && $('ws-prevlen') && $('ws-autoimport') && $('ws-worker2') && $('ws-prevcount') && $('ws-nextcount') && $('ws-log-modal') && !document.querySelector('.ws-job-log-box') && !$('ws-log-modal').classList.contains('open')), null);
+  check('页面包含两张端点卡/队列/分段设置（无常驻任务日志空框）', !!( $('ws-lane-a') && $('ws-lane-b') && $('ws-start-a') && $('ws-start-b') && $('ws-pause-a') && $('ws-pause-b') && $('ws-current-a') && $('ws-current-b') && $('ws-queue') && $('ws-seglen') && $('ws-seglines') && $('ws-prevlen') && $('ws-worker2') && $('ws-prevcount') && $('ws-nextcount') && $('ws-log-modal') && !document.querySelector('.ws-job-log-box') && !$('ws-log-modal').classList.contains('open')), null);
   check('不再有「已停止站点 worker」勾选', !$('ws-confirm'), null);
+  check('站点快照同步/镜像/自动导入/写回恢复等控件全部移除',
+    !$('ws-mirror') && !$('ws-mirror-details') && !$('ws-mirror-fold') && !$('ws-autoimport')
+    && !$('ws-sync') && !$('ws-sync-details') && !$('ws-fetch-new') && !$('ws-sync-done')
+    && !$('ws-revive-tombstones'), null);
+  check('页面明确说明站点快照同步已停用', $('tab-workspace').textContent.includes('快照同步已停用'), $('tab-workspace').textContent.slice(0, 200));
   check('端点 2 未配置时自己的开始按钮禁用', await waitFor(() => $('ws-start-b').disabled === true && $('ws-lane-b-state').textContent.includes('未配置'), 4000), [$('ws-start-b').disabled, $('ws-lane-b-state').textContent]);
-  const mirrorDetails = $('ws-mirror-details');
-  check('底部 5 个低频折叠区（同步/原生新建/分段参数/运行锁/站点快照）默认全部收起',
-    ['ws-sync-details', 'ws-add-details', 'ws-cfg-details', 'ws-locks-details', 'ws-mirror-details']
+  check('底部 3 个低频折叠区（原生新建/分段参数/运行锁）默认全部收起',
+    ['ws-add-details', 'ws-cfg-details', 'ws-locks-details']
       .every((id) => !!$(id) && $(id).open === false), null);
-  check('站点快照标题/只读说明', !!$('ws-mirror-fold') && $('ws-mirror-fold').textContent.includes('站点快照') && $('ws-mirror-fold').textContent.includes('只读'), $('ws-mirror-fold') && $('ws-mirror-fold').textContent.slice(0, 120));
   check('默认分段 1500 字 / 20 行 / 前文预算 3000 / 前 2 后 1（摘要可见）',
     await waitFor(() => String($('ws-seglen').value) === '1500' && String($('ws-seglines').value) === '20' && String($('ws-prevlen').value) === '3000' && String($('ws-prevcount').value) === '2' && String($('ws-nextcount').value) === '1' && $('ws-cfg-summary').textContent.includes('1500 字 / 20 行'), 4000),
     [$('ws-seglen').value, $('ws-seglines').value, $('ws-cfg-summary').textContent]);
@@ -51,28 +65,17 @@ try {
   check('有 daemon 原生任务表单与运行锁面板', !!$('ws-add-tasks') && !!$('ws-add-submit') && !!$('ws-add-desc') && !!$('ws-add-top') && !!$('ws-locks') && !!$('ws-clear-dead-locks'), null);
   check('队列筛选含「仅 Daemon 原生」', Array.from($('ws-queue-filter').options).some((o) => o.value === 'daemon'), Array.from($('ws-queue-filter').options).map((o) => o.value));
 
-  // 2) 快照导入（web 未完成 + local 镜像 + 完成记录）→ 轮询渲染
-  const snap = await postJson('/workspace/snapshot', {
-    origin: 'https://n.novelia.cc', page: '/workspace/gpt-pipeline', auto: true, readable: true,
-    workersCount: 1, uncompletedCount: 2,
-    jobs: [
-      { task: TASK, description: 'GUI 烟测', createAt: 1, progress: { finished: 0, total: 3, error: 0 } },
-      { task: 'local/v1', description: '本地卷', createAt: 2, progress: {} },
-    ],
-    records: [
-      { task: 'web/mock/gui-rec', description: 'GUI 记录', createAt: 3, progress: { finished: 1, total: 3 } },
-      { task: 'web/mock/gui-done', description: 'GUI 完成', createAt: 4, finishAt: 5, progress: { finished: 2, total: 2 } },
-    ],
+  // 2) 队列来源只剩「加入 Daemon 队列」直投 / 控制台原生表单：用控制面种两条任务
+  const seed = await postJson('/workspace/control', {
+    action: 'add', tasks: [{ task: TASK, description: 'GUI 烟测' }, { task: TASK2, description: 'GUI 次任务' }], source: 'console',
   });
-  check('快照导入：web 入队、local 仅镜像、记录计数', snap.status === 200 && snap.data.unsupported === 1 && (snap.data.records === 2 || snap.data.updated >= 2), snap.data);
-  if (mirrorDetails) mirrorDetails.querySelector('summary').click();
-  check('点击 summary 展开站点快照', await waitFor(() => mirrorDetails.open === true, 1000), mirrorDetails && mirrorDetails.open);
-  check('快照摘要显示最近推送时间', await waitFor(() => $('ws-mirror-age') && $('ws-mirror-age').textContent.includes('最近推送'), 4000), $('ws-mirror-age') && $('ws-mirror-age').textContent);
-  check('队列轮询渲染出 web 任务', await waitFor(() => $('ws-queue').textContent.includes('GUI 烟测') && $('ws-queue').textContent.includes('pending'), 4000), $('ws-queue').textContent.slice(0, 120));
+  check('控制面加入两条任务（origin=daemon、pending）', seed.status === 200 && seed.data.result && seed.data.result.added === 2, seed.data.result || seed.data);
+  check('队列轮询渲染出任务', await waitFor(() => $('ws-queue').textContent.includes('GUI 烟测') && $('ws-queue').textContent.includes('GUI 次任务') && $('ws-queue').textContent.includes('pending'), 4000), $('ws-queue').textContent.slice(0, 120));
+  check('队列行显示「daemon 原生」标签', await waitFor(() => $('ws-queue').textContent.includes('daemon 原生'), 3000), null);
   // 2b) 不分页：超过旧上限 100 行也一次性渲染；随后等轮询恢复真实队列
   const bulk = [];
   for (let i = 0; i < 120; i += 1) {
-    bulk.push({ task: 'web/mock/bulk-' + i + '?level=all&startIndex=0&endIndex=1', description: 'Bulk ' + i, state: 'pending', sortOrder: i, progress: { finished: 0, total: 1, error: 0 } });
+    bulk.push({ task: 'web/mock/bulk-' + i + '?level=all&startIndex=0&endIndex=1', description: 'Bulk ' + i, state: 'pending', sortIndex: i, origin: 'daemon', kind: 'web', progress: { finished: 0, total: 1, error: 0 } });
   }
   renderWsQueue({ queue: bulk });
   await sleep(300);
@@ -81,17 +84,12 @@ try {
   check('队列信息只显示条数、没有页码', $('ws-queue-info').textContent.includes('共 120 条') && !$('ws-queue-info').textContent.includes('页'), $('ws-queue-info').textContent);
   check('不再有上一页/下一页按钮', !$('ws-queue-prev') && !$('ws-queue-next'), null);
   await sleep(1800);
-  check('站点镜像显示 local「不可执行」', await waitFor(() => $('ws-mirror').textContent.includes('不可执行') && $('ws-mirror').textContent.includes('local/v1'), 4000), $('ws-mirror').textContent.slice(0, 160));
-  check('站点镜像渲染完成记录表', await waitFor(() => $('ws-mirror').textContent.includes('uncompletedJobs') && $('ws-mirror').textContent.includes('GUI 记录'), 4000), $('ws-mirror').textContent.slice(0, 200));
-  if (mirrorDetails) mirrorDetails.querySelector('summary').click();
-  await sleep(200);
-  check('再次点击收起站点快照', mirrorDetails.open === false, mirrorDetails && mirrorDetails.open);
+  check('轮询恢复真实队列', await waitFor(() => $('ws-queue').textContent.includes('GUI 烟测') && !$('ws-queue-info').textContent.includes('共 120 条'), 4000), $('ws-queue-info').textContent);
   const taskLink = document.querySelector('#ws-queue a[href*="/novel/mock/gui-ws"]');
   check('任务名是 n.novelia.cc 链接且新标签打开', !!taskLink && taskLink.target === '_blank' && taskLink.textContent.includes('GUI 烟测'), taskLink && taskLink.outerHTML);
-  check('local 任务不生成链接', !$('ws-mirror').querySelector('a[href*="local/v1"]'), null);
   const ws = await fetch('/workspace').then((r) => r.json());
-  check('导入不会自动开跑', ws.running === false, ws.running);
-  check('运行控制显示写回与爬虫状态', $('ws-ops-info').textContent.includes('站点写回') && $('ws-crawler-info').textContent.includes('浏览器爬虫'), [$('ws-ops-info').textContent, $('ws-crawler-info').textContent]);
+  check('加入队列不会自动开跑', ws.running === false, ws.running);
+  check('运行控制显示写回已停用与爬虫状态', $('ws-ops-info').textContent.includes('已停用') && $('ws-crawler-info').textContent.includes('浏览器爬虫'), [$('ws-ops-info').textContent, $('ws-crawler-info').textContent]);
   check('设置页有账号自动续期与爬虫配置', !!$('auth-username') && !!$('auth-password') && !!$('auth-login') && !!$('crawler-path') && !!$('crawler-transport'), null);
   check('账号续期块在「站点与凭据」最上面', !!$('auth-block') && $('auth-block').compareDocumentPosition($('set-origin')) === Node.DOCUMENT_POSITION_FOLLOWING, null);
 
@@ -99,7 +97,6 @@ try {
   if ($('ws-add-details') && !$('ws-add-details').open) $('ws-add-details').querySelector('summary').click();
   if ($('ws-locks-details') && !$('ws-locks-details').open) $('ws-locks-details').querySelector('summary').click();
   if ($('ws-cfg-details') && !$('ws-cfg-details').open) $('ws-cfg-details').querySelector('summary').click();
-  if ($('ws-sync-details') && !$('ws-sync-details').open) $('ws-sync-details').querySelector('summary').click();
   const NATIVE = 'web/mock/gui-native?level=all&startIndex=0&endIndex=2';
   $('ws-add-tasks').value = NATIVE + ' | 控制台原生\nlocal/not-runnable';
   $('ws-add-desc').value = '';
@@ -109,15 +106,14 @@ try {
   check('表单结果行显示新增/跳过', await waitFor(() => /新增 1 \/ 已存在 0 \/ 跳过 1/.test($('ws-add-info').textContent), 2000), $('ws-add-info').textContent);
   const nativeRow = (await fetch('/workspace').then((r) => r.json())).queue.find((x) => x.task === NATIVE);
   check('原生任务 origin=daemon、pending', !!nativeRow && nativeRow.origin === 'daemon' && nativeRow.state === 'pending', nativeRow);
-  const nativeState = await fetch('/workspace').then((r) => r.json());
-  check('原生任务不产生站点写回', nativeState.ops.pending === 0, nativeState.ops);
   check('运行锁面板初始空态', $('ws-locks').textContent.includes('没有运行中的书锁') && $('ws-locks-info').textContent.includes('没有书锁'), [$('ws-locks').textContent, $('ws-locks-info').textContent]);
   $('ws-clear-dead-locks').click();
   check('「清理死锁/过期锁」可点击并提示结果', await waitFor(() => $('toast').textContent.includes('已清理死锁/过期锁'), 2000), $('toast').textContent);
   $('ws-queue-filter').value = 'daemon';
   $('ws-queue-filter').dispatchEvent(new Event('change'));
   await sleep(600);
-  check('筛选「仅 Daemon 原生」只显示原生任务', $('ws-queue').textContent.includes('控制台原生') && !$('ws-queue').textContent.includes('GUI 烟测'), $('ws-queue').textContent.slice(0, 160));
+  const allDaemonCount = (await fetch('/workspace').then((r) => r.json())).queue.length;
+  check('筛选「仅 Daemon 原生」显示全部本地任务（当前无站点行）', $('ws-queue-info').textContent.includes('共 ' + allDaemonCount + ' 条'), $('ws-queue-info').textContent);
   $('ws-queue-filter').value = 'active';
   $('ws-queue-filter').dispatchEvent(new Event('change'));
   await sleep(600);
@@ -152,15 +148,17 @@ try {
   $('ws-add-desc').value = '';
   $('ws-add-top').checked = true;
   $('ws-add-submit').click();
-  check('原生表单置顶后任务出现在队首', await waitFor(async () => {
-    const q = (await fetch('/workspace').then((r) => r.json())).queue.map((x) => x.task);
-    return q[0] === TOP1 && q[1] === TOP2;
-  }, 3000), (await fetch('/workspace').then((r) => r.json())).queue.slice(0, 3).map((x) => x.task));
+  const topOk = await (async () => {
+    const end = Date.now() + 3000;
+    while (Date.now() < end) {
+      const q = (await fetch('/workspace').then((r) => r.json())).queue.map((x) => x.task);
+      if (q[0] === TOP1 && q[1] === TOP2) return true;
+      await sleep(150);
+    }
+    return false;
+  })();
+  check('原生表单置顶后任务出现在队首', topOk, (await fetch('/workspace').then((r) => r.json())).queue.slice(0, 3).map((x) => x.task));
   $('ws-add-top').checked = false;
-
-  const siteTagRow = document.querySelector('#ws-queue tr[data-ws-task="' + TASK + '"]');
-  check('站点任务行显示「站点」标签', !!siteTagRow && siteTagRow.textContent.includes('站点') && !siteTagRow.textContent.includes('daemon 原生'),
-    siteTagRow && siteTagRow.textContent.slice(0, 100));
 
   // 2e) 锁面板填充态（直接调用页面渲染函数，避免依赖真实进程锁）
   const realRenderState = await fetch('/workspace').then((r) => r.json());
@@ -207,7 +205,7 @@ try {
   // 3) 两端点各自启停：队列先留到后面的删除用例，这里只验证按钮契约
   check('两张卡各自有开始/暂停按钮与状态行', !!$('ws-lane-a-state') && !!$('ws-lane-b-state') && !$('ws-start-a').disabled, [$('ws-lane-a-state').textContent, $('ws-lane-b-state').textContent]);
 
-  // 4) 配置保存（含每段行数）
+  // 4) 配置保存（含每段行数；autoImport 已无入口，保存时固定 false）
   $('ws-seglen').value = '600';
   $('ws-seglines').value = '25';
   $('ws-prevlen').value = '0';
@@ -219,33 +217,64 @@ try {
   check('segLength=600 / segMaxLines=25 / prevSegLength=0 / 前 3 后 0 已落库',
     cfg.config.segLength === 600 && cfg.config.segMaxLines === 25 && cfg.config.prevSegLength === 0
     && cfg.config.prevSegCount === 3 && cfg.config.nextSegCount === 0, cfg.config);
+  check('配置里不再有自动导入站点任务', cfg.config.autoImport !== true, cfg.config.autoImport);
 
-  // 5) 控制台手动同步：置位 pendingWorkspace → 页面推快照后清位
-  $('ws-sync').click();
-  await sleep(500);
-  const ping = await fetch('/ping').then((r) => r.json());
-  check('手动同步置位 /ping.pendingWorkspace', ping.pendingWorkspace === true, ping);
-  await postJson('/workspace/snapshot', { readable: false, jobs: [] });
-  const ping2 = await fetch('/ping').then((r) => r.json());
-  check('快照到达后清位', ping2.pendingWorkspace === false, ping2);
-  // 5b) 模式化导入入口：两个新按钮同走强推通道（mock 车道 readable:false 不消费一次性标记）
-  check('共享操作含「从站点抓取新任务」「同步已完成·双向」', !!$('ws-fetch-new') && !!$('ws-sync-done'));
-  $('ws-fetch-new').click();
-  await sleep(400);
-  check('补抓按钮置位 pendingWorkspace', (await fetch('/ping').then((r) => r.json())).pendingWorkspace === true);
-  $('ws-sync-done').click();
-  await sleep(400);
-  check('完成同步按钮置位 pendingWorkspace', (await fetch('/ping').then((r) => r.json())).pendingWorkspace === true);
-  await postJson('/workspace/request', { mode: 'bad' });
-  // 非法 mode 400 不破坏置位（仍是 doneSync 标记在等推送）
-  check('非法 mode 后置位仍在', (await fetch('/ping').then((r) => r.json())).pendingWorkspace === true);
-  // 可信 origin 的可读空快照把两个标记一并消费（空 jobs/records → 0 新增），避免污染后面的墓碑用例
-  await postJson('/workspace/snapshot', { origin: 'https://n.novelia.cc', readable: true, jobs: [], records: [] });
-  const wsAfter = await fetch('/workspace').then((r) => r.json());
-  check('补抓+完成同步标记一并消费', wsAfter.lastImport.additive === true && wsAfter.lastImport.doneSync === true, wsAfter.lastImport);
-  check('模式请求同样推送后清位', (await fetch('/ping').then((r) => r.json())).pendingWorkspace === false);
+  // 4b) 筛选/已完成/失败视图（用注入状态渲染：真实队列里已无法产生 site 完成记录）
+  {
+    const baseWs = await fetch('/workspace').then((r) => r.json());
+    const fakeState = {
+      ...baseWs,
+      queue: [
+        { task: TASK, description: 'GUI 烟测', state: 'running', origin: 'site', kind: 'web', level: 'all', startIndex: 0, endIndex: 3, url: 'https://n.novelia.cc/novel/mock/gui-ws', progress: { finished: 1, total: 3, error: 0 } },
+        { task: 'web/mock/gui-failed', description: 'GUI 记录', state: 'failed', origin: 'site', kind: 'web', level: 'all', startIndex: 0, endIndex: 2, url: 'https://n.novelia.cc/novel/mock/gui-failed', progress: { finished: 1, total: 3, error: 1 } },
+        { task: 'web/mock/gui-done', description: 'GUI 完成', state: 'done', origin: 'site', kind: 'web', level: 'all', startIndex: 0, endIndex: 2, url: 'https://n.novelia.cc/novel/mock/gui-done', progress: { finished: 2, total: 2, error: 0 } },
+      ],
+    };
+    const origFetch = window.fetch.bind(window);
+    window.fetch = async (input, init = {}) => {
+      const rawUrl = typeof input === 'string' ? input : (input && input.url) || '';
+      const u = new URL(rawUrl, location.origin);
+      const method = String((init && init.method) || 'GET').toUpperCase();
+      if (method === 'GET' && u.pathname === '/workspace') {
+        return new Response(JSON.stringify(fakeState), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return origFetch(input, init);
+    };
+    try {
+      $('ws-queue-filter').value = 'all';
+      $('ws-queue-filter').dispatchEvent(new Event('change'));
+      await wsRefresh();
+      await sleep(200);
+      $('ws-queue-filter').value = 'failed';
+      $('ws-queue-filter').dispatchEvent(new Event('change'));
+      await sleep(200);
+      check('筛选「失败」只显示失败行', $('ws-queue').textContent.includes('GUI 记录') && !$('ws-queue').textContent.includes('GUI 烟测'), $('ws-queue').textContent.slice(0, 120));
+      $('ws-queue-filter').value = 'done';
+      $('ws-queue-filter').dispatchEvent(new Event('change'));
+      await sleep(200);
+      check('筛选「已完成」只显示完成行、不显示 pending', $('ws-queue').textContent.includes('GUI 完成') && !$('ws-queue').textContent.includes('GUI 烟测'), $('ws-queue').textContent.slice(0, 80));
+      check('队列信息显示条数、无页码', /\d+ 条/.test($('ws-queue-info').textContent) && !$('ws-queue-info').textContent.includes('页'), $('ws-queue-info').textContent);
+      $('ws-queue-filter').value = 'ignored';
+      $('ws-queue-filter').dispatchEvent(new Event('change'));
+      await sleep(200);
+      check('筛选「不可执行」在无 ignored 行时显示空态', $('ws-queue').textContent.includes('当前筛选下没有任务'), $('ws-queue').textContent.slice(0, 80));
+      // 本地书架条目（不来自站点）不生成链接
+      fakeState.queue = [{ task: 'local/v1', description: '本地卷', state: 'pending', origin: 'site', kind: 'local', progress: { finished: 0, total: 1 } }];
+      $('ws-queue-filter').value = 'all';
+      $('ws-queue-filter').dispatchEvent(new Event('change'));
+      await wsRefresh();
+      await sleep(200);
+      check('本地任务不生成链接', !document.querySelector('#ws-queue a'), $('ws-queue').innerHTML.slice(0, 160));
+    } finally {
+      window.fetch = origFetch;
+      $('ws-queue-filter').value = 'all';
+      $('ws-queue-filter').dispatchEvent(new Event('change'));
+      await wsRefresh();
+      await sleep(300);
+    }
+  }
 
-  // 6) 队列操作：↑/↓/置顶/置底/日志/删除；操作会入队站点写回
+  // 5) 队列操作：↑/↓/置顶/置底/日志/删除（只动本地队列，不再有站点写回）
   const moveBtn = document.querySelector('#ws-queue button[data-ws-act="move-bottom"]');
   check('队列行有 ↑/↓/置顶/置底/日志/删除按钮',
     !!moveBtn && !!document.querySelector('#ws-queue button[data-ws-act="move-top"]')
@@ -257,7 +286,7 @@ try {
   const logsBtn = document.querySelector('#ws-queue tr[data-ws-task="' + TASK + '"] button[data-ws-act="logs"]');
   if (logsBtn) logsBtn.click();
   check('点「日志」弹出日志浮层并填充任务内容',
-    await waitFor(() => $('ws-log-modal').classList.contains('open') && $('ws-log-modal-title').textContent.includes('GUI 烟测') && $('ws-log-modal-meta').textContent.includes(TASK) && $('ws-job-log').textContent.includes('暂无日志'), 1500),
+    await waitFor(() => $('ws-log-modal').classList.contains('open') && $('ws-log-modal-title').textContent.includes('GUI 烟测') && $('ws-log-modal-meta').textContent.includes(TASK) && ($('ws-job-log').textContent.includes('暂无日志') || $('ws-job-log').textContent.includes('加入队列')), 1500),
     [$('ws-log-modal').className, $('ws-log-modal-meta').textContent.slice(0, 80), $('ws-job-log').textContent.slice(0, 80)]);
   const closeLog = document.querySelector('#ws-log-modal button[data-ws-act="close-log"]');
   check('日志浮层有关闭按钮', !!closeLog, null);
@@ -270,8 +299,8 @@ try {
   if (freshMove) freshMove.click();
   await sleep(800);
   check('置底后仍显示任务', $('ws-queue').textContent.includes('GUI 烟测'), $('ws-queue').textContent.slice(0, 80));
-  check('写回操作进入待同步队列', await waitFor(() => /待同步 [1-9]/.test($('ws-ops-info').textContent), 4000), $('ws-ops-info').textContent);
-  // 6b) ↑/↓ 真的改变顺序（不是「没做」）
+  check('写回状态行始终说明已停用', $('ws-ops-info').textContent.includes('已停用'), $('ws-ops-info').textContent);
+  // 5b) ↑/↓ 真的改变顺序（不是「没做」）
   const orderBefore = (await fetch('/workspace').then((r) => r.json())).queue.map((x) => x.task);
   const upBtns = Array.from(document.querySelectorAll('#ws-queue button[data-ws-act="move-up"]'));
   const upBtn = upBtns.length > 1 ? upBtns[upBtns.length - 1] : upBtns[0];
@@ -279,7 +308,26 @@ try {
   await sleep(900);
   const orderAfter = (await fetch('/workspace').then((r) => r.json())).queue.map((x) => x.task);
   check('「↑」改变队列顺序', JSON.stringify(orderBefore) !== JSON.stringify(orderAfter), [orderBefore.join(','), orderAfter.join(',')]);
-  // 6b2) 拖拽排序（合成 drag 事件：把手柄拖到下一行）
+  // 5b1) ↑/↓ 以当前筛选下可见的行为单位（隐藏的 done 行不再吃掉一步）
+  const mvAll = [
+    { task: 'A', state: 'done' }, { task: 'B', state: 'pending' },
+    { task: 'C', state: 'done' }, { task: 'D', state: 'pending' },
+  ];
+  const mvVisible = [{ task: 'B', state: 'pending' }, { task: 'D', state: 'pending' }];
+  const mvUp = wsMoveOrder(mvAll, mvVisible, 'D', 'up');
+  check('「↑」按可见行跨过隐藏的 done 行', !!mvUp.tasks && mvUp.tasks.join(',') === 'A,D,B,C', mvUp.tasks ? mvUp.tasks.join(',') : mvUp.error);
+  const mvDown = wsMoveOrder(mvAll, mvVisible, 'B', 'down');
+  check('「↓」按可见行跨过隐藏的 done 行', !!mvDown.tasks && mvDown.tasks.join(',') === 'A,C,D,B', mvDown.tasks ? mvDown.tasks.join(',') : mvDown.error);
+  const mvTop = wsMoveOrder([{ task: 'B', state: 'pending' }], [{ task: 'B', state: 'pending' }], 'B', 'up');
+  check('「↑」在可见列表最前面时给出提示', !mvTop.tasks && mvTop.error === '已经在最前面', mvTop.error);
+  const mvBottom = wsMoveOrder([{ task: 'B', state: 'pending' }], [{ task: 'B', state: 'pending' }], 'B', 'down');
+  check('「↓」在可见列表最后面时给出提示', !mvBottom.tasks && mvBottom.error === '已经在最后面', mvBottom.error);
+  const mvRun = wsMoveOrder(
+    [{ task: 'R', state: 'running' }, { task: 'B', state: 'pending' }],
+    [{ task: 'R', state: 'running' }, { task: 'B', state: 'pending' }],
+    'B', 'up');
+  check('「↑」不能越过运行中的行', !mvRun.tasks && /运行/.test(mvRun.error), mvRun.error);
+  // 5b2) 拖拽排序（合成 drag 事件：把手柄拖到下一行）
   const dragRows = Array.from(document.querySelectorAll('#ws-queue tr[data-ws-task]'));
   if (dragRows.length >= 2) {
     const handle = dragRows[0].querySelector('.ws-drag[data-ws-drag]');
@@ -295,19 +343,6 @@ try {
   } else {
     check('拖拽后顺序改变', false, '队列行不足两行');
   }
-  // 6c) 筛选：已完成 / 失败 / 全部
-  $('ws-queue-filter').value = 'failed';
-  $('ws-queue-filter').dispatchEvent(new Event('change'));
-  await sleep(600);
-  check('筛选「失败」显示站点记录任务、不显示 pending', $('ws-queue').textContent.includes('GUI 记录') && !$('ws-queue').textContent.includes('GUI 烟测'), $('ws-queue').textContent.slice(0, 120));
-  $('ws-queue-filter').value = 'done';
-  $('ws-queue-filter').dispatchEvent(new Event('change'));
-  await sleep(600);
-  check('筛选「已完成」后队列不显示 pending 任务', !$('ws-queue').textContent.includes('GUI 烟测'), $('ws-queue').textContent.slice(0, 80));
-  check('队列信息显示条数、无页码', /\d+ 条/.test($('ws-queue-info').textContent) && !$('ws-queue-info').textContent.includes('页'), $('ws-queue-info').textContent);
-  $('ws-queue-filter').value = 'all';
-  $('ws-queue-filter').dispatchEvent(new Event('change'));
-  await sleep(600);
   for (let i = 0; i < 20; i += 1) {
     const delBtn = document.querySelector('#ws-queue button[data-ws-act="delete"]');
     if (!delBtn) break;
@@ -315,30 +350,10 @@ try {
     await sleep(700);
   }
   check('删除后队列清空', await waitFor(() => $('ws-queue').textContent.includes('队列为空'), 4000), $('ws-queue').textContent.slice(0, 80));
-  // 6d) 墓碑行 → 「忽略」筛选（mock 车道要显式声明站点 origin 才会进墓碑守卫）
-  const IGN = 'web/mock/gui-ignored?level=all&startIndex=0&endIndex=1';
-  await postJson('/workspace/snapshot', {
-    origin: 'https://n.novelia.cc',
-    readable: true,
-    jobs: [{ task: IGN, description: '墓碑候选', createAt: 1, progress: { finished: 0, total: 1 } }],
-    records: [],
-  });
-  await sleep(700);
-  await postJson('/workspace/snapshot', { origin: 'https://n.novelia.cc', readable: true, jobs: [], records: [] });
-  await sleep(700);
-  wsRefresh();
-  await sleep(900);
-  $('ws-queue-filter').value = 'ignored';
-  $('ws-queue-filter').dispatchEvent(new Event('change'));
-  check('筛选「忽略」显示墓碑任务', await waitFor(() => $('ws-queue').textContent.includes('墓碑候选') && $('ws-queue').textContent.includes('ignored'), 3000), $('ws-queue').textContent.slice(0, 120));
-  await postJson('/workspace/control', { action: 'delete', task: IGN });
-  $('ws-queue-filter').value = 'all';
-  $('ws-queue-filter').dispatchEvent(new Event('change'));
-  await sleep(600);
   $('ws-start-a').click();
   check('端点 1 可独立启动（空队列立即回到空闲）', await waitFor(() => $('toast').textContent.includes('端点 1 已开始'), 2000), $('toast').textContent);
 
-  // 7) 端点池只在设置页：卡片有测试与统计；工作区页下拉跟着走
+  // 6) 端点池只在设置页：卡片有测试与统计；工作区页下拉跟着走
   check('工作区页无端点卡片容器，只有跳设置页的入口', !$('ws-pool') && !!$('ws-pool-manage') && !!$('ws-worker'), null);
   await postJson('/settings', {
     workers: [
@@ -357,7 +372,7 @@ try {
   const firstChip = () => poolBox.querySelector('.lgm-chip[data-id="gui-w0"]');
   check('设置页胶囊与分组渲染出 id/模型/角色，且不出现明文 key', await waitFor(() => {
     const ch = firstChip();
-    return !!ch && poolBox.querySelectorAll('.lgm-cat').length === 5 &&
+    return !!ch && poolBox.querySelectorAll('.lgm-cat').length === 7 &&
       poolBox.textContent.includes('gui-w0') &&
       poolBox.textContent.includes('mock-glossary-1') &&
       ch.textContent.includes('翻译 + Agent') &&
@@ -385,6 +400,7 @@ try {
     check('基础设置弹窗回显模型名且隐藏明文 key', $('pool-edit-modal').classList.contains('open') && $('pe-model').value === 'mock-glossary-1' && !$('pe-key').value && $('pe-stats').textContent.includes('请求 0'), { model: $('pe-model').value, stats: $('pe-stats').textContent });
     $('pe-close').click();
   }
+  check('端点池没有「从站点导入翻译器」入口', !$('pool-import-workers') && !$('tab-settings').textContent.includes('从站点导入翻译器'), null);
   document.querySelector('#side-nav button[data-tab="workspace"]').click();
   await sleep(600);
   check('运行控制下拉出现端点选项', await waitFor(() => Array.from($('ws-worker').options).some((o) => o.value === 'gui-w0'), 4000), Array.from($('ws-worker').options).map((o) => o.value));
@@ -398,7 +414,7 @@ try {
   }
   check('工作区端点覆盖落库', wsState && wsState.config.workerId === 'gui-w0' && wsState.selection.workspaceOverride === 'gui-w0', wsState && wsState.config);
   check('工作区页显示账号续期状态', /账号续期/.test($('ws-auth-link').textContent), $('ws-auth-link').textContent);
-  // 7b) 端点 2：与端点 1 各跑一个任务；启用时并发上限自动 1→2
+  // 6b) 端点 2：与端点 1 各跑一个任务；启用时并发上限自动 1→2
   check('端点 2 下拉列出另一个端点', await waitFor(() => Array.from($('ws-worker2').options).some((o) => o.value === 'gui-w1'), 4000), Array.from($('ws-worker2').options).map((o) => o.value));
   $('ws-worker2').value = 'gui-w1';
   $('ws-worker2').dispatchEvent(new Event('change'));
@@ -418,7 +434,7 @@ try {
   await postJson('/workspace/config', { secondaryWorkerId: '' });
   await postJson('/settings', { workerOff: { 'gui-w0': false } });
 
-  // 7c) 拖拽防重绘 / 批量清空 confirm vs 单行无 confirm / 「跑完即停」双向切换
+  // 6c) 拖拽防重绘 / 批量清空 confirm vs 单行无 confirm / 「跑完即停」双向切换
   {
     const D1 = 'web/mock/gui-drag-1?level=all&startIndex=0&endIndex=1';
     const D2 = 'web/mock/gui-drag-2?level=all&startIndex=0&endIndex=1';
@@ -512,7 +528,7 @@ try {
       await wsRefresh();
     }
 
-    // 7d) 日志浮层详情展开/按章折叠/筛选/Esc关闭 & 端点卡实时日志放大与浮层联动
+    // 6d) 日志浮层详情展开/按章折叠/筛选/Esc关闭 & 端点卡实时日志放大与浮层联动
     {
       const LOG_TASK = 'web/mock/log-rich?level=all&startIndex=0&endIndex=2';
       const now = Date.now();
@@ -543,7 +559,20 @@ try {
           ],
         }],
       };
+      // 下面手工渲染假状态：停轮询 + 接管 /workspace 的 fetch，避免「已经发出、尚未返回」的刷新
+      // 在断言中途把 WS 覆盖成真实空队列（日志区随端点卡重绘消失）。
+      const richFetch = window.fetch.bind(window);
+      window.fetch = async (input, init = {}) => {
+        const rawUrl = typeof input === 'string' ? input : (input && input.url) || '';
+        const u = new URL(rawUrl, location.origin);
+        const method = String((init && init.method) || 'GET').toUpperCase();
+        if (method === 'GET' && u.pathname === '/workspace') {
+          return new Response(JSON.stringify(sRich), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        return richFetch(input, init);
+      };
       WS = sRich;
+      wsStopPolling();
       renderWorkspace(sRich);
       const laneBar = $('ws-current-a').querySelector('.ws-lane-log-bar');
       const laneLogs = $('ws-current-logs-a');
@@ -591,22 +620,31 @@ try {
       WS_LANE_LOG_UI[0].expanded = false;
       WS_LOG_OPEN_DETAILS.clear();
       WS_LOG_OPEN_CHAPTERS.clear();
+      window.fetch = richFetch;
       await wsRefresh();
+      wsStartPolling();
     }
   }
 
-  // 8) 清理镜像、写回操作与配置（端点选择随空池一起清空）
-  const claimed = await postJson('/workspace/ops/claim', { claimId: 'gui-e2e-cleanup', limit: 200 });
-  if (claimed.data && Array.isArray(claimed.data.ops) && claimed.data.ops.length > 0) {
-    await postJson('/workspace/ops/ack', { claimId: claimed.data.claimId, results: claimed.data.ops.map((x) => ({ id: x.id, ok: true })) });
-  }
-  await postJson('/workspace/config', { workerId: '', secondaryWorkerId: '', segLength: 1500, segMaxLines: 20, prevSegLength: 3000, prevSegCount: 2, nextSegCount: 1, autoImport: true });
-  await postJson('/workspace/snapshot', { readable: false, jobs: [], records: [] });
+  // 7) 清理：先经控制面清空本地队列（不再 ack 站点写回），再还原配置与端点池
+  await postJson('/workspace/control', { action: 'clear-queue' });
+  await postJson('/workspace/control', { action: 'clear-records' });
+  await postJson('/workspace/config', { workerId: '', secondaryWorkerId: '', segLength: 1500, segMaxLines: 20, prevSegLength: 3000, prevSegCount: 2, nextSegCount: 1 });
+  // 旧版页面仍可能推快照/请求同步：路由应答 disabled，且绝不再入队
+  const legacyReq = await postJson('/workspace/request', { mode: 'additive' });
+  const legacySnap = await postJson('/workspace/snapshot', {
+    origin: 'https://n.novelia.cc', readable: true,
+    jobs: [{ task: 'web/mock/legacy-after-disable?level=all', description: '旧版推送', createAt: 99, progress: {} }],
+  });
+  check('旧版 /workspace/request 与 /workspace/snapshot 应答 disabled', legacyReq.data.disabled === true && legacySnap.data.disabled === true, [legacyReq.data, legacySnap.data]);
+  const pingCleared = await fetch('/ping').then((r) => r.json());
+  check('/ping 不再请求站点推快照/写回', pingCleared.pendingWorkspace === false && pingCleared.pendingWorkspaceOps === 0, pingCleared);
   await postJson('/settings', { workers: [], workerOff: {} });
   const cleared = await fetch('/settings').then((r) => r.json());
   check('清空端点池后翻译/Agent 选择为空', !cleared.settings.selection.translate && !cleared.settings.selection.agent, JSON.stringify(cleared.settings.selection));
-  check('清理后写回队列为空', (await fetch('/workspace').then((r) => r.json())).ops.pending === 0, null);
-  out.notes.push('cleanup: 测试任务/记录已删除、写回队列已 ack、配置已还原、镜像为不可读空快照、端点池与选择已清空');
+  const wsCleared = await fetch('/workspace').then((r) => r.json());
+  check('清理后本地队列为空（旧版快照也没能入队）', wsCleared.queue.length === 0, wsCleared.queue.map((x) => x.task));
+  out.notes.push('cleanup: 测试任务/记录已删除、配置已还原、端点池与选择已清空（站点同步路由对旧版仍返回 disabled）');
 } catch (e) {
   out.errors.push(String((e && e.stack) || e));
 }

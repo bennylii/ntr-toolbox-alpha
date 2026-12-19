@@ -5,6 +5,7 @@ import { renderMarkdown } from './ui/markdown.mjs';
 const readUi = (name) => fs.readFileSync(new URL(`./ui/${name}`, import.meta.url), 'utf8');
 
 const JS_FILES = [
+  'diag.js',
   'core.js',
   'books.js',
   'workspace.js',
@@ -14,6 +15,7 @@ const JS_FILES = [
   'jobs-status.js',
   'agent.js',
   'review.js',
+  'review-auto.js',
   'init.js',
 ];
 

@@ -187,6 +187,7 @@ async function setTab(name, opts) {
   if (tab === 'review') {
     await refresh();
     if (typeof rvRefresh === 'function') await rvRefresh(true);
+    rvResumeBatch();
     return;
   }
   if (tab === 'rules') {
@@ -207,18 +208,29 @@ async function setTab(name, opts) {
   await refresh();
 }
 
+let PROJECT_SELECT_SIG = '';
 function renderProjectSelect() {
   if (PROJECT && !(STATE.books || []).some((b) => b.key === PROJECT)) {
     PROJECT = '';
     localStorage.removeItem('ntr-daemon-project');
   }
-  const html = '<option value="">通用（全局视角）</option>' + (STATE.books || []).map((b) =>
-    '<option value="' + esc(b.key) + '"' + (b.key === PROJECT ? ' selected' : '') + '>' + esc(String(b.title || b.key).slice(0, 30)) + '</option>').join('');
+  // 项目很多时（数千本）每次 refresh 重建上千 <option> 很贵：按书籍列表 + 当前选择做签名缓存，
+  // 内容不变则只同步 value，不重写 innerHTML。
+  const books = STATE.books || [];
+  const sig = books.map((b) => b.key + '\u0001' + (b.title || '')).join('\u0002') + '\u0003' + PROJECT;
+  if (sig !== PROJECT_SELECT_SIG) {
+    const html = '<option value="">通用（全局视角）</option>' + books.map((b) =>
+      '<option value="' + esc(b.key) + '"' + (b.key === PROJECT ? ' selected' : '') + '>' + esc(String(b.title || b.key).slice(0, 30)) + '</option>').join('');
+    for (const id of ['project-select', 'topbar-book']) {
+      const sel = $(id);
+      if (!sel) continue;
+      sel.innerHTML = html;
+    }
+    PROJECT_SELECT_SIG = sig;
+  }
   for (const id of ['project-select', 'topbar-book']) {
     const sel = $(id);
-    if (!sel) continue;
-    sel.innerHTML = html;
-    sel.value = PROJECT;
+    if (sel) sel.value = PROJECT;
   }
   const scope = $('rule-scope');
   if (scope) scope.value = PROJECT ? 'project' : 'global';
@@ -229,6 +241,7 @@ function onProjectChange(val) {
   if (PROJECT) localStorage.setItem('ntr-daemon-project', PROJECT);
   else localStorage.removeItem('ntr-daemon-project');
   renderProjectSelect();
+  if (TAB === 'review') rvAutoControls();
   refresh();
   if (!PRESET_DIRTY && typeof loadRules === 'function') loadRules();
   if (!MEMORY_DIRTY && typeof loadPromptsMemory === 'function') loadPromptsMemory();
@@ -239,6 +252,7 @@ async function refresh() {
   try {
     const status = await api('/status');
     STATE.books = status.books || [];
+    STATE.defaultBookOrigin = status.defaultBookOrigin;
     STATE.runs = status.runs || [];
     const q = status.queue || [];
     STATE.queue = q;

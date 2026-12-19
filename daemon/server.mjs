@@ -9,6 +9,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseBookUrl } from './book-url.mjs';
 import { parseWorkspaceTask } from './workspace-task.mjs';
+import { isLocalOrPrivateHost } from './workspace-runner.mjs';
 import { PROMPT_SLOTS, DEFAULT_TEMPLATE, FORMAT_RULES } from './prompt.mjs';
 import { UI_HTML } from './ui.mjs';
 import { createJobQueue } from './job-queue.mjs';
@@ -18,12 +19,21 @@ import { prepareEpubImport, buildEpubReadbackManifest } from './epub-import.mjs'
 import { readLgProject, prepareLgProjectImport, isLgProjectPath } from './lg-project.mjs';
 import { PRESET_NAMES, presetInfo, readTextPreserveConfig } from './preserve.mjs';
 import { VERSION } from './version.mjs';
-import { authRequestFresh, requestAuth, isAuthRequestSatisfied, describeAuthRequest } from './auth-request.mjs';
+import { authRequestFresh, requestAuth, describeAuthRequest } from './auth-request.mjs';
 import { tokenExpiry } from './auth-crypto.mjs';
 import { createProxyFetch, normalizeProxyConfig, assertProxyConfig, curlAvailable } from './proxy.mjs';
 import { resetSummaryIfBeyond } from './agent-session.mjs';
-import { poolView, poolEnabled, resolveSelections, mergeSavedWorkers, mergeAuthWorkers, findWorker, normalizeWorkers, POOL_WORKER_ID } from './worker-pool.mjs';
-import { PROFILES, findProfile, defaultEndpoint, modelsListUrl, parseModelsListResponse, MAGPIE_DEFAULT_ENDPOINT, MAGPIE_DEFAULT_KEY, headersFor } from './llm-protocol.mjs';
+import { planReview, reviewBusy, reviewRunning } from './review-batch.mjs';
+import {
+  poolView, poolEnabled, resolveSelections, mergeSavedWorkers,
+  findWorker, normalizeWorkers, normalizeWorker, maskApiKeyValue, parseApiKeys,
+  BUILTIN_PRESETS, resetWorkerToPreset, POOL_WORKER_ID,
+} from './worker-pool.mjs';
+import {
+  PROFILES, MODEL_RULES, buildRequest, findProfile, defaultEndpoint, modelsListUrl, parseModelsListResponse,
+  MAGPIE_DEFAULT_ENDPOINT, MAGPIE_DEFAULT_KEY, CHATGPT_OAUTH_BASE_URL,
+  P_RESPONSES, P_ACP, headersFor,
+} from './llm-protocol.mjs';
 
 const DAEMON_DIR = path.dirname(fileURLToPath(import.meta.url));
 const UPLOAD_MAX_BYTES = 20 * 1024 * 1024;
@@ -48,6 +58,11 @@ const CORS_BASE = {
 
 const cut0 = (s, n) => { const t = String(s == null ? '' : s); return t.length > n ? t.slice(0, n - 1) + '…' : t; };
 const sha1Buf = (buf) => crypto.createHash('sha1').update(buf).digest('hex');
+const loopbackOrigin = origin => {
+  if (!origin) return true;
+  try { return ['127.0.0.1', 'localhost', '[::1]'].includes(new URL(origin).hostname); }
+  catch { return false; }
+};
 
 const originAllowed = (origin, extraOrigins = []) => {
   if (!origin) return true;   // curl/Node 直连（无 Origin）
@@ -62,6 +77,27 @@ const originAllowed = (origin, extraOrigins = []) => {
     try { if (new URL(entry).hostname === u.hostname) return true; } catch { /* 非法条目忽略 */ }
   }
   return false;
+};
+
+// CORS 允许本机页面访问控制面，但测试页只能给明确指向同一站点的 daemon 推凭据。
+// 返回空串表示本机控制台/CLI 直接输入，null 表示拒绝整次推送。
+const authPushOrigin = (req, reported, configured, mirrors) => {
+  const header = req.headers.origin;
+  const localConsole = !header || (loopbackOrigin(header) && header === `http://${req.headers.host}`);
+  if (reported === undefined || reported === '') {
+    if (localConsole) return '';
+    reported = header;
+  }
+  if (typeof reported !== 'string') return null;
+  try {
+    const page = new URL(reported);
+    if (!['http:', 'https:'].includes(page.protocol) || page.href !== `${page.origin}/`) return null;
+    if (!localConsole && header !== page.origin) return null;
+    const site = new URL(configured);
+    if (page.origin === site.origin) return page.origin;
+    if (isLocalOrPrivateHost(page.hostname) || isLocalOrPrivateHost(site.hostname)) return null;
+    return originAllowed(page.origin, mirrors) ? page.origin : null;
+  } catch { return null; }
 };
 
 // UA 摘要（只记浏览器名+版本主干，用于"上次同步是谁推的"）
@@ -132,7 +168,7 @@ const resolvePreviewBookRef = ({ store, task = '', bookKey = '' }) => {
   throw Object.assign(new Error(`未知书籍标识：${bk}`), { code: 'bad_arguments' });
 };
 
-export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, scheduler, agentScheduler = null, queue, makeClient, engine, agentLoop, agentEvents, port = 7331, log = console, lgImportRunner = null, lgReadbackRunner = null, lgDirs = null, workspaceRunner = null, authSession = null, crawlerService = null, browserBridge = null, reviewService = null, onShutdown = null }) {
+export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, scheduler, agentScheduler = null, queue, makeClient, engine, agentLoop, agentEvents, port = 7331, log = console, lgImportRunner = null, lgReadbackRunner = null, lgDirs = null, workspaceRunner = null, authSession = null, crawlerService = null, browserBridge = null, reviewService = null, chatgptOAuth = null, acpService = null, onShutdown = null }) {
   // 单队列（控制面 /run 与 Agent 工具共用；未传入时按本进程管线自建）
   const jobQueue = queue || createJobQueue({
     resolveRunner: (job) => ({ glossary: glossaryPipeline, check: checkPipeline, translate: pipeline }[job]),
@@ -230,6 +266,7 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
     sanitizeSelections();
   };
   const protocolOf = (profileId) => (PROFILES.find((p) => p.id === (profileId || '')) || PROFILES[0]).protocol;
+  const validateModel = worker => buildRequest({ worker, allowCustomOAuthEndpoint: chatgptOAuth?.isCustomEndpoint === true });
   // 端点池视图（控制台读）：key 掩码 + 协议 + 两个调度器的 per-worker 观测（请求/失败/冷却/最近使用）
   const poolForWorkspace = () => {
     const st = scheduler ? scheduler.stats() : null;
@@ -239,7 +276,14 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
         const b = src && src.byWorker ? src.byWorker[w.id] : null;
         return b ? { requests: b.requests || 0, failures: b.failures || 0, coolingMs: b.coolingMs || 0, lastAt: b.lastAt || 0 } : null;
       };
-      return { ...w, key: maskKey(w.key), protocol: protocolOf(w.profile && w.profile.id), translate: pick(st), agent: pick(ag) };
+      return {
+        ...w,
+        key: maskApiKeyValue(w.key),
+        keyCount: parseApiKeys(w.key).length,
+        protocol: protocolOf(w.profile && w.profile.id),
+        translate: pick(st),
+        agentStats: pick(ag),
+      };
     });
   };
 
@@ -252,6 +296,49 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
     const m = agentLoop.skills.mentions(s);
     if (m.unknown.length > 0) return { error: `未知技能：${m.unknown.join('、')}`, knownSkills: agentLoop.skills.list().map((x) => x.name) };
     return { skills: m.skills };
+  };
+
+  const agentSessions = () => store.listAgentSessions(100).map(({ id, bookKey, title, state, updatedAt, queuedCount }) => ({
+    id, bookKey, title, state, updatedAt, queuedCount, running: !!agentLoop?.running(id),
+  }));
+  const approvalFor = (body) => body.approvalMode === 'auto' || body.approvalMode === 'manual'
+    ? body.approvalMode : agentLoop.options.approvalMode;
+  // 自动重发状态（按会话，仅内存）：retry 事件置位，下一次 step/turn_end 清除。
+  // 作用只是刷新页面后状态栏仍能显示等待，SSE 事件本身已广播给所有页面。
+  const agentRetryStates = new Map();
+  const noteAgentEvent = (sessionId, ev) => {
+    if (!ev || !ev.type) return;
+    if (ev.type === 'retry') {
+      agentRetryStates.set(sessionId, {
+        attempt: Number(ev.attempt) || 0,
+        maxAttempts: Number(ev.maxAttempts) || 0,
+        delayMs: Number(ev.delayMs) || 0,
+        error: String(ev.error || ''),
+        until: Date.now() + (Number(ev.delayMs) || 0),
+      });
+      return;
+    }
+    if (ev.type === 'step' || ev.type === 'assistant_message' || ev.type === 'turn_end' || ev.type === 'error') {
+      agentRetryStates.delete(sessionId);
+    }
+  };
+
+  // 所有 HTTP 轮次共用同一出口。runTurn 在首个 await 前登记控制器并提交用户原文。
+  // 只有正常完成才取下一条。空闲且仍有待发项就是暂停，重启也需显式继续。
+  const runAgentTurns = async (sessionId, turn) => {
+    const onEvent = (ev) => {
+      noteAgentEvent(sessionId, ev);
+      agentEvents?.publish(sessionId, ev);
+    };
+    try {
+      while (turn) {
+        const { message, ...options } = turn;
+        const result = await agentLoop.runTurn(sessionId, message, { ...options, onEvent });
+        onEvent({ type: 'turn_end', ok: result.ok, error: result.error || '', steps: result.steps || 0 });
+        if (!result.ok || !server.listening) return;
+        turn = store.nextQueuedAgentMessage(sessionId);
+      }
+    } catch (e) { onEvent({ type: 'turn_end', ok: false, error: String(e?.message || e) }); }
   };
 
   const serveConfig = () => store.getConfig('serve') || {};
@@ -276,6 +363,8 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
     }
     return null;
   };
+
+  try { store.pruneUiLogs(); } catch { /* 前端日志清理失败不影响启动 */ }
 
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, `http://127.0.0.1:${port}`);
@@ -305,17 +394,15 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
         return;
       }
       if (req.method === 'GET' && url.pathname === '/ping') {
-        // pendingAuth：控制台请求了「从站点同步」，等油猴下次探测时推凭据（免凭据接口，别泄露别的）
-        // pendingAuthWorkers：这次请求是否连带站点翻译器清单（默认 false = 只刷 token，不动端点池）
-        // pendingWorkspace：控制台请求了「同步工作区」，油猴即使指纹未变也强推一次 workspace-gpt 快照
+        // pendingAuth：控制台请求了「从站点同步」，等油猴下次探测时推凭据（免凭据接口，别泄露别的）。
+        // 端点池、工作区快照、写回操作都不再由站点页面同步：固定 false/0，旧版油猴也不会再触发。
         const authReq = authReqNow();
-        const wsOps = workspaceRunner ? workspaceRunner.opsStatus() : null;
         send(200, {
           ok: true, name: 'ntr-daemon', port, version: VERSION,
           pendingAuth: Boolean(authReq),
-          pendingAuthWorkers: Boolean(authReq && authReq.withWorkers),
-          pendingWorkspace: Boolean(workspaceRunner && workspaceRunner.pendingSync()),
-          pendingWorkspaceOps: wsOps ? Number(wsOps.pending) || 0 : 0,
+          pendingAuthWorkers: false,
+          pendingWorkspace: false,
+          pendingWorkspaceOps: 0,
           workspaceRunning: Boolean(workspaceRunner && workspaceRunner.running),
           browserBridgeActive: Boolean(browserBridge && browserBridge.pendingCount && browserBridge.pendingCount() > 0),
           crawler: crawlerService ? crawlerService.status() : null,
@@ -324,15 +411,17 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
       }
       if (req.method === 'GET' && url.pathname === '/status') {
         const reviewCounts = store.reviewCountsByBook();
+        const progressCounts = store.progressCountsByBook();
         const books = store.listBooks().map((b) => ({
           ...b,
-          progress: store.listProgress(b.key).length,
+          progress: progressCounts[b.key] || 0,
           reviews: reviewCounts[b.key] || { pending: 0 },
         }));
         send(200, {
           ok: true,
           version: VERSION,
           books,
+          defaultBookOrigin: store.bookOrigin({}),
           reviewSummary: store.reviewSummary(),
           runs: store.listRuns(10),
           metrics: store.metricsSummary().slice(-6),
@@ -368,8 +457,16 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
             workers: poolForWorkspace(),
             // 当前生效选择：translate/agent 各一个端点，workspace 为工作区覆盖（空 = 跟随翻译）
             selection: currentSelection(),
+            // 工作区各通道当前端点（设置页胶囊菜单「设为翻译区1/2」显示当前状态）
+            workspaceLanes: workspaceRunner
+              ? workspaceRunner.getConfig().lanes.map((l) => ({
+                workerId: String((l && l.workerId) || ''),
+                ...(l && Array.isArray(l.workerIds) && l.workerIds.length ? { workerIds: l.workerIds.slice() } : {}),
+              }))
+              : [],
             // 设置页渲染「接口格式 / 思考强度」下拉与默认端点用（形状同 llm-protocol 的 PROFILES）
             workerProfiles: PROFILES.map((p) => ({ ...p, endpoint: defaultEndpoint(p.id) })),
+            modelRules: MODEL_RULES,
             lastSync: store.getConfig('lastSync') || null,
             authRequest: authReqNow(),
             serve: { port, ...serveConfig() },
@@ -386,20 +483,54 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
               const m = magpieConfig();
               return { endpoint: m.endpoint, protocol: m.protocol, key: maskKey(m.key), keySet: Boolean(m.key) };
             })(),
+            builtinPresets: BUILTIN_PRESETS,
+            chatgptAuth: chatgptOAuth
+              ? chatgptOAuth.status()
+              : { connected: false, status: 'idle', email: '', accountId: '', expiresAt: 0, authorizeUrl: '', attemptId: '', error: '' },
+            acpAuth: acpService
+              ? acpService.snapshot()
+              : { status: 'idle', revision: 0, error: '' },
           },
         });
         return;
       }
+      if (req.method === 'POST' && url.pathname === '/settings/worker-key') {
+        // 一键复制 API Key：只允许回环控制台（同源 Origin），避免白名单里的站点页面直接读走明文。
+        if (!loopbackOrigin(origin)) { send(403, { ok: false, error: 'API Key 只能在回环控制台复制' }); return; }
+        const body = await readBody();
+        const id = String(body.id || '').trim();
+        const w = findWorker(store.getConfig('workers'), id);
+        if (!w) { send(404, { ok: false, error: `端点不存在：${id}` }); return; }
+        if (w.authType === 'oauth' || (w.profile && w.profile.id === 'antigravity-acp')) {
+          send(400, { ok: false, error: '该端点不使用 API Key' });
+          return;
+        }
+        if (!w.key) { send(404, { ok: false, error: '该端点没有保存 API Key' }); return; }
+        // 不写日志、不进 URL：只在本次响应体里返回明文。
+        send(200, { ok: true, id: w.id, key: w.key, keyCount: parseApiKeys(w.key).length });
+        return;
+      }
       if (req.method === 'POST' && url.pathname === '/settings') {
         const body = await readBody();
+        const curOff = store.getConfig('workerOff') || {};
+        let off = curOff;
+        if (body.workerOff && typeof body.workerOff === 'object') {
+          off = Array.isArray(body.workers) ? { ...body.workerOff } : { ...curOff, ...body.workerOff };
+        }
+        let nextPool;
         if (Array.isArray(body.workers)) {
+          const key = String(body.magpie?.key || '');
+          nextPool = mergeSavedWorkers({ incoming: body.workers, existing: store.getConfig('workers'), off: curOff, workerOff: off,
+            magpieKey: key && !key.includes('…') ? key : (magpieConfig().key || MAGPIE_DEFAULT_KEY) });
           const seenIds = new Set();
-          for (const w of normalizeWorkers(body.workers)) {
+          for (const w of nextPool.workers) {
             if (seenIds.has(w.id)) {
               send(400, { ok: false, error: `端点名称重复：${w.id}（请修改名称或模型名使其唯一）` });
               return;
             }
             seenIds.add(w.id);
+            try { validateModel(w); }
+            catch (e) { send(400, { ok: false, error: `端点「${w.id}」${e.message}` }); return; }
           }
         }
         if (body.serve && typeof body.serve === 'object' && body.serve.port !== undefined) {
@@ -431,21 +562,9 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
         }
         // 端点池：workers（整池保存）+ workerOff（工作区页的启用开关只提交单 id 增量；
         // 整池保存时以本次提交为准，false 才能清掉旧的停用状态）
-        const curOff = store.getConfig('workerOff') || {};
-        let off = curOff;
-        if (body.workerOff && typeof body.workerOff === 'object') {
-          off = Array.isArray(body.workers) ? { ...body.workerOff } : { ...curOff, ...body.workerOff };
-        }
-        if (Array.isArray(body.workers)) {
-          const merged = mergeSavedWorkers({
-            incoming: body.workers,
-            existing: store.getConfig('workers'),
-            off: curOff,
-            workerOff: off,
-            magpieKey: magpieConfig().key || MAGPIE_DEFAULT_KEY,
-          });
-          store.setConfig('workers', merged.workers);
-          off = merged.off;
+        if (nextPool) {
+          store.setConfig('workers', nextPool.workers);
+          off = nextPool.off;
         }
         if (Array.isArray(body.workers) || body.workerOff) {
           store.setConfig('workerOff', off);
@@ -558,6 +677,77 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
         send(200, { ok: true, from, to, selection: currentSelection() });
         return;
       }
+      if (req.method === 'POST' && url.pathname === '/settings/reset-preset') {
+        const body = await readBody();
+        const id = String(body.id || '').trim();
+        const workers = store.getConfig('workers') || [];
+        const idx = workers.findIndex((w) => w && w.id === id);
+        if (idx < 0) { send(404, { ok: false, error: `端点不存在：${id}` }); return; }
+        const cur = normalizeWorker(workers[idx], idx);
+        const reset = resetWorkerToPreset(cur, body.presetId || cur.presetId);
+        if (!reset) { send(400, { ok: false, error: '该模型不是内置预设，无法重置' }); return; }
+        const nextWorkers = workers.map((w, i) => (i === idx ? reset : w));
+        store.setConfig('workers', nextWorkers);
+        applyPool();
+        const isOff = Boolean((store.getConfig('workerOff') || {})[reset.id] === true);
+        send(200, {
+          ok: true,
+          worker: {
+            ...reset,
+            key: maskApiKeyValue(reset.key),
+            keyCount: parseApiKeys(reset.key).length,
+            protocol: protocolOf(reset.profile && reset.profile.id),
+            off: isOff,
+          },
+        });
+        return;
+      }
+      if (req.method === 'GET' && url.pathname === '/auth/chatgpt/status') {
+        send(200, {
+          ok: true,
+          auth: chatgptOAuth
+            ? chatgptOAuth.status()
+            : { connected: false, status: 'idle', email: '', accountId: '', expiresAt: 0, authorizeUrl: '', attemptId: '', error: 'ChatGPT OAuth 服务未装配' },
+        });
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/auth/chatgpt/login') {
+        if (!chatgptOAuth) { send(503, { ok: false, error: 'ChatGPT OAuth 服务未装配' }); return; }
+        try {
+          const out = await chatgptOAuth.startLogin();
+          send(200, { ok: true, ...out });
+        } catch (e) {
+          send(500, { ok: false, error: (e && e.message) || String(e) });
+        }
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/auth/chatgpt/cancel') {
+        if (!chatgptOAuth) { send(503, { ok: false, error: 'ChatGPT OAuth 服务未装配' }); return; }
+        send(200, { ok: true, auth: chatgptOAuth.cancelLogin() });
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/auth/chatgpt/logout') {
+        if (!chatgptOAuth) { send(503, { ok: false, error: 'ChatGPT OAuth 服务未装配' }); return; }
+        const auth = await chatgptOAuth.logout();
+        send(200, { ok: true, auth });
+        return;
+      }
+      if (req.method === 'GET' && url.pathname === '/auth/acp/status') {
+        send(200, {
+          ok: true,
+          auth: acpService
+            ? acpService.snapshot()
+            : { status: 'disconnected', revision: 0, error: 'Antigravity ACP 服务未装配' },
+        });
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/auth/acp/check') {
+        if (!acpService) { send(503, { ok: false, error: 'Antigravity ACP 服务未装配' }); return; }
+        const body = await readBody();
+        const auth = await acpService.checkStatus(body.force !== false);
+        send(200, { ok: true, auth });
+        return;
+      }
       // 代理探测：同一目标跑两次（直连 / 走代理），供控制台「测试」按钮判断是否被墙
       if (req.method === 'POST' && url.pathname === '/proxy/test') {
         const body = await readBody();
@@ -658,6 +848,48 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
           send(200, { ok: true });
           return;
         }
+        // 刷新书名：很多书只登记没跑过翻译，title 为空 → 侧栏/顶栏切换器退化显示 key（看着像地址）。
+        // 这里按「书 key 快照 + offset/limit 分页」拉站点元数据补标题：offset 保证确定性推进、不会因
+        // 「站点没标题的书」被反复重选而空转；有界并发（4）避免一次打爆站点/代理。
+        if (body.action === 'refresh-titles') {
+          if (!makeClient) { send(500, { ok: false, error: 'makeClient 未装配' }); return; }
+          const keys = Array.isArray(body.keys) ? body.keys.map(String).filter(Boolean) : null;
+          if (!keys || keys.length === 0) { send(400, { ok: false, error: '缺少 keys' }); return; }
+          const offset = Math.max(0, Math.min(keys.length, Math.floor(Number(body.offset) || 0)));
+          const limit = Math.max(1, Math.min(200, Math.floor(Number(body.limit) || 50)));
+          const slice = keys.slice(offset, offset + limit);
+          const nextOffset = offset + slice.length;
+          let updated = 0, unchanged = 0, failed = 0, needAuth = false, idx = 0;
+          const errors = [];
+          const worker = async () => {
+            while (!needAuth && idx < slice.length) {
+              const key = slice[idx];
+              idx += 1;
+              const b = store.getBook(key);
+              if (!b) { unchanged += 1; continue; }
+              try {
+                const client = makeClient(b);
+                const meta = b.kind === 'wenku'
+                  ? await client.getWenku(b.novelId)
+                  : await client.getNovel(b.providerId, b.novelId);
+                const title = String((meta && (meta.titleZh || meta.titleJp || meta.title)) || '').trim();
+                if (title && title !== b.title) { store.setBookTitle(b.key, title); updated += 1; }
+                else { unchanged += 1; }
+              } catch (e) {
+                failed += 1;
+                if (e && e.code === 'unauthorized') needAuth = true;
+                if (errors.length < 8) errors.push({ key, error: String((e && e.message) || e).slice(0, 160) });
+              }
+            }
+          };
+          await Promise.all(Array.from({ length: Math.min(4, slice.length) }, worker));
+          send(200, {
+            ok: true, total: keys.length, offset, checked: idx,
+            updated, unchanged, failed, needAuth, nextOffset,
+            done: needAuth || nextOffset >= keys.length, errors,
+          });
+          return;
+        }
         send(400, { ok: false, error: '未知 action' });
         return;
       }
@@ -672,10 +904,18 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
         return;
       }
       if (req.method === 'GET' && url.pathname === '/progress') {
+        if (url.searchParams.get('candidates') === '1') {
+          const book = url.searchParams.get('book');
+          const from = Number(url.searchParams.get('from') ?? 0);
+          const to = Number(url.searchParams.get('to') ?? Date.now());
+          if (!book || !Number.isFinite(from) || !Number.isFinite(to) || from > to) { send(400, { ok: false, error: '请指定书和有效的毫秒时间范围' }); return; }
+          send(200, { ok: true, ...store.translationCandidates(book, from, to) });
+          return;
+        }
         send(200, { ok: true, progress: store.listProgress(url.searchParams.get('book') || '') });
         return;
       }
-      // ---- 审校队列（Agent 只提案；/reviews/apply 是唯一站点写入口，人工确认后触发） ----
+      // ---- 审校队列（人工与自动批次均经 reviewService.apply） ----
       if (url.pathname.startsWith('/reviews')) {
         if (!reviewService) { send(500, { ok: false, error: '审校服务未装配' }); return; }
         const num = (name, def, lo, hi) => {
@@ -684,6 +924,56 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
           return Number.isFinite(n) ? Math.max(lo, Math.min(hi, Math.floor(n))) : def;
         };
         try {
+          if (url.pathname.startsWith('/reviews/auto') && !loopbackOrigin(origin)) {
+            send(403, { ok: false, error: '请从本机控制台操作自动审校' }); return;
+          }
+          if (req.method === 'GET' && url.pathname === '/reviews/auto/chapters') {
+            const book = store.getBook(url.searchParams.get('book') || '');
+            if (!book) { send(400, { ok: false, error: '请先选择一本书' }); return; }
+            const { chapters } = await makeClient(book).getChapterCatalog(book, 'gpt');
+            send(200, { ok: true, chapters }); return;
+          }
+          if (req.method === 'GET' && url.pathname === '/reviews/auto') {
+            const sid = url.searchParams.get('session') || '';
+            if (!store.getAgentSession(sid)) { send(404, { ok: false, error: '审校会话不存在' }); return; }
+            const batchId = url.searchParams.get('batch') || '';
+            const events = store.reviewEvents(sid, num('after', 0, 0, Number.MAX_SAFE_INTEGER), batchId);
+            send(200, { ok: true, events, running: reviewRunning(sid, batchId), more: events.length === 200 }); return;
+          }
+          if (req.method === 'POST' && (url.pathname === '/reviews/auto' || url.pathname === '/reviews/apply')) {
+            const applying = url.pathname === '/reviews/apply';
+            const body = await readBody();
+            if (applying && !Object.hasOwn(body, 'auto') && !Object.hasOwn(body, 'decisionId')) {
+              const results = await reviewService.apply({ ids: body.ids, force: body.force === true });
+              send(200, { ok: true, results }); return;
+            }
+            if (!loopbackOrigin(origin)) { send(403, { ok: false, error: '请从本机控制台操作自动审校' }); return; }
+            if (!agentLoop?.registry.has('delegate_review')) { send(400, { ok: false, error: '未装配审校子 Agent' }); return; }
+            // 修订只由审校页的应用请求提交。聊天批次使用审批前固定的范围，不接受替换参数。
+            if (applying && Object.hasOwn(body, 'decisionId')) {
+              const pending = store.getPendingAgentDecision(String(body.session || ''));
+              if (!pending || pending.id !== body.decisionId || !agentLoop.running(pending.sessionId) || !agentLoop.session.hasWaiter(pending.id)
+                || pending.payload?.tool !== 'delegate_review' || !pending.payload.args.actions.includes('apply')
+                || !body.batchId || pending.payload.batchId !== body.batchId || body.auto || body.force || body.ids) {
+                send(409, { ok: false, error: '本次审校授权已失效或与待处理批次不符' }); return;
+              }
+              if (reviewBusy(pending.payload.args.book)) { send(409, { ok: false, error: '本书有自动审校批次正在运行' }); return; }
+              const accepted = agentLoop.resolveDecision(pending.id, 'allowed', { via: 'review' }, reviewService.apply);
+              if (!accepted) { send(409, { ok: false, error: '授权已处理' }); return; }
+              send(202, { ok: true, sessionId: pending.sessionId, batchId: body.batchId }); return;
+            }
+            const scope = applying ? body.auto : body;
+            const plan = planReview(scope, store);
+            if (applying !== plan.allowed.includes('apply') || body.force || scope.force || (applying && body.ids)) {
+              send(400, { ok: false, error: '应用修订须由审校页授权本批，不支持强制应用' }); return;
+            }
+            if (scope.origin !== plan.origin) { send(409, { ok: false, error: '请刷新并核对本批的项目站点' }); return; }
+            if (applying) plan.applyReviewed = reviewService.apply;
+            if (reviewBusy(plan.book.key)) { send(409, { ok: false, error: '本书有自动审校批次正在运行' }); return; }
+            const sessionId = store.createAgentSession({ bookKey: plan.book.key, title: `自动审校 · ${plan.book.title || plan.book.key} · ${plan.chapters.length} 章` });
+            runAgentTurns(sessionId, { message: plan.summary, reviewPlan: plan, approvalMode: 'manual' });
+            send(202, { ok: true, sessionId, batchId: plan.batchId }); return;
+          }
           if (req.method === 'GET' && url.pathname === '/reviews') {
             const data = reviewService.list({
               book: url.searchParams.get('book') || '',
@@ -749,17 +1039,11 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
             send(200, { ok: true, ...result });
             return;
           }
-          if (req.method === 'POST' && url.pathname === '/reviews/apply') {
-            const body = await readBody();
-            const results = await reviewService.apply({ ids: body.ids, force: body.force === true });
-            send(200, { ok: true, results });
-            return;
-          }
         } catch (e) {
           const code = (e && e.code) || 'review_error';
           const msg = String((e && e.message) || e);
           const isAuth = isAuthError(e, msg) && code !== 'forbidden';
-          if (isAuth) { try { requestAuth(store, { withWorkers: false, ua: 'daemon/review' }); } catch { } }
+          if (isAuth) { try { requestAuth(store, { ua: 'daemon/review' }); } catch { } }
           const badCodes = new Set(['bad_arguments', 'not_found', 'book_not_found', 'too_many', 'chapter_empty', 'bad_site_contract', 'line_out_of_range', 'line_count_mismatch', 'text_too_long', 'site_read_failed']);
           send(isAuth ? 401 : (badCodes.has(code) ? 400 : 500), { ok: false, error: msg, code, ...(isAuth ? { needAuth: true } : {}) });
           return;
@@ -816,16 +1100,15 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
         send(200, { ok: true, ...result });
         return;
       }
-      // 控制台「从站点同步」：置一条同步请求，油猴下次探测（≤5s）看到 pendingAuth 就推一次凭据
-      // withWorkers=true 才会连带站点翻译器清单（端点池区块的「导入翻译器」专用）；
-      // 缺省/其它入口一律只刷 token（否则 401 自愈会把设置页里改过的端点池整表覆盖）。
-      // 多写入方共用 requestAuth：同一窗口内已挂起的 withWorkers 请求不会被这次仅凭据请求降级。
+      // 控制台「从站点同步」：置一条同步请求，油猴下次探测（≤5s）看到 pendingAuth 就推一次凭据。
+      // 只同步 token：端点池只在控制台维护，已停用「从站点导入翻译器」与任务快照同步。
       if (req.method === 'POST' && url.pathname === '/auth/request') {
         let body = {};
-        try { body = await readBody(); } catch { body = {}; }   // 空 body/坏 JSON 按「仅凭据」处理，别 500
-        const record = requestAuth(store, { withWorkers: (body || {}).withWorkers === true, ua: uaSummary(req.headers['user-agent']) });
+        try { body = await readBody(); } catch { body = {}; }   // 空 body/坏 JSON 按普通请求处理，别 500
+        if (body && body.withWorkers === true) log.log('[auth] 已忽略 withWorkers 请求：端点池只由控制台维护');
+        const record = requestAuth(store, { ua: uaSummary(req.headers['user-agent']) });
         log.log(`[auth] 已请求站点页面同步${describeAuthRequest(record)}（等待推送）`);
-        send(200, { ok: true, at: record.at, withWorkers: record.withWorkers });
+        send(200, { ok: true, at: record.at, withWorkers: false });
         return;
       }
       if (req.method === 'GET' && url.pathname === '/auth/status') {
@@ -922,6 +1205,11 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
       }
       if (req.method === 'POST' && url.pathname === '/auth') {
         const body = await readBody();
+        const source = authPushOrigin(req, body.origin, store.bookOrigin({}), extraOrigins());
+        if (source === null) {
+          send(403, { ok: false, error: '凭据来源与站点设置不符，请核对页面和 Daemon 地址' });
+          return;
+        }
         if (body.token) {
           const currentExp = tokenExpiry(store.getConfig('token'));
           const incomingExp = tokenExpiry(body.token);
@@ -934,70 +1222,77 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
             store.setConfig('token', body.token);
           }
         }
-        if (body.origin) store.setConfig('origin', body.origin);
-        // 站点清单为准（连 profile/concurrency 一起），但停用是 daemon 独有的概念，只按 id 沿用
+        // 端点池只由控制台维护：即使旧版油猴仍带 workers 也一律忽略，绝不整表覆盖。
         if (Array.isArray(body.workers)) {
-          const merged = mergeAuthWorkers({
-            incoming: body.workers,
-            existing: store.getConfig('workers'),
-            off: store.getConfig('workerOff'),
-          });
-          store.setConfig('workers', merged.workers);
-          store.setConfig('workerOff', merged.off);
-          applyPool();   // 热更新 + 选择项校验，无需重启
+          log.log('[auth] 已忽略旧版页面推送的翻译器清单（端点池只在控制台维护）');
         }
-        // 同步来源可观测：只记元数据，不记 token；mode 区分手动点按与油猴自动同步
-        const authReq = authReqNow();
-        const prevSync = store.getConfig('lastSync') || {};
-        const workersCount = Array.isArray(body.workers) ? body.workers.length : null;
+        // 同步来源只记入 lastSync。默认站点由 /settings 显式设置。
         store.setConfig('lastSync', {
           at: Date.now(),
-          origin: String(body.origin || ''),
+          origin: source,
           ua: uaSummary(req.headers['user-agent']),
-          workersCount,
-          // 只有真的带了清单的推送才推进 lastWorkersAt：控制台「导入翻译器」按它判断「清单已到」。
-          // 只看 lastSync.at 会被随后插入的仅凭据推送覆盖成 workersCount=null（假阴性）。
-          lastWorkersAt: workersCount == null ? (Number(prevSync.lastWorkersAt) || null) : Date.now(),
-          lastWorkersCount: workersCount == null ? (prevSync.lastWorkersCount == null ? null : prevSync.lastWorkersCount) : workersCount,
           tokenSet: Boolean(body.token),
           mode: body.auto === true ? 'auto' : 'manual',
         });
-        // 「推送已到」≠「请求已满足」：挂起的是「凭据 + 翻译器清单」而这次只带了 token 时，
-        // 保留请求等下一次（TTL 兜底），否则用户的「导入翻译器」会被一次自动同步静默吞掉。
-        if (isAuthRequestSatisfied(authReq, body.workers)) {
-          store.setConfig('authRequest', null);
-        } else {
-          log.log(`[auth] 本次推送未携带翻译器清单，保留 ${describeAuthRequest(authReq)} 请求等待下一次推送`);
-        }
-        log.log('[auth] ' + (Array.isArray(body.workers) ? `凭据 + ${body.workers.length} 个翻译器已更新` : '凭据已更新（未携带翻译器清单）'));
+        store.setConfig('authRequest', null);
+        log.log('[auth] 凭据已更新（端点池与任务队列不由页面同步）');
         send(200, {
           ok: true,
-          workers: Array.isArray(body.workers) ? body.workers.length : undefined,
-          requestPending: Boolean(authReqNow()),
+          requestPending: false,
         });
         return;
       }
-      // 远程模型目录拉取（支持 Magpie / OpenAI / Responses / Anthropic / Gemini；按已存端点继承掩码 key）
+      // 远程模型目录拉取（支持 ChatGPT OAuth / Antigravity ACP / Google Native / Magpie / OpenAI / Responses / Anthropic / Gemini）
       if (req.method === 'POST' && url.pathname === '/models/list') {
         const body = await readBody();
         const saved = body.id ? findWorker(store.getConfig('workers'), body.id) : null;
         const copySrc = (!saved && body.copyKeyFrom) ? findWorker(store.getConfig('workers'), body.copyKeyFrom) : null;
+        const profileId = body.profileId !== undefined
+          ? String(body.profileId || '')
+          : (saved && saved.profile ? saved.profile.id : '');
+        const authType = body.authType !== undefined
+          ? (body.authType === 'oauth' ? 'oauth' : 'api_key')
+          : (saved ? saved.authType : 'api_key');
+
+        if (authType === 'oauth') {
+          try { validateModel({ authType, endpoint: body.endpoint ?? saved?.endpoint, profile: { id: profileId || 'openai-responses' } }); }
+          catch (e) { send(400, { ok: false, error: e.message }); return; }
+          if (!chatgptOAuth) { send(503, { ok: false, error: 'ChatGPT OAuth 服务未装配' }); return; }
+          const started = Date.now();
+          try {
+            const out = await chatgptOAuth.listModels();
+            send(200, { ok: true, models: out.models, count: out.models.length, url: out.url, protocol: P_RESPONSES, latencyMs: Date.now() - started });
+          } catch (e) {
+            send(200, { ok: false, status: Number(e && e.status) || 0, error: (e && e.message) || String(e), url: CHATGPT_OAUTH_BASE_URL + '/models', protocol: P_RESPONSES, latencyMs: Date.now() - started });
+          }
+          return;
+        }
+        if (profileId === 'antigravity-acp') {
+          if (!acpService) { send(503, { ok: false, error: 'Antigravity ACP 服务未装配' }); return; }
+          const started = Date.now();
+          try {
+            const models = await acpService.listModels();
+            send(200, { ok: true, models, count: models.length, url: 'acp://antigravity', protocol: P_ACP, latencyMs: Date.now() - started });
+          } catch (e) {
+            send(200, { ok: false, status: Number(e && e.status) || 0, error: (e && e.message) || String(e), url: 'acp://antigravity', protocol: P_ACP, latencyMs: Date.now() - started });
+          }
+          return;
+        }
+
         const endpoint = String(body.endpoint || (saved && saved.endpoint) || '').trim();
         if (!endpoint || !isHttpUrl(endpoint)) {
           send(400, { ok: false, error: 'API 端点为空或不合法（须为 http:// 或 https://）' });
           return;
         }
-        const profileId = body.profileId !== undefined
-          ? String(body.profileId || '')
-          : (saved && saved.profile ? saved.profile.id : '');
         const protocol = findProfile(profileId).protocol;
         const rawKey = body.key !== undefined ? String(body.key || '') : '';
         const needInherit = rawKey === '' || rawKey.includes('…');
-        const effectiveKey = !needInherit
+        const inheritedKey = !needInherit
           ? rawKey
           : ((saved && saved.key)
             ? saved.key
             : ((copySrc && copySrc.key) ? copySrc.key : (body.useMagpieSavedKey === true ? (magpieConfig().key || MAGPIE_DEFAULT_KEY) : '')));
+        const effectiveKey = parseApiKeys(inheritedKey)[0] || '';
         const targetUrl = modelsListUrl(endpoint, protocol);
         const headers = headersFor(
           protocol,
@@ -1047,10 +1342,15 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
         let w = null;
         if (body.worker && typeof body.worker === 'object') {
           const raw = { ...body.worker };
-          if ((!raw.key || String(raw.key).includes('…')) && body.id) {
-            const saved = findWorker(store.getConfig('workers'), body.id);
-            if (saved && saved.key) raw.key = saved.key;
-            if (!raw.id && saved) raw.id = saved.id;
+          const saved = body.id ? findWorker(store.getConfig('workers'), body.id) : null;
+          if (saved) {
+            if (!raw.id) raw.id = saved.id;
+            if (!raw.key || String(raw.key).includes('…')) raw.key = saved.key;
+            if (!raw.authType) raw.authType = saved.authType;
+            if (!raw.threshold) raw.threshold = saved.threshold;
+            if (!raw.generation) raw.generation = saved.generation;
+            if (!raw.request) raw.request = saved.request;
+            if (!raw.agent) raw.agent = saved.agent;
           }
           if ((!raw.key || String(raw.key).includes('…')) && raw.copyKeyFrom) {
             const src = findWorker(store.getConfig('workers'), raw.copyKeyFrom);
@@ -1067,6 +1367,8 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
           send(404, { ok: false, error: body.worker && typeof body.worker === 'object' ? '端点不合法（缺少 API 端点）' : '翻译器不存在' });
           return;
         }
+        try { validateModel(w); }
+        catch (e) { send(400, { ok: false, error: e.message }); return; }
         const pool = poolSnapshot();
         const inPool = poolEnabled(pool.workers, pool.off).some((x) => x.id === w.id);
         const target = (inPool && scheduler) || agentScheduler || scheduler;
@@ -1085,10 +1387,10 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
         return;
       }
       // ---- 移植的串行 GPT 工作区（站点快照单向同步 + daemon 持久队列）----
-      const fullWorkspaceState = () => {
+      const fullWorkspaceState = (wsOptions) => {
         const llmNow = llmConfig();
         return {
-          ...workspaceRunner.state(),
+          ...workspaceRunner.state(wsOptions),
           pool: poolForWorkspace(),
           selection: currentSelection(),
           auth: authSession ? authSession.status() : null,
@@ -1101,38 +1403,28 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
       };
       if (req.method === 'GET' && url.pathname === '/workspace') {
         if (!workspaceRunner) { send(503, { ok: false, error: '工作区运行器未装配' }); return; }
-        send(200, { ok: true, ...fullWorkspaceState() });
+        // 查询参数：logs=active（默认，仅运行中通道当前任务带日志）| tail（所有行带最近 120 条）| none；
+        // compact=1 省略站点快照镜像/写回统计（控制台轮询用，显著减小响应与 CPU）。
+        const wsOptions = {};
+        const logsParam = url.searchParams.get('logs');
+        if (logsParam != null && logsParam !== '') wsOptions.logs = logsParam;
+        const compactParam = url.searchParams.get('compact');
+        if (compactParam === '1' || compactParam === 'true') wsOptions.compact = true;
+        else if (compactParam === '0' || compactParam === 'false') wsOptions.compact = false;
+        send(200, { ok: true, ...fullWorkspaceState(wsOptions) });
         return;
       }
       if (req.method === 'POST' && url.pathname === '/workspace/snapshot') {
-        if (!workspaceRunner) { send(503, { ok: false, error: '工作区运行器未装配' }); return; }
-        const declared = Number(req.headers['content-length'] || 0);
-        if (declared > 2 * 1024 * 1024) { send(413, { ok: false, error: '快照过大' }); return; }
-        const body = await readBody();
-        try {
-          const result = workspaceRunner.importSnapshot(body, {
-            origin: body.origin || req.headers.origin || '',
-            page: body.page || '',
-          });
-          send(200, { ok: true, ...result });
-        } catch (err) {
-          send(400, { ok: false, error: (err && err.message) || String(err) });
-        }
+        // 任务条目同步已停用：站点页面只允许「加入 Daemon 队列」直投，不再镜像 workspace-gpt。
+        // 返回 200 让旧版油猴更新本地指纹后不再反复重试；数据一律丢弃。
+        await readBody().catch(() => ({}));
+        send(200, { ok: true, disabled: true, imported: 0, revived: 0 });
         return;
       }
       if (req.method === 'POST' && url.pathname === '/workspace/request') {
-        if (!workspaceRunner) { send(503, { ok: false, error: '工作区运行器未装配' }); return; }
-        const body = await readBody();
-        const mode = String((body && body.mode) || '').trim();
-        if (mode && !['additive', 'doneSync'].includes(mode)) {
-          send(400, { ok: false, error: `未知同步模式：${mode}（可选 additive=补抓新任务 / doneSync=完成同步·双向）` });
-          return;
-        }
-        const at = workspaceRunner.requestSync(mode);
-        log.log(mode === 'additive' ? '[workspace] 已请求站点页面强推快照（补抓模式：只补队列里没有的任务）'
-          : mode === 'doneSync' ? '[workspace] 已请求站点页面强推快照（完成同步：拉回站点已完成 + 重发完成写回）'
-            : '[workspace] 已请求站点页面强推一次工作区快照');
-        send(200, { ok: true, at, mode });
+        // 站点强推快照已停用：保留路由只为给旧版页面一个明确应答，不再置 pendingWorkspace。
+        await readBody().catch(() => ({}));
+        send(200, { ok: true, disabled: true, at: 0, mode: '' });
         return;
       }
       if (req.method === 'POST' && url.pathname === '/workspace/config') {
@@ -1290,8 +1582,7 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
           else if (action === 'move-bottom') result = workspaceRunner.moveBottom(task);
           else if (action === 'move-up') result = workspaceRunner.moveUp(task);
           else if (action === 'move-down') result = workspaceRunner.moveDown(task);
-          else if (action === 'ops-retry') result = { retried: workspaceRunner.retryOps() };
-          else if (action === 'reimport') result = workspaceRunner.reimport();
+          else if (action === 'ops-retry' || action === 'reimport') { send(200, { ok: true, disabled: true }); return; }
           else if (action === 'add') result = workspaceRunner.addTasks(body.tasks !== undefined ? body.tasks : body.task, { top: body.top === true, source: String(body.source || 'api') });
           else if (action === 'clear-lock') result = workspaceRunner.clearLock(task, { force: body.force === true });
           else if (action === 'clear-dead-locks') result = workspaceRunner.clearDeadLocks();
@@ -1321,6 +1612,36 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
         send(200, { ok: true, ...got });
         return;
       }
+      // ---- 前端（控制台页）日志：DevTools + 落盘 daemon/logs/ui（诊断 agent 轨迹 / 前端性能问题） ----
+      if (req.method === 'POST' && url.pathname === '/ui-log') {
+        const body = await readBody();
+        if (body && body.action === 'clear') { send(200, { ok: true, cleared: store.clearUiLogs() }); return; }
+        const entries = Array.isArray(body && body.entries) ? body.entries : [];
+        if (entries.length === 0) { send(400, { ok: false, error: 'entries 为空' }); return; }
+        send(200, { ok: true, count: store.appendUiLogs(entries) });
+        return;
+      }
+      if (req.method === 'GET' && url.pathname === '/ui-log') {
+        if (url.searchParams.get('list') === '1') {
+          send(200, { ok: true, dir: store.uiLogDir, files: store.uiLogFiles() });
+          return;
+        }
+        if (url.searchParams.get('download') === '1') {
+          const got = store.readUiLogText(url.searchParams.get('file') || '');
+          if (!got) { send(404, { ok: false, error: '没有日志文件' }); return; }
+          res.writeHead(200, {
+            ...cors,
+            'content-type': 'application/x-ndjson; charset=utf-8',
+            'content-disposition': 'attachment; filename="' + got.file + '"',
+            'cache-control': 'no-store',
+          });
+          res.end(got.text);
+          return;
+        }
+        const limit = Math.min(2000, Math.max(1, Number(url.searchParams.get('limit')) || 200));
+        send(200, { ok: true, ...store.readUiLogs({ file: url.searchParams.get('file') || '', limit }) });
+        return;
+      }
       // ---- 工作区预览（只读章节目录 / 站点双语+草稿预览 / 单章非写入试译，绝不拿书锁/绝不写站点） ----
       if (req.method === 'GET' && url.pathname === '/workspace/chapters') {
         if (!makeClient) { send(500, { ok: false, error: 'makeClient 未装配' }); return; }
@@ -1336,7 +1657,7 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
           catalog = await makeClient(book).getChapterCatalog(book, translator);
         } catch (e) {
           const isAuth = isAuthError(e);
-          if (isAuth) { try { requestAuth(store, { withWorkers: false, ua: 'daemon/preview' }); } catch { } }
+          if (isAuth) { try { requestAuth(store, { ua: 'daemon/preview' }); } catch { } }
           send(isAuth ? 401 : 400, { ok: false, error: (e && e.message) || String(e), needAuth: isAuth });
           return;
         }
@@ -1425,7 +1746,7 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
             } catch (e) {
               siteError = (e && e.message) || String(e);
               needAuth = isAuthError(e, siteError);
-              if (needAuth) { try { requestAuth(store, { withWorkers: false, ua: 'daemon/preview' }); } catch { } }
+              if (needAuth) { try { requestAuth(store, { ua: 'daemon/preview' }); } catch { } }
               if (mode === 'site' || !draft) {
                 send(needAuth ? 401 : 400, { ok: false, error: siteError, needAuth, bookKey: book.key, chapterId, volumeId, chapterKey });
                 return;
@@ -1474,6 +1795,7 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
             volumeId,
             translatorId: String(body.translator || 'gpt'),
             maxSegments: body.maxSegments,
+            startSegment: body.startSegment,
             workerId,
             workerIds,
             segmentMode: body.segmentMode === 'gpt' ? 'gpt' : 'sakura',
@@ -1492,27 +1814,19 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
         return;
       }
       if (req.method === 'POST' && url.pathname === '/workspace/ops/claim') {
-        if (!workspaceRunner) { send(503, { ok: false, error: '工作区运行器未装配' }); return; }
-        const body = await readBody();
-        const claimId = String(body.claimId || crypto.randomUUID());
-        const ops = workspaceRunner.claimOps(claimId, body.limit);
-        send(200, { ok: true, claimId, ops });
+        // 站点写回已停用：旧版油猴来取也永远拿空列表，避免把 daemon 队列操作写进 workspace-gpt。
+        await readBody().catch(() => ({}));
+        send(200, { ok: true, disabled: true, claimId: '', ops: [] });
         return;
       }
       if (req.method === 'POST' && url.pathname === '/workspace/ops/ack') {
-        if (!workspaceRunner) { send(503, { ok: false, error: '工作区运行器未装配' }); return; }
-        const body = await readBody();
-        const claimId = String(body.claimId || '');
-        if (!claimId) { send(400, { ok: false, error: '缺少 claimId' }); return; }
-        const result = workspaceRunner.ackOps(claimId, body.results);
-        send(200, { ok: true, ...result, ops: workspaceRunner.opsStatus() });
+        await readBody().catch(() => ({}));
+        send(200, { ok: true, disabled: true });
         return;
       }
       if (req.method === 'POST' && url.pathname === '/workspace/ops/retry') {
-        if (!workspaceRunner) { send(503, { ok: false, error: '工作区运行器未装配' }); return; }
-        await readBody();
-        const retried = workspaceRunner.retryOps();
-        send(200, { ok: true, retried, ops: workspaceRunner.opsStatus() });
+        await readBody().catch(() => ({}));
+        send(200, { ok: true, disabled: true, retried: 0 });
         return;
       }
       if (req.method === 'POST' && url.pathname === '/run') {
@@ -1878,7 +2192,7 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
           questionDefaultFirst: live.questionDefaultFirst !== undefined ? live.questionDefaultFirst === true : cfg.questionDefaultFirst !== false,
           decisionTimeoutMs: Math.max(5000, Number(live.decisionTimeoutMs) || Number(cfg.decisionTimeoutMs) || 300000),
           tools: agentLoop ? [...agentLoop.registry.keys()] : [],
-          sessions: store.listAgentSessions(100).map((x) => ({ id: x.id, bookKey: x.bookKey, title: x.title, state: x.state, updatedAt: x.updatedAt, running: agentLoop ? agentLoop.running(x.id) : false })),
+          sessions: agentSessions(),
         });
         return;
       }
@@ -1888,6 +2202,7 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
         const next = { ...cfg };
         if (body.approvalMode === 'auto' || body.approvalMode === 'manual') next.approvalMode = body.approvalMode;
         store.setConfig('agent', next);
+        agentLoop?.setOptions({ approvalMode: next.approvalMode });
         send(200, { ok: true, approvalMode: next.approvalMode || 'manual' });
         return;
       }
@@ -2033,12 +2348,18 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
         return;
       }
       if (req.method === 'GET' && url.pathname === '/agent/sessions') {
-        send(200, { ok: true, sessions: store.listAgentSessions(100).map((x) => ({ id: x.id, bookKey: x.bookKey, title: x.title, state: x.state, updatedAt: x.updatedAt, running: agentLoop ? agentLoop.running(x.id) : false })) });
+        send(200, { ok: true, sessions: agentSessions() });
         return;
       }
       if (req.method === 'POST' && url.pathname === '/agent/session') {
         const body = await readBody();
-        const sid = store.createAgentSession({ bookKey: String(body.bookKey || ''), title: String(body.title || 'agent').slice(0, 60) });
+        // autoTitle=true（或没给标题）表示标题只是占位，首轮结束后由 Agent 自动生成短标题
+        const autoTitle = body.autoTitle === true || body.autoTitle === 1 || !body.title;
+        const sid = store.createAgentSession({
+          bookKey: String(body.bookKey || ''),
+          title: String(body.title || 'agent').slice(0, 60),
+          titleAuto: autoTitle ? 1 : 0,
+        });
         send(200, { ok: true, sessionId: sid });
         return;
       }
@@ -2049,7 +2370,8 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
         if (!sid || !store.getAgentSession(sid)) { send(404, { ok: false, error: '会话不存在' }); return; }
         const title = String(body.title == null ? '' : body.title).trim().slice(0, 60);
         if (title === '') { send(400, { ok: false, error: '标题不能为空' }); return; }
-        store.touchAgentSession(sid, { title });
+        // 用户手动命名 → 关掉自动标题，避免下次跑完被模型覆盖
+        store.touchAgentSession(sid, { title, titleAuto: 0 });
         send(200, { ok: true, title });
         return;
       }
@@ -2062,6 +2384,7 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
         const pending = store.getPendingAgentDecision(sid);
         if (pending) store.resolveAgentDecision(pending.id, 'rejected', { via: 'session_delete' });
         if (agentEvents && agentEvents.forget) agentEvents.forget(sid);
+        agentRetryStates.delete(sid);
         store.deleteAgentSession(sid);
         log.log(`[agent] 已删除会话 ${sid.slice(0, 8)}`);
         send(200, { ok: true });
@@ -2075,10 +2398,35 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
           ok: true,
           session: { id: session.id, bookKey: session.bookKey, title: session.title, state: session.state, personality: session.personality || '', summaryUpTo: session.summaryUpTo, updatedAt: session.updatedAt },
           running: agentLoop ? agentLoop.running(sessionId) : false,
+          queuedMessages: store.listQueuedAgentMessages(sessionId),
           messages: store.listAgentMessages(sessionId).map((m) => ({ seq: m.seq, role: m.role, content: m.content, toolCalls: m.toolCalls, toolCallId: m.toolCallId, name: m.name, at: m.at, usage: m.usage })),
           pendingDecision: store.getPendingAgentDecision(sessionId),
+          // 自动重发等待（仅内存；无等待时为 null）
+          retry: agentRetryStates.get(sessionId) || null,
           usage: store.agentSessionUsage(sessionId),
           revision: agentEvents ? agentEvents.revision(sessionId) : 0,
+        });
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/agent/compact') {
+        if (!agentLoop) { send(400, { ok: false, error: 'agent 未装配' }); return; }
+        const body = await readBody();
+        const sid = String(body.session || '');
+        if (!store.getAgentSession(sid)) { send(404, { ok: false, error: '会话不存在' }); return; }
+        if (agentLoop.running(sid)) { send(409, { ok: false, error: '该会话正在跑一轮（结束后再压缩）' }); return; }
+        // 强制压缩：跳过 token 阈值，但仍保留最近消息且只切在已结束轮次边界。
+        // 失败用 reason 区分（too_few / no_turn_boundary / budget / summary_failed），供控制台给出可操作提示。
+        const result = await agentLoop.session.maybeCompact(sid, { force: true });
+        if (result.compacted) {
+          agentEvents?.publish(sid, { type: 'compacted', summarized: result.summarized, upToSeq: result.upToSeq });
+          log.log(`[agent] 手动压缩会话 ${sid.slice(0, 8)}：合并 ${result.summarized} 条到 seq ${result.upToSeq}`);
+        }
+        send(200, {
+          ok: true,
+          compacted: !!result.compacted,
+          reason: result.reason || '',
+          summarized: result.summarized || 0,
+          upToSeq: result.upToSeq || 0,
         });
         return;
       }
@@ -2088,20 +2436,38 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
         const text = String(body.message || '').trim();
         if (text === '') { send(400, { ok: false, error: '缺少 message' }); return; }
         let sessionId = String(body.session || '');
-        if (!sessionId) sessionId = store.createAgentSession({ bookKey: String(body.bookKey || ''), title: text.slice(0, 40) });
+        if (!sessionId) sessionId = store.createAgentSession({ bookKey: String(body.bookKey || ''), title: text.slice(0, 40), titleAuto: 1 });
         if (!store.getAgentSession(sessionId)) { send(404, { ok: false, error: '会话不存在' }); return; }
-        if (agentLoop.running(sessionId)) { send(409, { ok: false, error: '该会话上一轮还在进行（可先停止）' }); return; }
         const m = agentMentions(text);
         if (m.error) { send(400, { ok: false, error: m.error, knownSkills: m.knownSkills }); return; }
-        const pinnedSkills = m.skills;
-        const onEvent = (ev) => { if (agentEvents) agentEvents.publish(sessionId, ev); };
-        agentLoop.runTurn(sessionId, text, {
-          onEvent,
-          approvalMode: body.approvalMode === 'auto' || body.approvalMode === 'manual' ? body.approvalMode : undefined,
-          pinnedSkills,
-        }).then((result) => onEvent({ type: 'turn_end', ok: result.ok, error: result.error || '', steps: result.steps || 0 }))
-          .catch((e) => onEvent({ type: 'turn_end', ok: false, error: String((e && e.message) || e) }));
-        send(202, { ok: true, accepted: true, sessionId });
+        const options = { approvalMode: approvalFor(body), pinnedSkills: m.skills };
+        if (agentLoop.running(sessionId) || store.nextQueuedAgentMessage(sessionId)) {
+          const queueId = store.queueAgentMessage(sessionId, text, options);
+          agentEvents?.publish(sessionId, { type: 'queue_changed' });
+          send(202, { ok: true, accepted: true, sessionId, queued: true, queueId });
+          return;
+        }
+        runAgentTurns(sessionId, { message: text, ...options });
+        send(202, { ok: true, accepted: true, sessionId, queued: false });
+        return;
+      }
+      if (req.method === 'POST' && ['/agent/queue/cancel', '/agent/queue/resume'].includes(url.pathname)) {
+        if (!agentLoop) { send(400, { ok: false, error: 'agent 未装配' }); return; }
+        const body = await readBody();
+        const sid = String(body.session || '');
+        const id = Number(body.id);
+        if (!store.getAgentSession(sid)) { send(404, { ok: false, error: '会话不存在' }); return; }
+        if (!Number.isSafeInteger(id) || id <= 0) { send(400, { ok: false, error: '请指定待发送消息' }); return; }
+        if (url.pathname === '/agent/queue/cancel') {
+          if (!store.cancelQueuedAgentMessage(sid, id)) { send(409, { ok: false, error: '这条消息已发送或已取消' }); return; }
+          agentEvents?.publish(sid, { type: 'queue_changed' });
+          send(200, { ok: true });
+          return;
+        }
+        const head = store.nextQueuedAgentMessage(sid);
+        if (agentLoop.running(sid) || head?.queuedId !== id) { send(409, { ok: false, error: '待发送队列已变化，请核对后再继续' }); return; }
+        runAgentTurns(sid, head);
+        send(202, { ok: true, accepted: true, sessionId: sid });
         return;
       }
       // 重新生成：回退到最后一条用户消息处截断，删掉该轮全部消息后以原文重跑（不落重复的用户消息）
@@ -2111,6 +2477,7 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
         const sid = String(body.session || '');
         if (!store.getAgentSession(sid)) { send(404, { ok: false, error: '会话不存在' }); return; }
         if (agentLoop.running(sid)) { send(409, { ok: false, error: '该会话上一轮还在进行（可先停止）' }); return; }
+        if (store.nextQueuedAgentMessage(sid)) { send(409, { ok: false, error: '请先发送或取消待发送消息' }); return; }
         const rows = store.listAgentMessages(sid);
         let anchor = -1;
         for (let i = rows.length - 1; i >= 0; i -= 1) { if (rows[i].role === 'user') { anchor = i; break; } }
@@ -2122,15 +2489,7 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
         if (m.error) { send(400, { ok: false, error: m.error, knownSkills: m.knownSkills }); return; }
         resetSummaryIfBeyond(store, sid, fromSeq);
         const dropped = store.deleteAgentMessagesFrom(sid, fromSeq);
-        const onEvent = (ev) => { if (agentEvents) agentEvents.publish(sid, ev); };
-        agentLoop.runTurn(sid, text, {
-          onEvent,
-          appendUserMessage: false,
-          pinnedSkills: m.skills,
-          approvalMode: body.approvalMode === 'auto' || body.approvalMode === 'manual' ? body.approvalMode : undefined,
-        })
-          .then((result) => onEvent({ type: 'turn_end', ok: result.ok, error: result.error || '', steps: result.steps || 0 }))
-          .catch((e) => onEvent({ type: 'turn_end', ok: false, error: String((e && e.message) || e) }));
+        runAgentTurns(sid, { message: text, appendUserMessage: false, pinnedSkills: m.skills, approvalMode: approvalFor(body) });
         log.log(`[agent] 重新生成：丢弃 seq ≥ ${fromSeq} 的 ${dropped} 条消息`);
         send(202, { ok: true, accepted: true, sessionId: sid, dropped });
         return;
@@ -2142,6 +2501,7 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
         const sid = String(body.session || '');
         if (!store.getAgentSession(sid)) { send(404, { ok: false, error: '会话不存在' }); return; }
         if (agentLoop.running(sid)) { send(409, { ok: false, error: '该会话上一轮还在进行（可先停止）' }); return; }
+        if (store.nextQueuedAgentMessage(sid)) { send(409, { ok: false, error: '请先发送或取消待发送消息' }); return; }
         const text = String(body.message == null ? '' : body.message).trim();
         if (text === '') { send(400, { ok: false, error: '缺少 message' }); return; }
         const seq = Number(body.seq);
@@ -2153,13 +2513,7 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
         if (m.error) { send(400, { ok: false, error: m.error, knownSkills: m.knownSkills }); return; }
         resetSummaryIfBeyond(store, sid, seq);
         const dropped = store.deleteAgentMessagesFrom(sid, seq);
-        const onEvent = (ev) => { if (agentEvents) agentEvents.publish(sid, ev); };
-        agentLoop.runTurn(sid, text, {
-          onEvent,
-          pinnedSkills: m.skills,
-          approvalMode: body.approvalMode === 'auto' || body.approvalMode === 'manual' ? body.approvalMode : undefined,
-        }).then((result) => onEvent({ type: 'turn_end', ok: result.ok, error: result.error || '', steps: result.steps || 0 }))
-          .catch((e) => onEvent({ type: 'turn_end', ok: false, error: String((e && e.message) || e) }));
+        runAgentTurns(sid, { message: text, pinnedSkills: m.skills, approvalMode: approvalFor(body) });
         log.log(`[agent] 编辑重发：seq ${seq} 起丢弃 ${dropped} 条消息`);
         send(202, { ok: true, accepted: true, sessionId: sid, dropped });
         return;
@@ -2167,6 +2521,10 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
       if (req.method === 'POST' && url.pathname === '/agent/decision') {
         if (!agentLoop) { send(400, { ok: false, error: 'agent 未装配' }); return; }
         const body = await readBody();
+        const payload = store.getAgentDecision(body.id)?.payload;
+        if (payload?.tool === 'delegate_review' && (!loopbackOrigin(origin) || (body.status === 'allowed' && payload.args.actions.includes('apply')))) {
+          send(403, { ok: false, error: '请从本机控制台审校页授权本批应用' }); return;
+        }
         const okDecision = agentLoop.resolveDecision(body.id, String(body.status || 'rejected'), body.resolution || null);
         send(okDecision ? 200 : 404, okDecision ? { ok: true } : { ok: false, error: '决定不存在或已处理' });
         return;
@@ -2174,7 +2532,9 @@ export function startServer({ store, pipeline, glossaryPipeline, checkPipeline, 
       if (req.method === 'POST' && url.pathname === '/agent/stop') {
         if (!agentLoop) { send(400, { ok: false, error: 'agent 未装配' }); return; }
         const body = await readBody();
-        send(200, { ok: true, stopped: agentLoop.stop(String(body.session || '')) });
+        const sid = String(body.session || '');
+        const matches = !body.batchId || reviewRunning(sid, body.batchId);
+        send(200, { ok: true, stopped: matches && agentLoop.stop(sid) });
         return;
       }
       if (req.method === 'GET' && url.pathname === '/agent/events') {

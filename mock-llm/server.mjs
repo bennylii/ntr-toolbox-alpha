@@ -147,13 +147,18 @@ function buildJsonline(terms, opts) {
 // ---------------- 故障注入 ----------------
 
 const scriptCounters = new Map(); // key -> index
+const freshStats = () => ({
+  requests: 0, byMode: {}, keys: {}, entries: 0, inflightNow: 0, maxInflight: 0,
+  jobsNow: 0, maxJobs: 0, busyRejects: 0, startedAt: Date.now(),
+});
+let currentStats = freshStats();
 
 function decideFault(url, headers) {
   const q = url.searchParams;
   if (q.get('reset') === '1') {
     scriptCounters.clear();
     glossaryStore.clear();
-    stats = { requests: 0, byMode: {}, keys: {}, entries: 0, inflightNow: 0, maxInflight: 0, jobsNow: 0, maxJobs: 0, busyRejects: 0, startedAt: Date.now() };
+    currentStats = freshStats();
     return { mode: 'ok' };
   }
 
@@ -187,7 +192,6 @@ function decideFault(url, headers) {
 
 // ---------------- HTTP ----------------
 
-let stats = { requests: 0, byMode: {}, keys: {}, entries: 0, inflightNow: 0, maxInflight: 0, jobsNow: 0, maxJobs: 0, busyRejects: 0, startedAt: Date.now() };
 // PUT 过的术语表按书路径持久（GET DTO 回读；仅 mock，进程内）
 const glossaryStore = new Map();
 
@@ -266,7 +270,7 @@ const server = http.createServer(async (req, res) => {
 
   if (url.pathname === '/__stats') {
     res.writeHead(200, { ...cors, 'content-type': 'application/json' });
-    res.end(JSON.stringify(stats, null, 2));
+    res.end(JSON.stringify(currentStats, null, 2));
     return;
   }
 
@@ -291,7 +295,7 @@ const server = http.createServer(async (req, res) => {
     for await (const c of req) chunks.push(c);
     let body = {};
     try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'); } catch { /* ignore */ }
-    stats.lastGlossaryPut = { path: url.pathname, body };
+    currentStats.lastGlossaryPut = { path: url.pathname, body };
     const storeKey = url.pathname.replace(/\/glossary$/, '');
     // 与真实站点一致：内容没变时主动 400（web「修改为空」/文库「术语表没有改变」）
     const prev = glossaryStore.get(storeKey);
@@ -356,7 +360,7 @@ const server = http.createServer(async (req, res) => {
       const chapterId = url.pathname.slice(url.pathname.lastIndexOf('/') + 1);
       state.set(chapterId, body.glossaryId || TRANS_GLOSSARY_ID);
       if (Array.isArray(body.paragraphsZh)) uploadsOf(novelId).set(chapterId, body.paragraphsZh.map((p) => String(p == null ? '' : p)));
-      stats.lastChapterUpload = {
+      currentStats.lastChapterUpload = {
         path: url.pathname,
         chapterId,
         glossaryId: body.glossaryId,
@@ -620,6 +624,8 @@ const server = http.createServer(async (req, res) => {
   }
 
   const { mode } = decideFault(url, headers);
+  // reset 会切换统计对象。慢请求、断开回调和槽位计时器始终记到接收请求时的那一轮。
+  const stats = currentStats;
   const slow = Number(url.searchParams.get('slow') || 0) || GLOBAL_SLOW_MS;
   const jitter = Number(url.searchParams.get('jitter') || 0) || GLOBAL_SLOW_JITTER;
   // 有效任务时长 = slow ± jitter（确定性伪随机），模拟时长波动的上游
@@ -635,8 +641,10 @@ const server = http.createServer(async (req, res) => {
   const authKey = String(headers.authorization || headers['x-api-key'] || '').replace(/^Bearer\s+/i, '') || '(none)';
   stats.keys = stats.keys || {};
   stats.keys[authKey] = (stats.keys[authKey] || 0) + 1;
-  // 供测试断言请求体形状（例如「输出上限」不发送时不带 max_tokens）与协议分流
-  stats.lastSystem = String(((body.messages || []).find((m) => m.role === 'system') || {}).content || '').slice(0, 2000);
+  // 供测试断言请求体形状（例如「输出上限」不发送时不带 max_tokens）与协议分流。
+  // 助手自动标题是每会话一次的后台请求：不覆盖 lastSystem，否则 e2e 读到的会是标题系统提示。
+  const systemText = String(((body.messages || []).find((m) => m.role === 'system') || {}).content || '');
+  if (!systemText.includes('会话标题生成器')) stats.lastSystem = systemText.slice(0, 2000);
   stats.lastProtocol = protocol;
   stats.lastBody = {
     model: body.model,

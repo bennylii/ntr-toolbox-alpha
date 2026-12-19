@@ -24,7 +24,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const imp = (name) => import(pathToFileURL(path.join(here, name)).href);
-const { Store } = await imp('store.mjs');
+const { Store, WORKSPACE_LOG_RETENTION_MS } = await imp('store.mjs');
 const { loadEngine, repoRoot } = await imp('engine.mjs');
 const { SiteClient } = await imp('site-client.mjs');
 const { TranslationPipeline } = await imp('translate-pipeline.mjs');
@@ -32,7 +32,10 @@ const { GlossaryPipeline } = await imp('glossary-pipeline.mjs');
 const { CheckPipeline, samplesToTsv } = await imp('check-pipeline.mjs');
 const { parseLgGlossary, planImport, applyImport, toLgGlossary } = await imp('glossary-io.mjs');
 const { parseBookUrl } = await imp('book-url.mjs');
-const { migratePool, poolEnabled, resolveSelections, poolSummary, resolveWorkerId } = await imp('worker-pool.mjs');
+const { migratePool, poolEnabled, resolveSelections, poolSummary, resolveWorkerId, findWorker } = await imp('worker-pool.mjs');
+const { createChatGptOAuth } = await imp('chatgpt-oauth.mjs');
+const { createAcpService } = await imp('acp-service.mjs');
+const { VERSION } = await imp('version.mjs');
 const { acquireInstanceLock } = await imp('instance-lock.mjs');
 const { collectChapters, buildSourceExport, manifestOf, splitResultLines, verifyImport, alignLgResult, exportBookSource, applyImportReport, createLgImportRunner, createLgReadbackRunner, readImportState } = await imp('lg-align.mjs');
 const { createAgentLlm } = await imp('agent-llm.mjs');
@@ -55,7 +58,9 @@ const { LlmScheduler } = await imp('scheduler.mjs');
 const { createProxyFetch, normalizeProxyConfig } = await imp('proxy.mjs');
 const { startServer } = await imp('server.mjs');
 
-const RSS_LIMIT_MB = 500;
+// 翻译工作区单 job 可能长时间累积段缓存/日志；500MB 会在正常大书上误触发提前停止。
+const TRANSLATE_RSS_LIMIT_MB = 2048;
+const GLOSSARY_RSS_LIMIT_MB = 500;
 const log = {
   log: (...a) => console.log(new Date().toISOString().slice(11, 19), ...a),
   error: (...a) => console.error(new Date().toISOString().slice(11, 19), ...a),
@@ -82,6 +87,7 @@ if (command === 'serve') {
   }
 }
 const store = new Store(DB_PATH);
+if (store.logMigrationWarning) log.log(`[logs] ${store.logMigrationWarning}`);
 if (serveLock) {
   process.on('exit', () => {
     try { serveLock.release(); } catch { /* 退出清理不能抛 */ }
@@ -128,6 +134,18 @@ const getWorkers = () => poolEnabled(store.getConfig('workers'), store.getConfig
 const getProxy = () => store.getConfig('proxy');
 const proxyFetch = createProxyFetch({ getProxy, log: (m) => log.log(m) });
 
+// ChatGPT OAuth 凭据服务 + Antigravity ACP 本机 CLI 服务
+const chatgptOAuth = createChatGptOAuth({ store, fetchImpl: proxyFetch, log });
+const acpService = createAcpService({
+  rootDir: path.join(path.dirname(DB_PATH), '.acp-runtime'),
+  getProxyUrl: () => {
+    const px = normalizeProxyConfig(getProxy());
+    return (px.enabled && px.url) ? px.url : '';
+  },
+  version: VERSION,
+  log,
+});
+
 // 站点账号自动续期（用户名密码 → auth refresh cookie）；access token 仍走 config.token
 const authSession = createAuthSession({ store, fetchImpl: proxyFetch, log });
 // addon 抓取通道 + 附属项目现成爬虫（外部模块可选加载）
@@ -135,7 +153,7 @@ const browserBridge = new BrowserBridge({ log });
 const crawlerService = createCrawlerService({ store, proxyFetch, browserBridge, log, repoRoot });
 
 function makeClient(book) {
-  const origin = book.origin || store.getConfig('origin') || 'https://n.novelia.cc';
+  const origin = store.bookOrigin(book);
   const siteCfg = store.getConfig('site') || {};
   const retries = Number.isFinite(Number(siteCfg.retries)) ? Math.max(0, Math.min(8, Math.floor(Number(siteCfg.retries)))) : 3;
   return new SiteClient({
@@ -165,6 +183,7 @@ const llmConfig = store.getConfig('llm') || {};
 const scheduler = new LlmScheduler({
   engine, store, log,
   fetchImpl: proxyFetch,
+  chatgptOAuth, acpService,
   options: {
     maxInFlight: Math.max(0, pickNum(flags['max-in-flight'], llmConfig.maxInFlight, 1)),   // 0 = 自动伸缩
     rpm: pickNum(flags.rpm, llmConfig.rpm, 0),
@@ -181,6 +200,7 @@ const agentLlmCfg = agentCfg0.llm || {};
 const agentScheduler = new LlmScheduler({
   engine, store, log,
   fetchImpl: proxyFetch,
+  chatgptOAuth, acpService,
   options: {
     maxInFlight: Math.max(0, pickNum(undefined, agentLlmCfg.maxInFlight, 1)),   // 0 = 自动伸缩
     rpm: pickNum(undefined, agentLlmCfg.rpm, 0),
@@ -204,7 +224,7 @@ const pipeline = new TranslationPipeline({
     // 相邻段上下文行数：不给旗标则留 undefined → 由 config.translate 决定（控制台保存即生效）
     contextBefore: pickNum(flags['context-before'], undefined, undefined),
     contextAfter: pickNum(flags['context-after'], undefined, undefined),
-    rssLimitMB: RSS_LIMIT_MB,
+    rssLimitMB: TRANSLATE_RSS_LIMIT_MB,
   },
 });
 
@@ -218,13 +238,17 @@ const glossaryPipeline = new GlossaryPipeline({
     concurrency: Math.max(1, Number(flags.concurrency) || 2),
     verify: flags['no-verify'] !== true,
     maxRequests: Number(flags['max-requests']) || 0,
-    rssLimitMB: RSS_LIMIT_MB,
+    rssLimitMB: GLOSSARY_RSS_LIMIT_MB,
   },
 });
 
 const checkPipeline = new CheckPipeline({ store, engine, makeClient, log });
 
 // 移植的串行 GPT 工作区（站点快照只读同步；daemon 持久队列；不自动开跑）
+if (serveLock) {
+  const retired = store.retireWorkspaceOps();
+  if (retired) log.log(`[workspace] 已退役 ${retired} 条历史写回操作`);
+}
 const workspaceRunner = createWorkspaceRunner({ store, pipeline, crawler: crawlerService, log });
 
 // Agent（助手池 = agentScheduler；与翻译池互不抢并发门）
@@ -255,22 +279,13 @@ const agentLlm = createAgentLlm({
   ),
 });
 const agentEvents = createAgentEvents();
-const agentApprovalDefault = flags.auto === true
-  ? 'auto'
-  : ((store.getConfig('agent') || {}).approvalMode === 'auto' ? 'auto' : 'manual');
 const agentLoop = createAgentLoop({
   store,
   chat: agentLlm.chat,
-  takeUsage: agentLlm.takeUsage,
   tools: [...readTools, ...createWriteTools(), ...createLgTools(), ...createWorkspaceTools(), doingTool, askUserTool],
   log,
   options: {
-    approvalMode: agentApprovalDefault,
     bookKey: typeof flags.book === 'string' ? flags.book : '',
-    // 追问超时策略（设置页「助手参数」保存后经 /settings → setOptions 热更新）
-    ...(typeof agentCfg0.questionDefaultFirst === 'boolean' ? { questionDefaultFirst: agentCfg0.questionDefaultFirst } : {}),
-    ...(Number.isFinite(Number(agentCfg0.decisionTimeoutMs)) && Number(agentCfg0.decisionTimeoutMs) >= 5000
-      ? { decisionTimeoutMs: Math.floor(Number(agentCfg0.decisionTimeoutMs)) } : {}),
     extraSystem: skillCatalog.promptText(),   // 兜底；loop 内每步优先 deps.skills.promptText()（技能可运行时增改）
     deps: {
       engine,
@@ -285,9 +300,24 @@ const agentLoop = createAgentLoop({
       crawler: crawlerService,
       exportsDir: path.join(repoRoot, 'daemon', 'exports'),
       workspaceRoot: path.join(repoRoot, 'daemon', 'work'),
+      getAgentLimits: () => ({
+        defaultOutput: agentScheduler.options.maxTokens,
+        maxPromptChars: agentScheduler.options.strictPrompt ? agentScheduler.options.maxPromptChars : 0,
+      }),
+      getActiveWorker: () => {
+        const id = resolveWorkerId(
+          store.getConfig('workers'),
+          store.getConfig('workerOff'),
+          ((store.getConfig('agent') || {}).llm || {}).workerId,
+        );
+        return id ? findWorker(store.getConfig('workers'), id) : null;
+      },
     },
   },
 });
+
+// 启动与 /settings 热更新共用助手参数校验，保留 CLI 的显式审批模式。
+agentLoop.setOptions({ ...agentCfg0, approvalMode: flags.auto === true ? 'auto' : agentCfg0.approvalMode });
 
 // 自愈：未捕获异常/未处理拒绝非零退出，让托盘区分异常崩溃并便于排查
 process.on('unhandledRejection', (e) => { log.error('unhandledRejection:', e); process.exit(1); });
@@ -490,7 +520,7 @@ switch (command) {
     if (sessionId) {
       if (!store.getAgentSession(sessionId)) { log.error(`会话不存在：${sessionId}`); break; }
     } else {
-      sessionId = store.createAgentSession({ bookKey: agentBook, title: (firstMessage || 'agent').slice(0, 40) });
+      sessionId = store.createAgentSession({ bookKey: agentBook, title: (firstMessage || 'agent').slice(0, 40), titleAuto: 1 });
       log.log(`新会话：${sessionId}${agentBook ? `（${agentBook}）` : ''}${flags.auto === true ? '（auto 审批）' : ''}`);
     }
     const { createInterface } = await import('node:readline/promises');
@@ -513,7 +543,12 @@ switch (command) {
         }).catch(() => agentLoop.resolveDecision(ev.decisionId, 'cancelled'));
       }
       if (ev.type === 'decision') {
-        log.log(`[审批] ${ev.tool} ${JSON.stringify(ev.preview || ev.args || {}).slice(0, 300)}`);
+        if (ev.tool === 'delegate_review' && ev.args.actions.includes('apply')) {
+          log.log('请在本机控制台「助手」或「审校」页发起自动应用。CLI 可仅生成提案。');
+          agentLoop.resolveDecision(ev.decisionId, 'rejected', { via: 'cli' });
+          return;
+        }
+        log.log(`[审批] ${ev.tool} ${ev.tool === 'delegate_review' ? ev.preview.summary : JSON.stringify(ev.preview || ev.args || {}).slice(0, 300)}`);
         rl.question('允许本次写入？(y/N) > ').then((ans) => {
           const yes = /^(y|yes)$/i.test(ans.trim());
           agentLoop.resolveDecision(ev.decisionId, yes ? 'allowed' : 'rejected', { via: 'cli' });
@@ -637,7 +672,23 @@ switch (command) {
     const portFile = path.join(here, '.serve-port');
     const abortedRuns = store.abortStaleRuns('上次进程异常退出中断');
     if (abortedRuns > 0) log.log(`[serve] 清理 ${abortedRuns} 条遗留未结束运行记录（标为 aborted）`);
+    store.recoverAgentOutbox();
     workspaceRunner.recover();   // 崩溃/重启遗留的 running → pending（仍需手动点开始）
+    if (store.lastLogMigration && store.lastLogMigration.rows > 0) {
+      log.log(`[workspace] 旧任务日志迁移到磁盘：${store.lastLogMigration.rows} 个任务 / ${store.lastLogMigration.logs} 条 → ${store.logDir}`);
+    }
+    // 工作区任务日志（磁盘 NDJSON）：启动清理一次 + 每 6 小时清过期/孤儿文件（默认保留 7 天，运行中跳过）
+    const pruneWorkspaceLogsNow = () => {
+      try {
+        return workspaceRunner.pruneLogs({ maxAgeMs: WORKSPACE_LOG_RETENTION_MS });
+      } catch (e) {
+        log.error(`[workspace] 清理旧日志失败：${(e && e.message) || e}`);
+        return null;
+      }
+    };
+    pruneWorkspaceLogsNow();
+    const logCleanupTimer = setInterval(pruneWorkspaceLogsNow, 6 * 60 * 60 * 1000);
+    if (logCleanupTimer.unref) logCleanupTimer.unref();
     // 审校队列：启动时清理 90 天前的终态行（pending 永不清理）
     try { const n = store.pruneChapterEdits(90); if (n > 0) log.log(`[review] 清理 ${n} 条过期审校记录`); }
     catch (e) { log.error(`[review] 清理失败：${(e && e.message) || e}`); }
@@ -669,9 +720,12 @@ switch (command) {
       }, 5000);
       if (forceTimer.unref) forceTimer.unref();
       try { clearInterval(lockJanitor); } catch { }
+      try { clearInterval(logCleanupTimer); } catch { }
       try { authSession.stop(); } catch { }
+      try { chatgptOAuth.dispose(); } catch { }
       try { browserBridge.close('服务正在停止'); } catch { }
       const waitList = [];
+      agentLoop.stopAll();
       try {
         for (const lane of workspaceRunner.lanes || []) {
           if (lane.loopPromise) waitList.push(lane.loopPromise);
@@ -685,6 +739,7 @@ switch (command) {
       if (waitList.length > 0) {
         await Promise.race([Promise.allSettled(waitList), new Promise((r) => setTimeout(r, 4000))]);
       }
+      try { await acpService.dispose(); } catch { }
       if (httpServer) {
         await new Promise((r) => {
           try { httpServer.close(() => r()); } catch { r(); }
@@ -703,10 +758,12 @@ switch (command) {
         store, pipeline, glossaryPipeline, checkPipeline, scheduler, agentScheduler, queue: jobQueue,
         makeClient, engine, agentLoop, agentEvents, port, log, lgImportRunner, lgReadbackRunner,
         workspaceRunner, authSession, crawlerService, browserBridge, reviewService,
+        chatgptOAuth, acpService,
         onShutdown: (why) => { gracefulShutdown(why); },
       });
     } catch (e) {
       clearInterval(lockJanitor);
+      clearInterval(logCleanupTimer);
       try { authSession.stop(); } catch { }
       try { browserBridge.close('启动监听失败'); } catch { }
       try { if (serveLock) serveLock.release(); } catch { }
@@ -766,5 +823,8 @@ switch (command) {
   }
   default:
     log.error(`未知命令: ${command}（可用 auth/add/export-src/import-lg/run/check/rules/prompt/glossary-io/agent/translate/watch/serve/status/forget）`);
+    try { chatgptOAuth.dispose(); await acpService.dispose(); } catch { }
     process.exit(2);
 }
+
+try { chatgptOAuth.dispose(); await acpService.dispose(); } catch { }

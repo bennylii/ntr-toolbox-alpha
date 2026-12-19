@@ -37,6 +37,11 @@ const RE_LETTER = /\p{L}/u;
 const RE_HAN = /\p{Script_Extensions=Han}/u;
 const RE_LATIN = /\p{Script_Extensions=Latin}/u;
 const RE_LATIN_EXEMPT = /^[A-Z]{2,4}$/;
+export function shortLatin(text) {
+  if (RE_LATIN_EXEMPT.test(text)) return true;
+  const first = GRAPHEME_SEGMENTER.segment(text).containing(0)?.segment;
+  return first === text && classifyGrapheme(text) === 'latin-residue';
+}
 
 function classifyGrapheme(g) {
   let hasOther = false;
@@ -57,20 +62,17 @@ function classifyGrapheme(g) {
 export function foreignResidueFragments(text) {
   const fragments = [];
   let current = '';
-  let count = 0;
   let hasOther = false;
   const flush = () => {
-    const exempt = !hasOther && (count === 1 || RE_LATIN_EXEMPT.test(current));
+    const exempt = !hasOther && shortLatin(current);
     if (current !== '' && !exempt) fragments.push(current);
     current = '';
-    count = 0;
     hasOther = false;
   };
   for (const { segment } of GRAPHEME_SEGMENTER.segment(String(text == null ? '' : text))) {
     const cls = classifyGrapheme(segment);
     if (cls === 'latin-residue' || cls === 'other-residue') {
       current += segment;
-      count += 1;
       hasOther = hasOther || cls === 'other-residue';
       continue;
     }

@@ -109,7 +109,7 @@ export class CheckPipeline {
       return { stats, proposalId };
     } catch (e) {
       const state = e && e.code === 'unauthorized' ? 'need-auth' : 'failed';
-      if (state === 'need-auth') { try { requestAuth(this.store, { withWorkers: false, ua: 'daemon/check' }); } catch { } }
+      if (state === 'need-auth') { try { requestAuth(this.store, { ua: 'daemon/check' }); } catch { } }
       this.store.finishRun(runId, state, { error: String((e && e.message) || e) });
       this.store.setBookState(bookKey, state);
       throw e;

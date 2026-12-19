@@ -1,8 +1,7 @@
-# spec-06：LLM 调度器 / 接口池 / 严格单线程（clean-room 行为规格）
+# spec-06　LLM 调度、限流与用量（clean-room 行为规格）
 
 借鉴对象：LinguaGacha 0.125 `core/translation-request-scheduler.ts`、`core/request-rate.ts`（思路参考，独立实现，不逐行翻译）。
-实现位置：`daemon/scheduler.mjs`（新增）；接线：`daemon/{translate,translate-pipeline,glossary-pipeline,server,index}.mjs`、`daemon/store.mjs`（新增 `usage` 表）。
-背景：为「单线程 Gemini」场景提供进程级串行门与 key 池；同时修复现状缺口——`createRequester` 不消费 `rps/rpm`、translate 路径丢弃 `retryAfterMs`、`binaryTranslate` 可绕开并发上限、`serve` 的 `/run` 可并发多书、`/auth` 不热更新 workers。
+`daemon/scheduler.mjs` 负责派发。`llm-protocol.mjs` 负责请求与响应格式，详见 [spec-15](spec-15-worker-pool-roles.md)。本规格中「全局」指一个 `LlmScheduler` 实例内的所有端点。
 
 ## 1. 调度器实例
 
@@ -15,39 +14,36 @@
   - `timeoutMs`（默认 300000）：交给请求路径 `_request`；
   - `maxPromptChars`（默认 12000）：提示词估算超限告警阈值（见 §6）；
   - `strictPrompt`（默认 false）：超限时是否直接失败。
-- `setWorkers(workers)`：热替换接口池（`/auth` 推送后立即生效，无需重启）；替换时保留仍存在的 worker 的冷却状态（按 id 匹配），新 worker 直接 ready。入池前按 `{id, model, endpoint, key, concurrency, profile}` 归一化（白名单裁字段）。**入池的是「全部启用端点」**——调度器不知道 `off`，停用过滤与「翻译/Agent 各选一个」由 `worker-pool.mjs` 在装配时解析（见 spec-15 §2）。调度器自身保留无 `workerId` 时的顺序轮转作为底层能力，但 daemon 的三条调用路径（翻译 / 术语 / Agent）总是显式点名。
-- `call(messages, { signal, tools, toolChoice, workerId } = {})`：返回 `{ ok, content, reasoning, toolCalls, finishReason, truncated, usage, protocol, latencyMs, workerId, error?, status?, retryAfterMs? }`。`workerId` 指定时点名要某个 worker（跳过轮转，仍过冷却/并发门/重试）；选中端点冷却时**等它恢复**，不会自动换端点。
-- `testWorker(worker, messages)`：工作区「测试」用；**允许传池外的 worker**，所以停用的端点也能测。
-- `stats()`：`{ requests, transportRetries, promptTokens, completionTokens, byWorker: {id: {requests, failures, step, coolingMs, lastAt, lastProtocol}}, maxObservedInFlight, lastError }`。
+- `setWorkers(workers)` 热替换已启用端点，按 id 保留仍存在的端点的冷却状态。`setOptions` 与 `setWorkers` 均立即检查等待队列。
+- `call(messages, { signal, tools, toolChoice, workerId, workerIds, purpose, usageKey })` 返回实际端点和规范化结果。固定端点排队期间被移除时明确失败。`testWorker` 可单独探测池外或停用的端点，仍受并发与 RPM 约束。
+- `stats()` 提供 `waiting`、`inFlightNow`、`maxObservedInFlight`、`maxInFlight`、`auto`、请求与重试计数、`byWorker` 和 `lastError`。用量另按 §7 取回。
 
-> **v0.8.0-alpha.3 起（spec-15）**：请求形态（URL / 认证头 / 请求体 / 响应解析）不再经 `engine.createRequester`，改由 `daemon/llm-protocol.mjs` 统一承担，支持 openai-completions / openai-responses / anthropic-messages 三协议；原先并存的第二份重复实现（工具调用路径的 `_chatUrl` + 直连 POST）已删除。引擎（`GlossaryEngine`）现在只服务油猴浏览器侧——浏览器直连 Anthropic 类端点会被 CORS 拦，daemon 走本地代理没有这个问题。
+## 2. 派发队列
 
-## 2. 全局并发门（FIFO）
-
-1. 每个 `call` 先取许可：许可池大小 = `maxInFlight`；无许可时按 **FIFO** 排队，不插队、不超发。
-2. 在途计数峰值记入 `stats().maxObservedInFlight`（供测试断言）。
-3. **所有** LLM 调用都经调度器：翻译分段、`binaryTranslate` 的劈半、术语提取（`runJob`）、证据核实、审计、以及未来新增的 check/fix 等。`binaryTranslate` 的 `Promise.all` 两半各自取许可，因此在 `maxInFlight=1` 时自然串行。
-4. 等待许可的时间不属于请求耗时，也不消耗 RPM 配额。
+1. 按到达顺序检查每项的目标集合、取消状态、冷却、RPM、重试时间、全局并发和 `threshold.concurrencyLimit`。同端点按序派发，一个端点阻塞时其它端点仍可发送。端点并发上限 0 表示仅受全局上限约束，旧 `worker.concurrency` 仅保存。
+2. OAuth 准备不占在途名额。准备完成后重新检查所有条件，失败直接结束，取消或移除后的迟到结果丢弃。首次 401 可以刷新一次，第二次 POST 重新排队。
+3. 选定端点后同步增加全局及端点在途计数并启动请求。完成时先更新冷却及自动档，再各释放一次。排队取消直接移除，在途取消等传输实际结束后释放。
+4. `maxInFlight=0` 开自动档，起步 4，限流或过载时减半，最低 1。默认每 10 次成功上调 1，最高 16。降限不打断在途请求，等实际在途低于新上限才补发。两个实例选择同一端点时，实际并发峰值可以相加。
 
 ## 3. 接口池与冷却（key 池）
 
-1. 池 = `workers` 数组（`{id, model, endpoint, key}`）；无 `workerId` 时轮询选择 ready 的 worker 派发（顺序轮转，起点对齐上次选中的下一位）。daemon 的正式调用都带 `workerId`（翻译/Agent 选择），轮转只作为调度器底层能力与测试兜底。
+1. 指定 `workerId` 时只等该端点。`__pool__` 或未点名时按顺序轮转，传入非空 `workerIds` 时只在该子池内选择可用端点。
 2. 单 worker 失败（429/503/超时/网络错误）按 `cooldownSteps` 阶梯冷却：第 1 次失败 15s、第 2 次 30s、第 3 次及以后 60s；成功清零阶梯与冷却。
-3. 全部冷却时 **不得** 静默改用第一个：选择最早解冻的 worker，先等待其解冻（等待期间不占许可），再派发；等待上限 300s，超限返回失败。
+3. 全部冷却时按最早可用时刻唤醒，再重新计算。迟到的成功响应不能解除其它在途请求刚设下的冷却。
 4. 一个 worker 的 401/402/404 等「非限流业务错误」不计入阶梯冷却（记 failures，不冷却）。
-5. 引擎侧 `createRequester` 自带的轮转/冷却不再参与决策：调度器每次传入显式 worker（`override.worker`），引擎的 markFail/markOk 副作用忽略即可。
+5. 每个端点的多行 API Key 在该端点内轮换，冷却和限额仍以端点 id 为单位。
 
 ## 4. 上游限流（Retry-After）与传输重试
 
-1. 结果带 `retryAfterMs` 时（429/503/超时/正文含 retry-after），等待 = `max(上游给出值, 1000ms)`、上限 300s；等待后重试，最多 `transportRetries` 次。
+1. 同端点重试等待取上游 `retryAfterMs` 与 1000ms 的最大值，上限 300s，还要满足冷却和 RPM。允许轮转时，可直接选另一个就绪端点。最多重试 `transportRetries` 次。
 2. 重试等待发生在**许可之外**（不占在途额度）；重试计数入 `stats().transportRetries`。
-3. 重试耗尽：返回最后一次失败结果（保留 `retryAfterMs` 供调用方参考）；调用方的内容级重试语义不变（如 translate 的 3 次行数检查、二进制拆分）。
+3. Responses 流损坏或缺全局终态时返回 `stream_incomplete`，按传输错误重试。耗尽后标 `retryExhausted`，翻译层直接结束该段。明确拒译、截断及永久错误不消耗传输重试。翻译仅对拒译、截断或持续缺行按 spec-14 §3.6 拆分。
 4. 单 worker 场景（Gemini 单 key）：限流等待同样生效，不会立刻重锤上游。
 
 ## 5. RPM 节流
 
-- `rpm > 0` 时按 `60s / rpm` 的最小派发间隔节流（令牌桶，容量 1）；`rpm = 0` 不限。
-- 节流与全局并发门独立：先过节流，再取许可（或反之，效果等价——同一时刻只有一个派发进入等待队列）。
+- 全局 `rpm` 与端点 `threshold.rpmLimit` 各自从上次实际调用 `_callFetch` 或 `acpService.complete` 起算 `ceil(60000 / rpm)` 毫秒，0 不限。取两个时间与冷却、重试时间中的最晚值。
+- 等待期间不预订时隙、不占并发、不计传输超时。队列只为最早可达时间设一次唤醒，醒来重新检查，延迟唤醒不会集中补发。探测、传输重试和 OAuth 重发也更新派发时间。
 
 ## 6. 上下文预算（测量 + 告警 + 可选严格）
 
@@ -57,7 +53,8 @@
 
 ## 7. 用量记账
 
-- 调度器包装 `fetchImpl`：对每个 chat 响应用 `res.clone().json()` 尝试读取 `usage`（`prompt_tokens` / `completion_tokens`）；读不到时按估算值（提示词/回答字符数换算）。
+- `purpose` 决定输出上限。`agent`、`summary`、`title` 优先取 `agent.maxOutputTokens`。其余用途直接从 `threshold.outputTokenLimit` 开始。0 依次回落到下一项、调度器 `maxTokens` 和协议默认值。OAuth 与 ACP 仅使用协议允许的字段。
+- 用量优先取响应中的 `usage`，缺失时估算。翻译和术语按 `runId`，试译按本次操作，主对话、摘要和标题按单次调用分配独立 `usageKey`。收尾时只取回自己的 `takeUsage(key)`，避免交错完成时清空别人的统计。
 - 落库：`usage(bookKey, runId, requests, promptTokens, completionTokens, at)`（新增表；无 runId 时记 0）。
 - `/status` 附带最近 run 的用量汇总；CLI `status` 显示累计。
 
@@ -65,15 +62,14 @@
 
 - `server.mjs`：`/run` 改为**单队列**（FIFO，串行执行；同一时刻最多一个 runBook 在跑），返回 `{ok, queued, id}`；新增 `GET /runs?id=`（队列项状态：queued/running/done/failed/error）；`/status` 含队列快照与 `scheduler.stats()`。
 - 每次 run 的选项（level/concurrency/maxChapters 等）以**参数**传入 runBook，不再改写共享 `pipeline.options`（消除并发变异）。
-- `/auth` 更新凭据后两个调度器都 `setWorkers(全部启用端点)` 立即生效，并重算三处端点选择（失效 id 回落到第一个启用端点；见 spec-15 §5）。
+- `/settings` 保存端点后重新解析选择并热更新两个调度器。`/auth` 只同步站点凭据。
 
 ## 9. 刻意差异（与 LG）
 
-- 不实现自适应并发（LG 的 4→16 自动升降）；固定宽度，默认 1，可手动配置。
 - 不实现 key 的 draining/probing 全状态机（只保留 ready/cooling 两态 + 阶梯冷却）。
 - 不引入 tokenizer，只做启发式估算。
 
 ## 10. 等价验证
 
-- `daemon/daemon-test.mjs` 新增：并发峰值 = 1（mock `/__stats.maxInFlight`）、key 冷却轮换（A 429 → 后续用 B）、Retry-After 被等待（mock `?fail=429&n=1` 带 Retry-After：1）、传输重试后成功、RPM 节流（两次派发间隔 ≥ 60/rpm）、用量落库、`/auth` 热更新生效、`/run` 队列串行。
-- 既有 `daemon-test` 16 项、`translate-test` 12 项、`engine-test` 98 项保持全绿。
+- `daemon/daemon-test.mjs` 在真实发送边界记录峰值及时间。全局 5、端点上限 1/2/0 时峰值为 1/2/5，300 RPM 相邻发送至少相隔 200ms。覆盖自动档、热更新、排队与在途取消、OAuth 准备及重发、子池故障转移、交错用量和输出回落。
+- `daemon/translate-test.mjs` 验证断流耗尽后工作区失败、换端点重试只交付完整译文。协议和会话边界由 `protocol-test.mjs`、`agent-test.mjs` 覆盖。

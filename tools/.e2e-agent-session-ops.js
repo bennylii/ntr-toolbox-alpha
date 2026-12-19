@@ -1,7 +1,7 @@
 // 助手页会话操作 e2e：重命名 → 编辑用户消息重发 → 重新生成 → 删除会话
 // 依赖：mock 在 8790（普通 worker，不带 toolcall），daemon 在 7358（--db daemon/.tmp-agent-ops.db）
 // 前置种子（临时 db 无凭据，每次起 daemon 后推一次）：
-//   curl -s -X POST http://127.0.0.1:7358/auth -H "Content-Type: application/json" \
+//   curl -s -X POST http://127.0.0.1:7358/settings -H "Content-Type: application/json" \
 //     -d '{"workers":[{"id":"mock","model":"mock-glossary-1","endpoint":"http://127.0.0.1:8790/v1","key":"x"}]}'
 // 跑法：CDP_PORT=9334 node tools/cdp.mjs open http://127.0.0.1:7358/ui?r=… && node tools/cdp.mjs evalf tools/.e2e-agent-session-ops.js
 const out = { checks: [], errors: [] };
