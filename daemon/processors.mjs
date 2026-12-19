@@ -19,6 +19,12 @@ const RE_RES = /\uE000(\d+)\uE001/g;
 const RE_PRE = /\uE100(\d+)\uE101/g;
 const RE_ANY_MARKER = /[\uE000\uE001\uE100\uE101]/;
 
+// 预处理占位符的单一来源：translate.mjs 判「这一行有没有可翻译文字」时必须把它们剥掉
+// （占位符里的 ASCII 序号会被当成数字 → 纯链接行被当正文发出去，模型丢占位符后整段必挂）。
+// 别在别处重新写这两个区间——换标记字符或序号格式时，应该只有一个地方要改。
+export const PROC_TOKEN_RE = new RegExp(`[${RES_OPEN}${PRE_OPEN}]\\d+[${RES_CLOSE}${PRE_CLOSE}]`, 'g');
+export const stripProcessTokens = (text) => String(text == null ? '' : text).replace(PROC_TOKEN_RE, '');
+
 // 资源片段（发送前投影为占位符，还原后应逐字回到译文里）
 const RESOURCE_PATTERNS = [
   /https?:\/\/[^\s）」』】"']+/g,

@@ -29,9 +29,9 @@
 
 ## 2. 通知（NotificationUtils，静态类）
 - 懒初始化：首次弹通知时创建 `div.ntr-notification-container` 挂到 `document.body`，此后复用（类名是 e2e 抓取契约，不可改）。
-- 三种入口：`showSuccess`/`showWarning`/`showError` → 图标分别为 `✅` / `⚠️` / `❌`。
+- 三种入口与分级停留时长：均经 `_toast(message, icon, durationMs = 2000)` 派发——`showSuccess`（`✅`，`2000ms`）、`showWarning`（`⚠️`，`3500ms`）、`showError`（`❌`，`5000ms`）。
 - 单条通知 DOM：`div.ntr-notification-message` 内含 `span.ntr-icon`（图标文本）+ 文本节点（消息原文，不转义不截断）。
-- 生命周期：弹出 **1000ms** 后加 `fade-out` 类（CSS 淡出），再 **300ms** 后从 DOM 移除。CSS 类名属于注入样式契约，保持不变。
+- 生命周期：弹出 `durationMs` 后加 `fade-out` 类（CSS 淡出），再 `300ms` 后从 DOM 移除；计时器句柄保存在 `item._fadeTimer` / `item._removeTimer` 上并在调度前防御性 `clearTimeout`。CSS 类名属于注入样式契约，保持不变。
 - 不去重、不排队、不限制并发条数（每条独立计时）。
 
 ## 3. 会话 token（initToken）

@@ -54,7 +54,7 @@ node daemon/index.mjs serve --port 7331   # 或双击仓库根 daemon.cmd（一�
 ```
 
 - 站点被墙时：控制台「设置 → 网络代理」填 `http://127.0.0.1:6789` 并点「测试（对比直连 / 代理）」（保存即生效，无需重启）；
-- 站点页面点油猴模块「Daemon 连接」把凭据推给 daemon（开着页面会自动同步）；
+- 站点页面点油猴模块「Daemon 连接」把凭据推给 daemon（开着页面会自动刷新凭据；翻译器清单只在手动点模块或控制台端点池「从站点导入翻译器」时推送，「从站点同步」只刷 token）；
 - daemon 侧测试：`PORT=8790 node mock-llm/server.mjs` → `node daemon/daemon-test.mjs`；纯函数套件见 `daemon/README.md`「测试」。
 
 ## 6. 线下页面替身

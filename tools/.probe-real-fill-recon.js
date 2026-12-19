@@ -14,15 +14,24 @@ try {
       .map((h) => ({ name: h.textContent.replace(/\s+/g, ' ').trim().slice(0, 24), visible: h.parentElement.style.display !== 'none' }));
   }
 
-  // 2) 分页 DOM
-  const pags = [...document.querySelectorAll('.n-pagination')];
+  // 2) 分页 DOM（两种结构：旧 naive-ui .n-pagination / 2026-10 起 web-kit XPagination nav[aria-label="分页"]）
+  const visible = (el) => !!(el.offsetWidth || el.offsetHeight);
+  const pagRoot = () => {
+    const naive = [...document.querySelectorAll('.n-pagination')].find(visible);
+    if (naive) return { el: naive, flavor: 'naive-ui' };
+    const xpag = [...document.querySelectorAll('nav[aria-label="分页"]')].find(visible);
+    if (xpag) return { el: xpag, flavor: 'XPagination' };
+    return null;
+  };
+  const root = pagRoot();
   out.data.pagination = {
-    count: pags.length,
-    buttons: pags.map((p) => [...p.querySelectorAll('button')].map((b) => ({
+    flavor: root ? root.flavor : 'none',
+    buttons: root ? [...root.el.querySelectorAll('button')].map((b) => ({
       t: (b.textContent || '').trim(),
       aria: b.getAttribute('aria-label'),
-      disabled: b.disabled,
-    }))),
+      disabled: b.disabled === true,
+      classDisabled: b.classList.contains('n-pagination-item--disabled'),
+    })) : [],
   };
 
   // 3) 条目链接
@@ -39,10 +48,15 @@ try {
     pipeline: (w2.workers || []).map((w) => w && w.id),
   };
 
-  // 5) auth-v2 与端点（不打印 token 本体）
+  // 5) 会话键（三键回落链，只报命中键名，不打印 token 本体）与端点
   const v2 = rd('auth-v2');
   const t = T && T.initToken();
-  out.data.auth = { hasAuthV2: !!v2.token, tokenFromV2: !!(t && v2.token && t === v2.token), tokenLen: t ? t.length : 0 };
+  out.data.auth = {
+    hasAuthV2: !!v2.token,
+    tokenFromV2: !!(t && v2.token && t === v2.token),
+    hasWebkitV1: !!rd('web-kit:session:v1').token,
+    tokenLen: t ? t.length : 0,
+  };
   const q = 'page=1&pageSize=20&query=' + encodeURIComponent('魔法') + '&provider=&type=0&level=0&translate=0&sort=0';
   const stat = async (u) => { try { const r = await T.fetch(u, true, {}); return { status: r.status }; } catch (e) { return { err: String(e).slice(0, 100) }; } };
   out.data.endpoints = { favored: await stat('/api/user/favored'), novelList: await stat('/api/novel?' + q) };
@@ -58,9 +72,14 @@ try {
     }
   } catch (e) { }
 
-  // 6) 下一页点击实测：点"下一页"→ 测列表刷新耗时 → 点回第 1 页
+  // 6) 下一页点击实测（双结构）：点"下一页"→ 测列表刷新耗时 → 点回第 1 页
   const firstItem = () => { const a = [...document.querySelectorAll('a')].find((x) => /^\/novel\/[^/]+\/[^/]+$/.test(x.getAttribute('href') || '')); return a ? a.getAttribute('href') : ''; };
-  const nextBtn = [...document.querySelectorAll('.n-pagination button')].find((b) => (b.textContent || '').includes('下') || (b.getAttribute('aria-label') || '').toLowerCase().includes('next'));
+  const btnInRoot = (match) => {
+    const r = pagRoot();
+    if (!r) return null;
+    return [...r.el.querySelectorAll('button')].find((b) => match((b.textContent || '').trim(), (b.getAttribute('aria-label') || '').toLowerCase()));
+  };
+  const nextBtn = btnInRoot((t2, aria) => t2.includes('下一页') || t2.includes('下') || t2.includes('›') || aria.includes('next'));
   out.data.nextBtnFound = !!nextBtn;
   if (nextBtn) {
     const before = firstItem();
@@ -73,7 +92,7 @@ try {
     }
     out.data.swapMs = swapMs;
     out.data.urlAfterNext = location.href;
-    const prevBtn = [...document.querySelectorAll('.n-pagination button')].find((b) => (b.textContent || '').includes('上') || (b.getAttribute('aria-label') || '').toLowerCase().includes('prev'));
+    const prevBtn = btnInRoot((t2, aria) => t2.includes('上一页') || t2.includes('上') || t2.includes('‹') || aria.includes('prev'));
     if (prevBtn) { prevBtn.click(); await sleep(800); }
     out.data.urlRestored = location.href;
   }

@@ -101,6 +101,9 @@ export function createLgTools() {
           convertedNote: report.convertNote || '',
           okChapters: report.okCount,
           totalChapters: report.total,
+          contentMismatch: report.mismatchCount || 0,
+          connectionFailed: (report.fetchFailed || []).length,
+          fetchRounds: report.fetchRounds || 0,
           untranslatedLines: report.untranslated,
           globalError: report.globalError || '',
           issues,
@@ -114,7 +117,7 @@ export function createLgTools() {
           return { ok: false, error: 'align_failed', details: report.globalError, okChapters: 0, totalChapters: report.total };
         }
         if (args.apply === false) {
-          return { ok: true, verifiedOnly: true, converted: report.converted || false, convertedNote: report.convertNote || '', okChapters: report.okCount, totalChapters: report.total, untranslatedLines: report.untranslated, issues: report.chapters.filter((c) => !c.ok).map((c) => ({ chapter: c.title || c.chapterId, reason: c.reason })) };
+          return { ok: true, verifiedOnly: true, converted: report.converted || false, convertedNote: report.convertNote || '', okChapters: report.okCount, totalChapters: report.total, contentMismatch: report.mismatchCount || 0, connectionFailed: (report.fetchFailed || []).length, fetchRounds: report.fetchRounds || 0, untranslatedLines: report.untranslated, issues: report.chapters.filter((c) => !c.ok).map((c) => ({ chapter: c.title || c.chapterId, reason: c.reason, status: c.status || 'mismatch' })) };
         }
         const deps = getDeps(ctx);
         const book = getBook(ctx.store, args.book);
@@ -136,7 +139,7 @@ export function createLgTools() {
             results.push({ chapter: ch.title || ch.chapterId, state: 'failed', reason: String((e && e.message) || e).slice(0, 160) });
           }
         }
-        return { ok: failed === 0 && report.okCount === report.total, uploaded, failed, pending: report.total - report.okCount, okChapters: report.okCount, totalChapters: report.total, untranslatedLines: report.untranslated, results };
+        return { ok: failed === 0 && report.okCount === report.total, uploaded, failed, pending: report.total - report.okCount, okChapters: report.okCount, totalChapters: report.total, contentMismatch: report.mismatchCount || 0, connectionFailed: (report.fetchFailed || []).length, untranslatedLines: report.untranslated, results };
       },
     },
   ];

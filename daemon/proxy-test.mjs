@@ -280,6 +280,46 @@ await t('createCurlFetch：经测试代理（-x 绝对形式）取回 JSON + 跟
   assert.equal(data.body, '{"a":2}');
   assert.equal(data.auth, 'Bearer t');
 });
+// curl 子进程继承本进程环境变量：这几条不依赖机器上恰好有没有 NO_PROXY / HTTP_PROXY，
+// 显式设好再还原（curl 对 http 只认小写 http_proxy，大小写都设；Windows 环境变量本身不分大小写）。
+const ENV_KEYS = ['NO_PROXY', 'no_proxy', 'HTTP_PROXY', 'http_proxy', 'HTTPS_PROXY', 'https_proxy', 'ALL_PROXY', 'all_proxy'];
+const withEnv = async (vars, fn) => {
+  const saved = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
+  for (const k of ENV_KEYS) delete process.env[k];
+  Object.assign(process.env, vars);
+  try { return await fn(); } finally {
+    for (const k of ENV_KEYS) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }
+  }
+};
+const deadPort = await (async () => { const s = net.createServer(); const p = await listen(s); await new Promise((r) => s.close(r)); return p; })();
+await t('createCurlFetch：显式代理不被环境 NO_PROXY 绕过（回环目标仍走 -x 代理）', async () => {
+  await withEnv({ NO_PROXY: '127.0.0.1,localhost', no_proxy: '127.0.0.1,localhost' }, async () => {
+    const before = proxy.counts.absolute;
+    const res = await createCurlFetch({ proxy: `http://127.0.0.1:${proxyPort}`, retries: 0 })(`${httpUrl}/curl-noproxy-env`);
+    assert.equal(res.status, 200);
+    assert.equal(proxy.counts.absolute, before + 1, 'NO_PROXY 命中也必须经代理（--noproxy ""）');
+  });
+});
+await t('createCurlFetch：显式死代理 + 环境 NO_PROXY 命中目标 → 传输失败（不偷偷直连）', async () => {
+  await withEnv({ NO_PROXY: '127.0.0.1,localhost', no_proxy: '127.0.0.1,localhost' }, async () => {
+    const hitsBefore = httpTarget.hits.n;
+    await assert.rejects(
+      createCurlFetch({ proxy: `http://127.0.0.1:${deadPort}`, retries: 0, maxTime: 10 })(`${httpUrl}/must-not-arrive`),
+      (e) => e instanceof TypeError && e.cause && e.cause.code === 'CURL_FAILED',
+    );
+    assert.equal(httpTarget.hits.n, hitsBefore, '目标不应收到请求');
+  });
+});
+await t('createCurlFetch：proxy="" 直连不被环境 HTTP(S)_PROXY 劫持（--noproxy "*"）', async () => {
+  const deadUrl = `http://127.0.0.1:${deadPort}`;
+  await withEnv({ HTTP_PROXY: deadUrl, http_proxy: deadUrl, HTTPS_PROXY: deadUrl, https_proxy: deadUrl, ALL_PROXY: deadUrl, all_proxy: deadUrl }, async () => {
+    const before = proxy.counts.absolute;
+    const res = await createCurlFetch({ proxy: '', retries: 0, maxTime: 10 })(`${httpUrl}/curl-direct-env`);
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).path, '/curl-direct-env');
+    assert.equal(proxy.counts.absolute, before, '直连不应经过任何代理');
+  });
+});
 await t('curlFallback=false → 传输失败不兜底（原错误抛出）', async () => {
   proxyCfg = { enabled: true, url: `http://127.0.0.1:${proxyPort}`, noProxy: '127.0.0.1', curlFallback: false };
   const broken = createProxyFetch({

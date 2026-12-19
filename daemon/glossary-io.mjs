@@ -81,12 +81,13 @@ export function planImport({ entries, currentGlossary, engine }) {
 }
 
 // 应用：快照 → 全量替换 → 回读校验
-export async function applyImport({ store, client, book, plan, currentGlossary, note = '' }) {
+export async function applyImport({ store, client, book, plan, currentGlossary, note = '', onUploaded }) {
   const next = { ...(currentGlossary || {}) };
   for (const a of plan.additions) next[a.src] = a.value;
   for (const u of plan.updates) next[u.src] = u.value;
   const snapshotId = store.addSnapshot(book.key, currentGlossary || {}, note || `LG 导入：新增 ${plan.additions.length} / 更新 ${plan.updates.length}`);
   await client.putGlossaryRaw(book, next);
+  onUploaded?.(snapshotId);
   const after = await client.getGlossary(book);
   const expectedKeys = Object.keys(next);
   const afterKeys = Object.keys(after || {});

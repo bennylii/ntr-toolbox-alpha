@@ -21,7 +21,8 @@ const mockStats = async () => JSON.parse(execFileSync('node', ['-e', `
 `], { encoding: 'utf8' }).trim());
 
 console.log('== 准备：本地卷任务参数直接写在 job.options 上（并发1/轮数1/分块1500/行数120/临时端点=mock）');
-cdp(['open', 'https://n.novelia.cc/bookshelf/local']);
+const localShelf = 'http://127.0.0.1:8788/bookshelf/local';
+cdp(['open', localShelf]);
 cdp(['inject']);
 console.log('== 准备：造一个本地卷（清理脚本会把它删掉，跑前要重建）');
 console.log('   ' + cdp(['evalf', 'tools/.mk-volume.js']).replace(/\s+/g, ' ').slice(0, 120));
@@ -69,7 +70,7 @@ evalJson(`(async () => {
   await D.GlossaryQueue.put(j);
   return { ok: true };
 })()`);
-cdp(['open', 'https://n.novelia.cc/bookshelf/local']);   // 刷新（脚本消失）
+cdp(['open', localShelf]);   // 刷新（脚本消失）
 cdp(['inject']);                                          // 重新注入 -> init() 自动续跑
 let job2 = null;
 for (let i = 0; i < 90; i++) {

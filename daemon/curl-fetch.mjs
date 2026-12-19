@@ -42,7 +42,11 @@ export function createCurlFetch({ proxy = '', retries = 3, retryDelay = 2, maxTi
     const outFile = path.join(TMP, `b-${id}`);
     const timeout = Math.max(1, Number(maxTime) || 90);
     const args = ['-s', '-S', '-L', '-D', hdrFile, '-o', outFile, '-w', '%{http_code}', '--max-time', String(timeout)];
-    if (proxy) args.push('-x', proxy);
+    // 必须显式关掉环境里的 NO_PROXY：curl 的 -x 与 NO_PROXY 同时存在时，命中直连列表的地址会**绕过代理**
+    // （本机 shell 常带 NO_PROXY=127.0.0.1，而站点探测/回退 curl 恰恰是要「强制走代理」）。
+    // 反过来，proxy='' 表示调用方明确要求直连（noProxy 命中），这时也不能让环境 HTTP(S)_PROXY 把请求劫走。
+    if (proxy) args.push('-x', proxy, '--noproxy', '');
+    else args.push('--noproxy', '*');
     if (Number(retries) > 0) {
       args.push('--retry', String(Math.floor(retries)), '--retry-all-errors', '--retry-delay', String(Math.max(0, Number(retryDelay) || 0)),
         '--retry-max-time', String(timeout));

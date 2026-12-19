@@ -1,7 +1,7 @@
 // 助手页（/ui 的 Agent 标签）端到端：建会话 → 工具调用 → 审批面板放行 → 本地写入生效
 // 依赖：mock 在 8790，daemon 在 7355（--db daemon/.tmp-agent-ui.db）
 // 前置种子（临时 db 无凭据，每次起 daemon 后推一次；endpoint 带工具脚本与按轮参数）：
-//   node -e "const ep='http://127.0.0.1:8790/v1?toolcall=doing,set_prompt&toolargs='+encodeURIComponent(JSON.stringify([{text:'干活中'},{slot:'thinking',text:'页面 e2e'}]));fetch('http://127.0.0.1:7355/auth',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({workers:[{id:'mock',model:'mock-glossary-1',endpoint:ep,key:'x'}]})}).then(r=>r.json()).then(console.log)"
+//   node -e "const ep='http://127.0.0.1:8790/v1?toolcall=doing,set_prompt&toolargs='+encodeURIComponent(JSON.stringify([{text:'干活中'},{slot:'thinking',text:'页面 e2e'}]));fetch('http://127.0.0.1:7355/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({workers:[{id:'mock',model:'mock-glossary-1',endpoint:ep,key:'x'}]})}).then(r=>r.json()).then(console.log)"
 // 跑法：CDP_PORT=9335 node tools/cdp.mjs open http://127.0.0.1:7355/ui && node tools/cdp.mjs evalf tools/.e2e-agent-ui.js
 // 说明：mock 的脚本按「同一轮内已出现的工具结果数」推进 → 一轮里先 doing 再 set_prompt（后者需审批），最后给终答。
 const out = { checks: [], errors: [] };
@@ -62,6 +62,18 @@ try {
   await fetch('/prompts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'clear', bookKey: '', slot: 'thinking' }) });
   const after = await fetch('/prompts?book=').then((r) => r.json());
   check('清理完成（thinking 槽已清）', !(after.rows || []).some((x) => x.slot === 'thinking' && String(x.text).includes('页面 e2e')));
+  document.getElementById('agent-new').click();
+  await waitFor(() => AGENT.session && AGENT.session !== session);
+  input.value = '审批中停止';
+  document.getElementById('agent-send').click();
+  await waitFor(() => AGENT.pending?.kind === 'write');
+  document.getElementById('agent-stop').click();
+  check('审批中停止后保留拒绝回执并回到空闲', await waitFor(() => !AGENT.running && !AGENT.pending && AGENT.messages.some(m => m.role === 'tool' && m.content.includes('approval_denied'))));
+  input.value = '继续';
+  document.getElementById('agent-send').click();
+  check('停止后可以续聊，已拒绝的写操作没有重跑', await waitFor(() => !AGENT.running && AGENT.messages.at(-1)?.content.includes('完成（mock）') && AGENT.messages.filter(m => m.role === 'tool').length === 2));
+  const final = await fetch('/prompts?book=').then(r => r.json());
+  check('取消后本地配置仍为空', !(final.rows || []).some(x => x.slot === 'thinking' && String(x.text).includes('页面 e2e')));
 } catch (e) {
   out.errors.push(String((e && e.message) || e));
 }
